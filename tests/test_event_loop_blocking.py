@@ -17,11 +17,11 @@ TREE = ast.parse(SERVER.read_text(encoding="utf-8"))
 # Modules with route handlers. Each one is held to the same rules as server.py.
 HANDLER_TREES = [TREE] + [ast.parse((PACKAGE_DIR / path).read_text(encoding="utf-8"))
                           for path in ("auth/router.py", "auth/dependencies.py", "leaderboards/router.py",
-                                       "proposals/router.py", "geo/router.py", "admin/moderation.py", "admin/accounts.py", "admin/rounds.py", "admin/pools.py", "status/router.py", "uploads/objects.py")]
+                                       "proposals/router.py", "geo/router.py", "admin/moderation.py", "admin/accounts.py", "admin/rounds.py", "admin/pools.py", "status/router.py", "uploads/objects.py", "uploads/router.py")]
 THREAD_LOCKS = {"pool_lock", "pools.lock", "coordinator.round_lock", "UPLOADS.lock", "uploads.lock", "USERS.lock", "users.lock", "COUNTRIES.lock", "countries.lock", "shard_lock", "stats_lock"}
-# submit_chunk only updates byte counters under UPLOADS.lock, and no holder of that lock does large IO.
+# submit_chunk only updates byte counters under uploads.lock, and no holder of that lock does large IO.
 # startup runs once before the server accepts requests.
-ALLOWED = {"submit_chunk": {"UPLOADS.lock"}, "startup": THREAD_LOCKS}
+ALLOWED = {"submit_chunk": {"uploads.lock"}, "startup": THREAD_LOCKS}
 
 
 def _function(name):
@@ -40,6 +40,10 @@ def _locks_taken(node):
 def _calls(node, name):
     return [c for c in ast.walk(node) if isinstance(c, ast.Call)
             and getattr(c.func, "id", getattr(c.func, "attr", None)) == name]
+
+
+def _handed_to_lane(node):
+    return [ast.unparse(c.args[0]) for c in _calls(node, "run") if ast.unparse(c.func) == "lane.run"]
 
 
 def _load(names, ns):
@@ -74,28 +78,29 @@ class AsyncHandlerTest(unittest.TestCase):
 
     def test_heavy_handlers_hand_off_to_a_worker_thread(self):
         for name in ("submit_init", "submit_finalize"):
-            self.assertTrue(_calls(_function(name), "_run_upload"), name)
+            self.assertTrue(_handed_to_lane(_function(name)), name)
         for name in ("object_put", "register", "auth_login"):
             self.assertTrue(_calls(_function(name), "run_in_threadpool"), name)
 
     def test_delta_uploads_never_use_the_request_pool(self):
         """A 1.3 GB decode on the shared pool starves every heartbeat queued behind it.
 
-        `_run_upload` dispatches to a dedicated ThreadPoolExecutor sized to the disk
+        `UploadLane.run` dispatches to a dedicated ThreadPoolExecutor sized to the disk
         concurrency the coordinator allows, so waiting for an upload slot costs a queue entry
         instead of a held request-pool thread.
         """
         for name in ("submit_delta", "submit_init"):
             self.assertFalse(_calls(_function(name), "run_in_threadpool"), name)
+            self.assertTrue(_handed_to_lane(_function(name)), name)
         # submit_finalize's async branch may use the request pool ONLY to dispatch
-        # FINALIZER.start (register + spawn a thread; the delta work runs on
+        # finalizer.start (register + spawn a thread; the delta work runs on
         # that spawned thread, never on the pool thread, and the 202 must not queue
         # behind whole-delta processing on the upload executor). The sync branch —
-        # which does the assembling/processing itself — stays on _run_upload.
+        # which does the assembling/processing itself — stays on the upload lane.
         _fin = _function("submit_finalize")
         for _call in _calls(_fin, "run_in_threadpool"):
-            self.assertEqual(ast.unparse(_call.args[0]), "FINALIZER.start")
-        self.assertTrue(_calls(_fin, "_run_upload"))
+            self.assertEqual(ast.unparse(_call.args[0]), "finalizer.start")
+        self.assertEqual(_handed_to_lane(_fin), ["finalizer.finalize"])
 
     def test_weight_streams_do_not_pin_a_request_thread(self):
         """`iterate_in_threadpool` holds one thread for the whole 1.3 GB response.

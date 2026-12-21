@@ -4,15 +4,18 @@ The app owns its services: it puts them on ``app.state`` at startup (see server.
 reach them with ``Depends``. A test builds its own app with its own services, or swaps one with
 ``app.dependency_overrides``.
 """
+import logging
 import re
-from typing import Annotated, Optional
+from typing import Annotated, Any, Optional
 
 from fastapi import Depends, Request
 
-from crowdgpt_server.bans import is_user_banned
+from crowdgpt_server.bans import is_blacklisted, is_client_banned, is_user_banned
 from crowdgpt_server.client_ip import get_client_ip
 from crowdgpt_server.auth.service import AuthLimits, ResetMail
 from crowdgpt_server.auth.store import UserStore
+
+log = logging.getLogger(__name__)
 
 
 async def get_users(request: Request) -> UserStore:
@@ -59,6 +62,24 @@ def get_client_key(request: Request) -> str:
 
 
 ClientKey = Annotated[str, Depends(get_client_key)]
+
+
+def banned_reason(request: Request) -> Optional[str]:
+    ck = get_client_key(request)
+    if is_client_banned(ck): return f"client banned ({ck})"
+    uid = user_id_from_key(ck)
+    if uid and is_user_banned(uid): return f"account suspended ({uid})"
+    if is_blacklisted(get_client_ip(request)): return "subnet temporarily blacklisted"
+    return None
+
+
+def remember_signing_key(orch: Optional[Any], client_key: str, request: Request) -> None:
+    """Stores the key a client signs its receipts with, if it sent one."""
+    pub = (request.headers.get("X-Client-Pubkey") or "").lower().strip()
+    if orch is None or len(pub) != 64 or any(c not in "0123456789abcdef" for c in pub):
+        return
+    try: orch.receipts.register_key(client_key, pub)
+    except Exception as e: log.warning(f"⚠️ client key persist failed: {e}")
 
 
 async def get_reset_mail(request: Request) -> Optional[ResetMail]:

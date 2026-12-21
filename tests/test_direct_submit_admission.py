@@ -7,12 +7,14 @@ chunked path, whose init checks pool membership first.
 """
 import asyncio
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 try:  # the CI job is standard-library only
     import torch  # noqa: F401
     from crowdgpt_server import server
     from crowdgpt_server.auth.store import session_key
+    from crowdgpt_server.uploads import router
     from fastapi import HTTPException
     from starlette.requests import Request
 except ImportError as _missing:  # pragma: no cover
@@ -46,8 +48,8 @@ class DirectSubmitAdmission(unittest.TestCase):
     def setUp(self):
         self.addCleanup(server.UPLOADS.direct.clear)
         server.UPLOADS.direct.clear()
-        for p in (mock.patch.object(server, "_run_upload", self._fake_process),
-                  mock.patch.object(server.UPLOADS, "check_space", lambda: None),
+        self.run_upload = self._fake_process
+        for p in (mock.patch.object(server.UPLOADS, "check_space", lambda: None),
                   mock.patch.dict(server.round_state, {"is_aggregating": False})):
             p.start(); self.addCleanup(p.stop)
         self.processed = 0
@@ -57,7 +59,10 @@ class DirectSubmitAdmission(unittest.TestCase):
         return {"status": "success"}
 
     def _submit(self, request):
-        return asyncio.run(server.submit_delta(request))
+        return asyncio.run(router.submit_delta(
+            request, orch=server.ORCH, versions=server.CLIENT_VERSIONS, live=server.app.state.live_clients,
+            uploads=server.UPLOADS, intake=server.INTAKE, finalizer=server.FINALIZER,
+            lane=SimpleNamespace(run=self.run_upload)))
 
     def test_a_body_over_the_direct_limit_is_refused_before_it_is_read(self):
         body = _Body()
@@ -96,9 +101,9 @@ class DirectSubmitAdmission(unittest.TestCase):
 
     def test_a_failed_upload_also_gives_its_slot_back(self):
         async def boom(*args): raise HTTPException(status_code=403, detail="ticket_missing")
-        with mock.patch.object(server, "_run_upload", boom):
-            with self.assertRaises(HTTPException):
-                self._submit(_request(_Body()))
+        self.run_upload = boom
+        with self.assertRaises(HTTPException):
+            self._submit(_request(_Body()))
         self.assertEqual(server.UPLOADS.direct.get(PEER_IP, 0), 0)
 
 

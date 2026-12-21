@@ -148,7 +148,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, JSONResponse, FileResponse
 import anyio
 from starlette.concurrency import run_in_threadpool
-from starlette.requests import ClientDisconnect
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
@@ -194,13 +193,13 @@ from crowdgpt_server.solo_check import (DEFAULT_FLOOR, accept_unmeasured, check_
                         summarise, verdict_by_replay)
 from crowdgpt_server.public_log import PUB, PublicLog   # public event log + loss history
 from crowdgpt_server import bans
-from crowdgpt_server.bans import byzantine_flag_counts, expire as expire_bans, is_blacklisted, is_client_banned, is_user_banned
+from crowdgpt_server.bans import byzantine_flag_counts, expire as expire_bans
 from crowdgpt_server.client_version import ClientVersionGate
 from crowdgpt_server.client_ip import TRUSTED_PROXY_NETS, get_client_ip, get_subnet
 from crowdgpt_server.admin import accounts as account_admin_router, geo as geo_admin_router, moderation as moderation_router, pools as pool_admin_router, rounds as round_admin_router
 from crowdgpt_server.admin.dependencies import Coordinator, require_admin
 from crowdgpt_server.auth import router as auth_router
-from crowdgpt_server.auth.dependencies import get_client_key, user_id_from_key
+from crowdgpt_server.auth.dependencies import banned_reason, get_client_key, remember_signing_key, user_id_from_key
 from crowdgpt_server.public_records import router as records_router
 from crowdgpt_server.dataset.chunks import ChunkSchedule, find_hf_chunks, find_local_chunks
 from crowdgpt_server.dataset.state import DatasetState
@@ -232,10 +231,12 @@ from crowdgpt_server.pools.waiting import WaitingClients
 from crowdgpt_server.status import router as status_router
 from crowdgpt_server.status.dependencies import ServerInfo
 from crowdgpt_server.uploads import objects as object_router
+from crowdgpt_server.uploads import router as upload_router
 from crowdgpt_server.uploads.dependencies import ObjectUploads
 from crowdgpt_server.uploads.finalize import UploadFinalizer
-from crowdgpt_server.uploads.owners import assert_owner
-from crowdgpt_server.uploads.sessions import UploadSessions, valid_upload_id
+from crowdgpt_server.uploads.intake import UploadIntake, UploadLimits
+from crowdgpt_server.uploads.lane import UploadLane
+from crowdgpt_server.uploads.sessions import UploadSessions
 from crowdgpt_server.proposals import router as proposals_router
 from crowdgpt_server.auth.dependencies import get_current_user
 from crowdgpt_server.auth.service import AuthLimits, ResetMail
@@ -1885,13 +1886,6 @@ def _ticket_rejection(client_key: str, task_id: Optional[str] = None,
         log.warning(f"⚠️ ticket validation failed: {e}")
         return "ticket_unavailable"
 
-def _capture_client_key(client_key: str, request: Request) -> None:
-    pub = (request.headers.get("X-Client-Pubkey") or "").lower().strip()
-    if ORCH is None or len(pub) != 64 or any(c not in "0123456789abcdef" for c in pub):
-        return
-    try: ORCH.receipts.register_key(client_key, pub)
-    except Exception as e: log.warning(f"⚠️ client key persist failed: {e}")
-
 def _check_receipt(client_key: str, init_meta: Optional[dict]) -> Optional[str]:
     receipt = (init_meta or {}).get("receipt")
     if not receipt: return None
@@ -2296,24 +2290,14 @@ _commit_lock = threading.Lock()
 #
 #   control plane  anyio's default pool (CROWDGPT_REQUEST_THREADS, default 24)
 #                  /fl/task, /fl/heartbeat, /fl/round_status, /api/*    — milliseconds
-#   upload lane    own ThreadPoolExecutor, sized to the disk concurrency the coordinator
+#   upload lane    uploads/lane.py: own ThreadPoolExecutor, sized to the disk concurrency the coordinator
 #                  allows.  Waiting for a slot now costs a queue entry, not a held thread.
 #   bulk lane      own pool for weight-stream chunk encoding, so 100 downloads do not each
 #                  pin a worker for the length of a 1.3 GB response.
-_UPLOAD_WORKERS = max(2, int(HARDEN["MAX_CONCURRENT_UPLOADS"]))
+UPLOAD_LANE = UploadLane(workers=max(2, int(HARDEN["MAX_CONCURRENT_UPLOADS"])))
 _BULK_WORKERS = 8
-_UPLOAD_EXEC: Optional[ThreadPoolExecutor] = None
 _BULK_EXEC: Optional[ThreadPoolExecutor] = None
 _stream_lock = threading.Lock()
-
-
-def _upload_executor() -> ThreadPoolExecutor:
-    global _UPLOAD_EXEC
-    with _stream_lock:
-        if _UPLOAD_EXEC is None:
-            _UPLOAD_EXEC = ThreadPoolExecutor(max_workers=_UPLOAD_WORKERS,
-                                              thread_name_prefix="crowd-upload")
-        return _UPLOAD_EXEC
 
 
 def _bulk_executor() -> ThreadPoolExecutor:
@@ -2323,12 +2307,6 @@ def _bulk_executor() -> ThreadPoolExecutor:
             _BULK_EXEC = ThreadPoolExecutor(max_workers=_BULK_WORKERS,
                                             thread_name_prefix="crowd-bulk")
         return _BULK_EXEC
-
-
-async def _run_upload(fn, *args):
-    """Heavy delta work (decompress, parse, store) — never on the request pool."""
-    return await asyncio.get_running_loop().run_in_executor(
-        _upload_executor(), functools.partial(fn, *args))
 
 
 async def _run_bulk(fn, *args):
@@ -2457,14 +2435,6 @@ def _parse_tokens_per_sec(v) -> Optional[float]:
 # ============ CLIENT IDENTITY ============
 COUNTRY_LOOKUP = CountryLookup(BASE_DIR / "GeoLite2-Country.mmdb")
 COUNTRIES = CountryStore(DATA_DIR / "user_countries.json")
-
-def _banned_reason(request: Request) -> Optional[str]:
-    ck = get_client_key(request)
-    if is_client_banned(ck): return f"client banned ({ck})"
-    uid = user_id_from_key(ck)
-    if uid and is_user_banned(uid): return f"account suspended ({uid})"
-    if is_blacklisted(get_client_ip(request)): return "subnet temporarily blacklisted"
-    return None
 
 # ============ MINIMUM CLIENT VERSION ============
 CLIENT_VERSIONS = ClientVersionGate(CHECKPOINT_DIR / "min_client_version.json",
@@ -5568,6 +5538,16 @@ def _guarded_process(path: str, client_ip: str, client_key: str, request: Reques
         raise HTTPException(status_code=503, detail="Server busy", headers={"Retry-After": "120"})
     try: return process_compressed_payload(path, client_ip, client_key, request, init_meta)
     finally: upload_slots.release()
+
+INTAKE = UploadIntake(
+    UPLOADS, tasks=db["tasks"], pools=POOLS, users=USERS, round_state=round_state,
+    submissions=ORCH.submission if ORCH is not None else None, objects=OBJECT_STORE,
+    sizes=UploadLimits(direct_bytes=MAX_DIRECT_BODY_BYTES, total_bytes=MAX_TOTAL_UPLOAD_BYTES, chunk_bytes=MAX_CHUNK_BYTES,
+                       chunks=MAX_CHUNKS, engram_rows=ENG_NUM_BUCKETS,
+                       require_q4_engram=CLIENT_ENGRAM_CODEC == "q4" and ENGRAM_CODEC_POLICY == "reject"))
+FINALIZER = UploadFinalizer(
+    UPLOADS, users=USERS, submissions=ORCH.submission if ORCH is not None else None, objects=OBJECT_STORE,
+    process=_guarded_process, already_submitted=_already_submitted, duplicate_response=_duplicate_response, limits=HARDEN)
 def _log_hardening_summary():
     log.info("🛡️ Hardening: proxies=%s | quota client/subnet=%s/%s | krum f=%s ram=%dMB | "
              "slots=%s | loss=%s | cross-check=%s" % (
@@ -7041,6 +7021,11 @@ app.state.pool_times = POOL_TIMES
 app.include_router(status_router.router)
 app.state.object_uploads = ObjectUploads(store=OBJECT_STORE, tmp_dir=WORK_TMP, max_bytes=MAX_TOTAL_UPLOAD_BYTES)
 app.include_router(object_router.router)
+app.state.upload_sessions = UPLOADS
+app.state.upload_intake = INTAKE
+app.state.upload_finalizer = FINALIZER
+app.state.upload_lane = UPLOAD_LANE
+app.include_router(upload_router.router)
 @app.middleware("http")
 async def _measure_control_plane(request: Request, call_next):
     """Count control-plane bytes; bulk object PUTs are deliberately excluded."""
@@ -7135,7 +7120,7 @@ app.add_middleware(
 
 @app.get("/fl/heartbeat")
 def heartbeat(request: Request, taskId: Optional[str] = None):
-    if _banned_reason(request):
+    if banned_reason(request):
         return Response(content='{"status":"blocked"}', media_type="application/json")
     client_key = get_client_key(request)
     active_clients[client_key] = time.time()
@@ -7151,7 +7136,7 @@ def release_task(request: Request, taskId: str):
     """The client gives its pool task back because it can't finish it in time.  The member
     leaves the pool at once, so its seat can be offered while there is still time to use it,
     instead of the pool waiting POOL_COMPLETE_S for a delta that won't come."""
-    if _banned_reason(request):
+    if banned_reason(request):
         return Response(content='{"status":"blocked"}', media_type="application/json")
     client_key = get_client_key(request)
     active_clients[client_key] = time.time()
@@ -7163,7 +7148,7 @@ def release_task(request: Request, taskId: str):
 
 @app.get("/fl/round_status")
 def get_round_status(request: Request):
-    _reason = _banned_reason(request)
+    _reason = banned_reason(request)
     if _reason: raise HTTPException(status_code=403, detail=_reason)
     client_key = get_client_key(request)
     active_clients[client_key] = time.time()
@@ -7250,7 +7235,7 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
     if round_state.get("is_aggregating", False):
         return Response(content=json.dumps({"status": "wait", "message": "Server aggregating"}).encode(),
                         media_type="application/json", headers={"X-Status": "wait"})
-    _reason = _banned_reason(request)
+    _reason = banned_reason(request)
     if _reason: raise HTTPException(status_code=403, detail=_reason)
     _gate = CLIENT_VERSIONS.check(request)
     if _gate is not None: return _gate
@@ -7262,7 +7247,7 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
     if _model_gate is not None: return _model_gate
     client_ip = get_client_ip(request)
     client_key = get_client_key(request)
-    _capture_client_key(client_key, request)
+    remember_signing_key(ORCH, client_key, request)
     active_clients[client_key] = time.time()
     POOL_TIMES.asked(client_key)
     _cli_bs, _cli_bs_decl = _parse_client_batch_sizes(request.headers, globals().get("MODEL_VERSION", "v1.6"))
@@ -7390,264 +7375,6 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
     return StreamingResponse(_stream_task_weights(metadata, format, client_key, target_step=pool.get("base_step")),
         media_type="application/octet-stream", headers=headers)
 
-@app.post("/fl/submit")
-async def submit_delta(request: Request):
-    _reason = _banned_reason(request)
-    if _reason: raise HTTPException(status_code=403, detail=_reason)
-    _gate = CLIENT_VERSIONS.check(request)
-    if _gate is not None: return _gate
-    if round_state.get("is_aggregating", False):
-        raise HTTPException(status_code=503, detail="Server aggregating", headers={"Retry-After": "120"})
-    client_ip = get_client_ip(request)
-    client_key = get_client_key(request)
-    _capture_client_key(client_key, request)
-    active_clients[client_key] = time.time()
-    UPLOADS.check_space()
-    # The ticket is inside the body, so it can only be checked once the whole body is on disk.
-    # Admit before reading: refuse an oversized body from its Content-Length, and cap the direct
-    # uploads one sender holds at once. The client switches to the chunked path on 413/429.
-    try: declared = int(request.headers.get("content-length") or 0)
-    except ValueError: declared = 0
-    if declared > MAX_DIRECT_BODY_BYTES:
-        raise HTTPException(status_code=413, detail="Too large; use /fl/submit/init")
-    sender = user_id_from_key(client_key) or client_ip
-    if not UPLOADS.take_direct_slot(sender):
-        raise HTTPException(status_code=429, detail="Too many direct uploads at once; use /fl/submit/init",
-                            headers={"Retry-After": "30"})
-    temp_compressed = None
-    try:
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".bin.gz") as tmp_file:
-            temp_compressed = tmp_file.name
-        size = 0
-        try:
-            with open(temp_compressed, 'wb') as f:
-                async for chunk in request.stream():
-                    size += len(chunk)
-                    if size > MAX_DIRECT_BODY_BYTES:
-                        raise HTTPException(status_code=413, detail="Too large; use /fl/submit/init")
-                    f.write(chunk)
-        except ClientDisconnect:
-            raise HTTPException(status_code=499, detail="Client disconnected during upload")
-        if size == 0: raise HTTPException(status_code=400, detail="Empty upload")
-        return await _run_upload(_guarded_process, temp_compressed, client_ip, client_key, request, None)
-    finally:
-        UPLOADS.give_direct_slot(sender)
-        if temp_compressed and os.path.exists(temp_compressed):
-            try: os.unlink(temp_compressed)
-            except Exception: pass
-
-@app.post("/fl/submit/init")
-async def submit_init(request: Request):
-    _reason = _banned_reason(request)
-    if _reason: raise HTTPException(status_code=403, detail=_reason)
-    _gate = CLIENT_VERSIONS.check(request)
-    if _gate is not None: return _gate
-    if round_state.get("is_aggregating", False):
-        raise HTTPException(status_code=503, detail="Server aggregating", headers={"Retry-After": "120"})
-    client_ip = get_client_ip(request)
-    client_key = get_client_key(request)
-    _capture_client_key(client_key, request)
-    active_clients[client_key] = time.time()
-    UPLOADS.check_space()
-    try: data = await request.json()
-    except ClientDisconnect: raise HTTPException(status_code=499, detail="Client disconnected before init body")
-    except Exception: raise HTTPException(status_code=400, detail="Invalid JSON")
-    # Validation takes pool_lock and UPLOADS.lock (threading locks); keep them off the event loop.
-    return await _run_upload(_init_upload, request, data, client_ip, client_key)
-
-def _init_upload(request: Request, data: dict, client_ip: str, client_key: str):
-    required = ["taskId", "totalBytes", "chunkSize", "chunks", "checksum", "weightFormat", "hasEngram", "engramSparseCount"]
-    for k in required:
-        if k not in data: raise HTTPException(status_code=400, detail=f"Missing field: {k}")
-    task_id = str(data["taskId"])
-    if task_id not in db["tasks"]: raise HTTPException(status_code=404, detail="Task expired")
-
-    # NEW: fail fast if the submitter is not a member of the task's pool.
-    # Without this, an attacker holding one slot could use submit_init to
-    # start uploading deltas from other identities. Fail here (before any
-    # chunks are accepted) rather than at finalize time, so the attack
-    # never wastes server disk or bandwidth.
-    _task_meta = db["tasks"][task_id]
-    with pool_lock:
-        _pool = pools.get(_task_meta.get("poolId"))
-        if not _pool or _pool["status"] != "training" or client_key not in _pool["clients"]:
-            log.warning(f"🚫 {client_key}: submit_init for {task_id} rejected — not a pool member")
-            raise HTTPException(status_code=403, detail="Not a member of this pool")
-    try:
-        total_bytes = int(data["totalBytes"]); chunk_size = int(data["chunkSize"])
-        chunks = int(data["chunks"]); engram_sparse_count = int(data.get("engramSparseCount", 0) or 0)
-    except Exception: raise HTTPException(status_code=400, detail="Invalid numeric init fields")
-    if total_bytes <= 0 or total_bytes > MAX_TOTAL_UPLOAD_BYTES: raise HTTPException(400, "Invalid totalBytes")
-    if chunk_size <= 0 or chunk_size > MAX_CHUNK_BYTES: raise HTTPException(400, f"Invalid chunkSize")
-    if chunks <= 0 or chunks > MAX_CHUNKS: raise HTTPException(400, f"Invalid chunks")
-    if (chunks - 1) * chunk_size >= total_bytes or chunks * chunk_size < total_bytes:
-        raise HTTPException(400, "Inconsistent chunks/chunkSize/totalBytes")
-    checksum = str(data["checksum"]).lower()
-    if len(checksum) != 64 or not all(c in "0123456789abcdef" for c in checksum):
-        raise HTTPException(400, "Invalid checksum")
-    fmt = str(data.get("weightFormat", "bf16"))
-    if fmt not in ("bf16", "fp16", "fp8", "fp32"): raise HTTPException(400, f"Unsupported format: {fmt}")
-    has_engram = bool(data.get("hasEngram", False))
-    if engram_sparse_count < 0 or engram_sparse_count > ENG_NUM_BUCKETS: raise HTTPException(400, "Invalid engramSparseCount")
-    engram_codec = str(data.get("engramCodec") or "bf16").strip().lower()
-    if engram_codec not in ("bf16", "q4"):
-        raise HTTPException(400, f"Unsupported engram codec: {engram_codec}")
-    if (has_engram and engram_sparse_count > 0
-            and CLIENT_ENGRAM_CODEC == "q4" and engram_codec != "q4"
-            and ENGRAM_CODEC_POLICY == "reject"):
-        raise HTTPException(status_code=426, detail={
-            "status": "update_required",
-            "reason": "engram_q4_required",
-            "detail": "bf16 engram deltas are refused: update client.py (engramCodec=q4)",
-            "requires": {"engramCodec": "q4"}})
-    UPLOADS.check_admission(total_bytes)
-    auth_user = get_current_user(request, USERS)
-    upload_id = uuid.uuid4().hex
-    up_dir = UPLOADS.directory / upload_id
-    up_dir.mkdir(parents=True, exist_ok=True)
-    meta = {"taskId": task_id, "totalBytes": total_bytes, "chunkSize": chunk_size, "chunks": chunks,
-        "checksum": checksum, "weightFormat": fmt, "hasEngram": has_engram,
-        "engramSparseCount": engram_sparse_count, "engramCodec": engram_codec, "loss": data.get("loss"),
-        "localSteps": data.get("localSteps"), "tokensProcessed": data.get("tokensProcessed"),
-        "optimizerSteps": data.get("optimizerSteps"), "accum": data.get("accum"),
-        "loraRank": data.get("loraRank"), "isDelta": data.get("isDelta", True),
-        "crossCheckUsed": data.get("crossCheckUsed", False),
-        "actualSeed": data.get("actualSeed"), "actualSteps": data.get("actualSteps"),
-        "actualBatchSize": data.get("actualBatchSize"),
-        "actualOptimizer": data.get("actualOptimizer"),
-        "paradigm": data.get("paradigm") or "backprop",
-        "dilocoInner": data.get("dilocoInner") or 0,
-        "ticketId": data.get("ticketId"),
-        "checksum": checksum,
-        "receipt": data.get("receipt"),
-        "receiptSig": data.get("receiptSig"),
-        "clientPubkey": data.get("clientPubkey") or request.headers.get("X-Client-Pubkey")}
-    with UPLOADS.lock:
-        UPLOADS.by_id[upload_id] = {"dir": up_dir, "created": time.time(), "last_activity": time.time(),
-            "status": "open", "client_key": client_key, "client_ip": client_ip,
-            "user_uuid": auth_user["uuid"] if auth_user else None,
-            "chunks": chunks, "chunk_size": chunk_size, "total_bytes": total_bytes,
-            "checksum": checksum, "meta": meta, "received": set(),
-            "chunk_sizes": {}, "bytes_received": 0}
-    if ORCH is not None:
-        try:
-            ORCH.submission.begin_upload(client_key, upload_id=upload_id,
-                expected_bytes=total_bytes, chunk_size=chunk_size, chunks=chunks,
-                ticket_id=data.get("ticketId"), content_sha256=checksum,
-                ttl_s=UPLOAD_TTL_SECONDS)
-        except Exception as e:
-            log.warning(f"⚠️ upload persist failed: {e}")
-    response = {"uploadId": upload_id, "chunkSize": chunk_size, "chunks": chunks,
-                "totalBytes": total_bytes}
-    if OBJECT_STORE is not None:
-        try:
-            key = f"deltas/r{round_state['current_round']}/{client_key.replace(':', '_')}/{upload_id}.bin"
-            response["object"] = OBJECT_STORE.grant_put(
-                key, checksum, expires_s=UPLOAD_TTL_SECONDS).as_dict()
-            with UPLOADS.lock:
-                UPLOADS.by_id[upload_id]["object_key"] = key
-        except Exception as e:
-            log.warning(f"⚠️ object grant failed: {e}")
-    return response
-
-@app.post("/fl/submit/chunk")
-async def submit_chunk(request: Request, uploadId: str, index: int):
-    _reason = _banned_reason(request)
-    if _reason: raise HTTPException(status_code=403, detail=_reason)
-    if not valid_upload_id(uploadId): raise HTTPException(400, "Invalid uploadId")
-    with UPLOADS.lock:
-        up = UPLOADS.by_id.get(uploadId)
-        if not up: raise HTTPException(404, "Unknown uploadId")
-        if up.get("status") != "open": raise HTTPException(409, "Upload not open")
-        if index < 0 or index >= up["chunks"]: raise HTTPException(400, "Chunk out of range")
-        assert_owner(up, request, USERS)
-        up_dir = up["dir"]; up["last_activity"] = time.time()
-        chunk_limit = up["chunk_size"]
-    part_tmp = up_dir / f"part_{index:06d}.tmp"
-    part_final = up_dir / f"part_{index:06d}.bin"
-    h = hashlib.sha256(); size = 0
-    try:
-        with open(part_tmp, 'wb') as f:
-            try:
-                async for chunk in request.stream():
-                    size += len(chunk)
-                    if size > chunk_limit: raise HTTPException(413, "Chunk larger than declared chunkSize")
-                    f.write(chunk); h.update(chunk)
-            except ClientDisconnect:
-                raise HTTPException(status_code=499, detail="Client disconnected during chunk upload")
-        if size == 0: raise HTTPException(400, "Empty chunk")
-        expected_sha = request.headers.get("X-Chunk-Sha256")
-        if expected_sha and expected_sha.lower() != h.hexdigest():
-            raise HTTPException(400, "Checksum mismatch")
-        try:
-            os.replace(part_tmp, part_final)
-        except FileNotFoundError:
-            # Concurrent retry for the same (uploadId, index) already won the race
-            # and renamed the file. If the resulting .bin looks right, treat this
-            # request as a successful duplicate instead of a 500.
-            if not (part_final.exists() and part_final.stat().st_size == size):
-                raise
-            with UPLOADS.lock:
-                up = UPLOADS.by_id.get(uploadId)
-                if up:
-                    old = up["chunk_sizes"].get(index, 0)
-                    up["chunk_sizes"][index] = size
-                    up["bytes_received"] = up["bytes_received"] - old + size
-                    up["received"].add(index)
-                    up["last_activity"] = time.time()
-            return {"ok": True, "index": index, "size": size, "duplicate": True,
-                    "receivedChunks": len(up["received"]) if up else 0,
-                    "totalChunks": up["chunks"] if up else 0}
-        with UPLOADS.lock:
-            up = UPLOADS.by_id.get(uploadId)
-            if not up: raise HTTPException(404, "Unknown uploadId")
-            old = up["chunk_sizes"].get(index, 0)
-            if up["bytes_received"] - old + size > up["total_bytes"]:
-                part_final.unlink(missing_ok=True)
-                raise HTTPException(413, "Upload larger than declared totalBytes")
-            up["chunk_sizes"][index] = size
-            up["bytes_received"] = up["bytes_received"] - old + size
-            up["received"].add(index); up["last_activity"] = time.time()
-        if ORCH is not None:
-            try: ORCH.submission.mark_chunk(uploadId, index, size=size)
-            except Exception as e: log.warning(f"⚠️ chunk persist failed: {e}")
-        return {"ok": True, "index": index, "size": size,
-                "receivedChunks": len(up["received"]), "totalChunks": up["chunks"]}
-    finally:
-        try:
-            if part_tmp.exists(): part_tmp.unlink()
-        except Exception: pass
-
-FINALIZER = UploadFinalizer(
-    UPLOADS, users=USERS, submissions=ORCH.submission if ORCH is not None else None, objects=OBJECT_STORE,
-    process=_guarded_process, already_submitted=_already_submitted, duplicate_response=_duplicate_response, limits=HARDEN)
-
-@app.post("/fl/submit/finalize")
-async def submit_finalize(request: Request):
-    _reason = _banned_reason(request)
-    if _reason: raise HTTPException(status_code=403, detail=_reason)
-    if round_state.get("is_aggregating", False):
-        raise HTTPException(status_code=503, detail="Round ended; retry next round", headers={"Retry-After": "120"})
-    try: data = await request.json()
-    except ClientDisconnect: raise HTTPException(status_code=499, detail="Client disconnected before finalize body")
-    except Exception: raise HTTPException(400, "Invalid JSON")
-    upload_id = data.get("uploadId")
-    if not valid_upload_id(upload_id): raise HTTPException(400, "Invalid uploadId")
-    if data.get("async"):
-        # Registering/spawning is a dict write + thread start — keep it off the bounded
-        # upload executor so a burst of heavy submits cannot delay the 202.
-        return await run_in_threadpool(FINALIZER.start, request, data, upload_id)
-    # Assembling and hashing the upload reads up to several GB; do it in a worker thread.
-    return await _run_upload(FINALIZER.finalize, request, data, upload_id)
-
-@app.get("/fl/submit/status")
-async def submit_status(request: Request, uploadId: str, taskId: Optional[str] = None):
-    _reason = _banned_reason(request)
-    if _reason: raise HTTPException(status_code=403, detail=_reason)
-    if not valid_upload_id(uploadId): raise HTTPException(400, "Invalid uploadId")
-    # The poll must answer while the coordinator is busy: never queue it behind
-    # whole-delta processing on the bounded upload executor.
-    return await run_in_threadpool(FINALIZER.status, uploadId, request, taskId)
 
 # ============ ADMIN ROUTES ============
 @app.post("/api/admin/reload", dependencies=[Depends(require_admin)])
