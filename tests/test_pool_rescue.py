@@ -17,7 +17,7 @@ from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.dataset.state import DatasetState
 from crowdgpt_server.pools.compat import Compatibility
 from crowdgpt_server.pools.sizing import TaskSizer
-from pool_services import matchmaker, rescue_seats
+from pool_services import lifecycle, matchmaker, rescue_seats
 from server_source import SERVER_PY as SERVER
 SOURCE = SERVER.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE)
@@ -139,18 +139,18 @@ class OpenSeatTests(unittest.TestCase):
 
 class CompletionRuleTests(unittest.TestCase):
     def _ns(self):
-        return _load(("_maybe_complete_pool",), _ns())
+        return lifecycle(_ns())
 
     def test_complete_rule_without_rescue_unchanged(self):
         ns, now = self._ns(), time.time()
         pool = _pool(clients=["a", "b"], deltas={"a": "pa"}, activated_at=now - 100)
-        self.assertFalse(ns["_maybe_complete_pool"](pool))
+        self.assertFalse(ns.maybe_complete(pool))
         self.assertEqual(pool["status"], "training")
         pool = _pool(clients=["a", "b"], deltas={"a": "pa", "b": "pb"}, activated_at=now - 100)
-        self.assertTrue(ns["_maybe_complete_pool"](pool))
+        self.assertTrue(ns.maybe_complete(pool))
         self.assertEqual(pool["status"], "completing")
         pool = _pool(clients=["a", "b"], deltas={"a": "pa"}, activated_at=now - 5000)
-        self.assertTrue(ns["_maybe_complete_pool"](pool))
+        self.assertTrue(ns.maybe_complete(pool))
 
     def _rescued(self, deltas, deadline, clients=("a", "b", "c")):
         return _pool(clients=list(clients), deltas=deltas, activated_at=time.time() - 5000,
@@ -160,15 +160,15 @@ class CompletionRuleTests(unittest.TestCase):
     def test_complete_rule_with_rescue(self):
         ns, now = self._ns(), time.time()
         pool = self._rescued({"a": "pa"}, now + 600)
-        self.assertFalse(ns["_maybe_complete_pool"](pool))
+        self.assertFalse(ns.maybe_complete(pool))
         self.assertEqual(pool["status"], "training")
         pool = self._rescued({"a": "pa", "c": "pc"}, now + 600)
-        self.assertTrue(ns["_maybe_complete_pool"](pool))
+        self.assertTrue(ns.maybe_complete(pool))
         self.assertEqual(pool["status"], "completing")
         pool = self._rescued({"a": "pa"}, now - 1)
-        self.assertTrue(ns["_maybe_complete_pool"](pool))
+        self.assertTrue(ns.maybe_complete(pool))
         pool = self._rescued({}, now - 1)
-        self.assertFalse(ns["_maybe_complete_pool"](pool))
+        self.assertFalse(ns.maybe_complete(pool))
 
     def test_open_seat_does_not_close_on_the_one_delta_left(self):
         # Silent case: only the member that delivered is left in clients.  The old rule
@@ -176,7 +176,7 @@ class CompletionRuleTests(unittest.TestCase):
         ns, now = self._ns(), time.time()
         pool = self._rescued({"a": "pa"}, now + 600, clients=("a",))
         pool["rescue"]["open"] = True
-        self.assertFalse(ns["_maybe_complete_pool"](pool))
+        self.assertFalse(ns.maybe_complete(pool))
 
 
 
@@ -390,12 +390,12 @@ class CleanupTickTests(unittest.TestCase):
         self.spawned = []
         ns = _ns(pool_lock=threading.Lock(), pools={}, client_pool_map={}, active_clients={},
                  FL_CONFIG={"IP_TIMEOUT_S": 900},
-                 _spawn_pool_completion=self.spawned.append,
+                 complete=self.spawned.append,
                  _persist_pool_verdicts=lambda pool, survivors: None,
                  POOL_TIMES=SimpleNamespace(ended=lambda pool, outcome, now=None: self.ended.append(outcome)))
         self.ended = []
-        self.ns = _load(("_pool_cleanup_tick", "_maybe_complete_pool", "_after_member_left", "_pub_pool_result"),
-                        _with_seats(ns))
+        self.ns = _load(("_pub_pool_result",), _with_seats(ns))
+        self.tick = lifecycle(ns).tick
         self.now = time.time()
 
     def _add(self, clients, deltas, age=600, **over):
@@ -417,7 +417,7 @@ class CleanupTickTests(unittest.TestCase):
     def test_silent_member_opens_seat_instead_of_closing(self):
         p = self._add(["a", "b"], ["a"])
         self._seen("a", 10); self._seen("b", 1000)
-        self.ns["_pool_cleanup_tick"]()
+        self.tick()
         self.assertEqual(p["clients"], ["a"])
         self.assertEqual(p["left"], ["b"])
         self.assertNotIn("b", self.ns["client_pool_map"])
@@ -428,14 +428,14 @@ class CleanupTickTests(unittest.TestCase):
     def test_silent_member_is_marked_silent(self):
         p = self._add(["a", "b"], ["a"])
         self._seen("a", 10); self._seen("b", 1000)
-        self.ns["_pool_cleanup_tick"]()
+        self.tick()
         self.assertEqual(p["left_why"], {"b": "silent"})
 
     def test_silent_member_old_rule_when_not_eligible(self):
         self.ns["MATCHMAKING"]["RESCUE_ENABLED"] = False
         p = self._add(["a", "b"], ["a"])
         self._seen("a", 10); self._seen("b", 1000)
-        self.ns["_pool_cleanup_tick"]()
+        self.tick()
         self.assertEqual(p["status"], "completing")
         self.assertEqual(self.spawned, [p])
         self.assertNotIn("rescue", p)
@@ -443,21 +443,21 @@ class CleanupTickTests(unittest.TestCase):
     def test_deadline_with_one_delta_opens_seat_and_keeps_slow_member(self):
         p = self._add(["a", "b"], ["a"], age=4600)
         self._seen("a", 10); self._seen("b", 10)
-        self.ns["_pool_cleanup_tick"]()
+        self.tick()
         self.assertEqual(p["rescue"]["reason"], "deadline")
         self.assertEqual(p["clients"], ["a", "b"])
         self.assertEqual(self.ns["client_pool_map"]["b"], "p1")
         self.assertEqual(p["status"], "training")
         self.assertEqual(self.spawned, [])
         # The next tick leaves it alone: the old 75 min timeout no longer applies.
-        self.ns["_pool_cleanup_tick"]()
+        self.tick()
         self.assertEqual(self.spawned, [])
         self.assertIn("p1", self.ns["pools"])
 
     def test_deadline_without_any_delta_still_releases(self):
         p = self._add(["a", "b"], [], age=4600)
         self._seen("a", 10); self._seen("b", 10)
-        self.ns["_pool_cleanup_tick"]()
+        self.tick()
         self.assertNotIn("rescue", p)
         self.assertNotIn("p1", self.ns["pools"])
 
@@ -472,14 +472,14 @@ class CleanupTickTests(unittest.TestCase):
 
     def test_rescue_expires_into_discard(self):
         p = self._rescued(["a", "b"], ["a"], deadline_in=-1)
-        self.ns["_pool_cleanup_tick"]()
+        self.tick()
         self.assertEqual(len(self._events("expired")), 1)
         self.assertEqual(p["status"], "completing")
         self.assertEqual(self.spawned, [p])
 
     def test_rescue_expires_with_no_delta_releases(self):
         p = self._rescued(["a", "b"], [], deadline_in=-1)
-        self.ns["_pool_cleanup_tick"]()
+        self.tick()
         self.assertNotIn("p1", self.ns["pools"])
         self.assertNotIn("a", self.ns["client_pool_map"])
         self.assertNotIn("b", self.ns["client_pool_map"])
@@ -490,7 +490,7 @@ class CleanupTickTests(unittest.TestCase):
         # Deadline seat still open, then the slow member disappears: the seat stays up.
         p = self._rescued(["a", "b"], ["a"], deadline_in=1800)
         self._seen("b", 1000)
-        self.ns["_pool_cleanup_tick"]()
+        self.tick()
         self.assertEqual(p["clients"], ["a"])
         self.assertIs(p["rescue"]["open"], True)
         self.assertEqual(p["status"], "training")
@@ -500,7 +500,7 @@ class CleanupTickTests(unittest.TestCase):
         p = self._rescued(["a", "c"], ["a"], deadline_in=1800, by="c")
         p["rescue"]["reason"] = "silent"
         self._seen("c", 1000)
-        self.ns["_pool_cleanup_tick"]()
+        self.tick()
         self.assertEqual(p["clients"], ["a"])
         self.assertEqual(p["rescue"]["by"], "c")
         self.assertEqual(self._events("opened"), [])
@@ -510,7 +510,7 @@ class CleanupTickTests(unittest.TestCase):
         # Seat opened before any delta; then the last member goes quiet too.
         p = self._rescued(["a"], [], deadline_in=1800)
         self._seen("a", 1000)
-        self.ns["_pool_cleanup_tick"]()
+        self.tick()
         self.assertNotIn("p1", self.ns["pools"])
         self.assertEqual(self.spawned, [])
         self.assertEqual(self.ended, ["abandoned"])
@@ -522,7 +522,7 @@ class CleanupTickTests(unittest.TestCase):
         del p["base_step"]
         self.ns["MODEL"].step = 10_000
         self._seen("a", 10); self._seen("b", 10)
-        self.ns["_pool_cleanup_tick"]()
+        self.tick()
         self.assertNotIn("rescue", p)
         self.assertEqual(p["status"], "completing")
         self.assertEqual(self.spawned, [p])
@@ -543,14 +543,14 @@ class ReleaseTaskTests(unittest.TestCase):
                  ORCH=None,
                  POOL_TIMES=SimpleNamespace(ended=lambda pool, outcome, now=None: self.ended.append(outcome)))
         self.ended = []
-        self.ns = _load(("_release_task", "_after_member_left", "_maybe_complete_pool"), _with_seats(ns))
+        self.ns = _with_seats(ns)
         self.now = time.time()
         self.p1 = _pool(clients=["a", "b"], deltas={}, task_id="t1", activated_at=self.now - 600)
         ns["pools"]["p1"] = self.p1
         ns["client_pool_map"].update(a="p1", b="p1")
 
     def _release(self, key="b", task="t1"):
-        return self.ns["_release_task"](task, key, self.now)
+        return lifecycle(self.ns).release(task, key, self.now)
 
     def test_release_opens_seat(self):
         self.p1["deltas"] = {"a": "pa"}

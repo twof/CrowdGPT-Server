@@ -106,7 +106,7 @@ class CleanupTest(unittest.TestCase):
             "db": {"tasks": {}, "shardMeta": {}, "pendingSubmissions": {}},
             "FL_CONFIG": {"IP_TIMEOUT_S": 60, "SHARD_TIMEOUT_S": 60, "CLEANUP_INTERVAL_S": 0},
             "DELTA_TEMP_DIR": _DeltaDir(), "_cleanup_expired_uploads": noop,
-            "_sweep_orphans": noop, "_pool_cleanup_tick": noop,
+            "_sweep_orphans": noop, "LIFECYCLE": SimpleNamespace(tick=noop),
             # _cleanup_tick sweeps orphans under pool_lock against live pools/deltas
             "pool_lock": threading.Lock(), "pools": {}, "ready_pools": [], "_inflight_agg_deltas": {},
         })

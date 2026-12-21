@@ -25,7 +25,7 @@ from crowdgpt_server.dataset.chunks import ChunkSchedule, find_local_chunks
 from crowdgpt_server.dataset.state import DatasetState
 from crowdgpt_server.pools.compat import Compatibility, norm_opt
 from crowdgpt_server.pools.store import PoolStore
-from pool_services import activator, rescue_seats
+from pool_services import activator, lifecycle, rescue_seats
 from server_source import SERVER_PY as SERVER
 SOURCE = SERVER.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE)
@@ -700,39 +700,32 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
         self.assertFalse(lock.held)
 
     def test_torch_poll_recovers_lost_fla_release_only_for_unsubmitted_work(self):
-        import threading
         pool = dict(pool_id="p", task_id="t", round=1, status="training",
                     target_autocast="bf16", target_deltanet_kernel="fla",
                     clients=["a", "b"], deltas={"b": "delivered"})
         completed = []
-        ns = dict(time=time, log=logging.getLogger(__name__), Optional=Optional, Tuple=Tuple,
-                  MODEL_VERSION="v1.7", ORCH=None, pool_lock=threading.RLock(),
-                  client_pool_map={"a": "p", "b": "p"}, pools={"p": pool},
-                  round_state={"current_round": 1}, db={"tasks": {"t": {"poolId": "p", "round": 1}}},
-                  _after_member_left=lambda *a: True, _spawn_pool_completion=completed.append)
-        _load(("_release_task", "_reconcile_training_assignment"), ns)
-        active = ns["_reconcile_training_assignment"]
+        by_client = {"a": "p", "b": "p"}
+        pools = lifecycle(dict(MODEL_VERSION="v1.7", pools={"p": pool}, client_pool_map=by_client,
+                               round_state={"current_round": 1}, db={"tasks": {"t": {"poolId": "p", "round": 1}}},
+                               complete=completed.append))
+        active = pools.reconcile
         self.assertTrue(active("a", "fla"))
         self.assertTrue(active("a", ""))
         self.assertTrue(active("b", "torch"))
-        ns["MODEL_VERSION"] = "v1.6"
+        pools.model_version = "v1.6"
         self.assertTrue(active("a", "torch"))
-        ns["MODEL_VERSION"] = "v1.7"
+        pools.model_version = "v1.7"
         pool["target_autocast"] = "fp32"  # already served as torch
         self.assertTrue(active("a", "torch"))
         pool["target_autocast"] = "bf16"
         self.assertFalse(active("a", "torch"))
         self.assertFalse(active("a", "torch"))
-        self.assertEqual(ns["client_pool_map"], {"b": "p"})
+        self.assertEqual(by_client, {"b": "p"})
         self.assertEqual(pool["clients"], ["b"])
         self.assertEqual(pool["deltas"], {"b": "delivered"})
         self.assertEqual(completed, [pool])
 
     def test_v17_fla_release_allows_rejoin_as_torch_without_removing_peer(self):
-        import threading
-        log = logging.getLogger("test_fla_release")
-        log.addHandler(logging.NullHandler())
-
         pools = {
             "p_fla": {
                 "pool_id": "p_fla",
@@ -767,33 +760,27 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
                        "vram_gb": 32.0, "bs": 2, "deltanet_kernel": "torch", "engram": True, "compiled": False},
         }
         ns = {
-            "time": time, "log": log,
-            "Optional": Optional, "Tuple": Tuple, "List": List, "Dict": Dict,
             "MODEL_VERSION": "v1.7",
             "MODEL_CONFIG": {"maxSeqLen": 4096},
             "CROSS_CHECK": {"TARGET_BATCH_SIZE": 2},
-            "MATCHMAKING": {"RESCUE_DL_MARGIN_S": 300},
+            "MATCHMAKING": {"POOL_SIZE": 2, "RESCUE_DL_MARGIN_S": 300},
             "CROWDGPT_MAX_STALE_STEPS": 10,
             "MODEL": ModelState(step=10),
-            "pool_lock": threading.RLock(),
             "pools": pools,
             "client_pool_map": client_pool_map,
             "client_hardware": client_hardware,
             "round_state": {"current_round": 1},
             "db": {"tasks": {"round_1_p_fla": {"poolId": "p_fla", "round": 1}}},
-            "ORCH": None,
             "POOL_TIMES": SimpleNamespace(ended=lambda *a, **kw: None),
             "POOL_STORE": mock.Mock(),
-            "_after_member_left": lambda pool, why, now: False,
             "COMPAT": Compatibility(client_hardware, bf16="strict", model_version="v1.7"),
             "SIZER": None,
         }
         for hw in client_hardware.values(): hw["tok_s"] = 4000.0
         rescue = rescue_seats(ns)
-        _load(("_release_task",), ns)
 
         # 1. user:a releases the incompatible fla task after CohortKernelAbort
-        status, to_complete = ns["_release_task"]("round_1_p_fla", "user:a", time.time())
+        status, to_complete = lifecycle(ns).release("round_1_p_fla", "user:a", time.time())
         self.assertEqual(status, "released")
         self.assertIsNone(to_complete)
         # user:a is detached; peer user:b stays intact in p_fla

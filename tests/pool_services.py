@@ -8,6 +8,7 @@ from crowdgpt_server.dataset.state import DatasetState
 from crowdgpt_server.geo.dependencies import LiveClients
 from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.pools.activation import PoolActivator
+from crowdgpt_server.pools.lifecycle import PoolLifecycle
 from crowdgpt_server.pools.matchmaker import Matchmaker
 from crowdgpt_server.pools.rescue import RescueSeats
 from crowdgpt_server.pools.state import PoolState
@@ -16,6 +17,11 @@ from crowdgpt_server.pools.waiting import WaitingClients
 
 def _pools(ns: dict) -> PoolState:
     return PoolState(by_id=ns.get("pools", {}), by_client=ns.get("client_pool_map", {}))
+
+
+def _live(ns: dict) -> LiveClients:
+    return LiveClients(active=ns.get("active_clients", {}), hardware=ns.get("client_hardware", {}),
+                       round_state=ns.get("round_state", {}), config=ns.get("FL_CONFIG", {"IP_TIMEOUT_S": 900}))
 
 
 def _publog(ns: dict):
@@ -41,10 +47,17 @@ def activator(ns: dict) -> PoolActivator:
 
 
 def matchmaker(ns: dict, activate=None) -> Matchmaker:
-    live = LiveClients(active=ns.get("active_clients", {}), hardware=ns.get("client_hardware", {}),
-                       round_state=ns.get("round_state", {}), config=ns.get("FL_CONFIG", {"IP_TIMEOUT_S": 900}))
     return Matchmaker(
-        _pools(ns), live, waiting=ns.get("WAITING") or WaitingClients(),
+        _pools(ns), _live(ns), waiting=ns.get("WAITING") or WaitingClients(),
         rescue=ns.get("RESCUE") or mock.Mock(take=lambda *a: None), compat=ns["COMPAT"],
         store=ns.get("POOL_STORE") or mock.Mock(), activate=activate, tasks=ns.get("db", {"tasks": {}})["tasks"],
         matchmaking=ns["MATCHMAKING"], power=ns.get("POWER", {}))
+
+
+def lifecycle(ns: dict, activate=None) -> PoolLifecycle:
+    return PoolLifecycle(
+        _pools(ns), _live(ns), rescue=ns.get("RESCUE") or mock.Mock(open=lambda *a: False), activate=activate,
+        store=ns.get("POOL_STORE") or mock.Mock(), times=ns.get("POOL_TIMES") or mock.Mock(), publog=_publog(ns),
+        tasks=ns.get("db", {"tasks": {}})["tasks"], matchmaking=ns.get("MATCHMAKING", {"POOL_SIZE": 2}),
+        cross_check=ns.get("CROSS_CHECK", {}), model_version=ns.get("MODEL_VERSION", "v1.6"),
+        complete=ns.get("complete") or mock.Mock())
