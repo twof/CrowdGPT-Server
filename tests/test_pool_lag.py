@@ -117,7 +117,7 @@ class CompletePoolPassesBaseStep(unittest.TestCase):
             "VERDICTS": mock.Mock(),
             "pool_delta_stats": lambda survivors: {"tokens": 100, "optimizerSteps": 500},
             "any_sparse": lambda survivors, n: False,
-            "_merge_pool_deltas": lambda pid, survivors: "/tmp/merged.delta",
+            "MERGER": mock.Mock(merge=lambda pid, survivors: "/tmp/merged.delta"),
             "_merge_power_solo": lambda pool, survivors: None,
             "_wait_no_serving": lambda: None,
             "apply_round_aggregation": lambda entries: applied.extend(entries),

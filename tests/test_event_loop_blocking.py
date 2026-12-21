@@ -122,10 +122,10 @@ class AsyncHandlerTest(unittest.TestCase):
 class PoolMergeTest(unittest.TestCase):
     def test_merge_runs_outside_pool_lock(self):
         sync = _function("_complete_pool_sync")
-        self.assertTrue(_calls(sync, "_merge_pool_deltas"))
+        self.assertTrue(_calls(sync, "merge"))
         for w in ast.walk(sync):
             if isinstance(w, ast.With) and any(getattr(i.context_expr, "id", None) == "pool_lock" for i in w.items):
-                self.assertFalse(_calls(w, "_merge_pool_deltas"))
+                self.assertFalse(_calls(w, "merge"))
 
 
 class LoginTest(unittest.TestCase):

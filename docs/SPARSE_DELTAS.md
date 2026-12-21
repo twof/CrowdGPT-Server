@@ -41,7 +41,7 @@ old arithmetic exactly.
    cross-check's `searchsorted` needs, and summing repeats means the stored vector equals what
    `index_add_` will apply. Without that, a peer could ship one coordinate *k* times and pass a
    norm cap computed from the entry list while writing *k*× the value.
-3. **Never merges a sparse pool.** `_merge_pool_deltas_locked` reads deltas densely, so merging
+3. **Never merges a sparse pool.** `DeltaMerger` reads deltas densely, so merging
    four sparse peers would need ~10 GB of RAM to produce a file larger than its inputs. The
    pool's deltas are applied separately with their token weights, which is the same weighted
    mean: `eff = pool_w × weight` over weights that already sum to 1.

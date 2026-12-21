@@ -192,7 +192,7 @@ class CompletePoolOutcome(unittest.TestCase):
             "POOL_STORE": mock.Mock(),
             "CROSS_CHECKS": mock.Mock(run=cross_check), "VERDICTS": mock.Mock(),
             "pool_delta_stats": lambda s: {"tokens": 100, "optimizerSteps": 500},
-            "any_sparse": lambda s, n: False, "_merge_pool_deltas": lambda pid, s: "/tmp/merged.delta",
+            "any_sparse": lambda s, n: False, "MERGER": mock.Mock(merge=lambda pid, s: "/tmp/merged.delta"),
             "_merge_power_solo": lambda pool, s: None, "_wait_no_serving": lambda: None,
             "apply_round_aggregation": lambda entries: applied.extend(entries),
             "_protect_agg_deltas": lambda entries: None, "_release_agg_deltas": lambda entries: None,

@@ -684,7 +684,7 @@ class OnlineThroughputAndStalenessTests(unittest.TestCase):
                 "CROSS_CHECKS": mock.Mock(run=lambda p: [(list(p["deltas"].values())[0], 1.0)]),
                 "pool_delta_stats": lambda s: {"tokens": 1000, "optimizerSteps": 10},
                 "any_sparse": lambda s, n: True,
-                "_merge_pool_deltas": lambda *a, **kw: None,
+                "MERGER": mock.Mock(),
                 "_merge_power_solo": lambda *a, **kw: None,
                 "_wait_no_serving": lambda: None,
                 "apply_round_aggregation": _fake_apply,

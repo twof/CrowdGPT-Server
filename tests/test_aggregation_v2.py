@@ -20,6 +20,7 @@ from unittest.mock import patch
 import numpy as np
 import torch
 from crowdgpt_server import server  # noqa: E402
+from crowdgpt_server.deltas.merge import DeltaMerger
 from crowdgpt_server.model.state import ModelState
 
 
@@ -563,7 +564,8 @@ class AggregationV2Test(unittest.TestCase):
         b = self.delta_path("m_b")
         write_delta(a, [1.0] * MODEL_SIZE, opt_steps=2, tokens=1_000_000)
         write_delta(b, [3.0] * MODEL_SIZE, opt_steps=2, tokens=1_000_000)
-        merged = server._merge_pool_deltas("poolM", [(a, 0.5), (b, 0.5)])
+        merger = DeltaMerger(Path(self.tmp), model_size=MODEL_SIZE, engram_dim=ENG_DIM, engram_buckets=ENG_BUCKETS, drop_cache=lambda path: None)
+        merged = merger.merge("poolM", [(a, 0.5), (b, 0.5)])
         self.assertIsNotNone(merged)
         md = server.read_metadata(merged)
         self.assertEqual(md["optimizerSteps"], 2)
