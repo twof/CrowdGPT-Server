@@ -189,7 +189,7 @@ class CompletePoolOutcome(unittest.TestCase):
             "os": os, "PUB": _Log(), "CROWDGPT_AGG_MODE": "online",
             "CROSS_CHECK": {"TARGET_BATCH_SIZE": 2}, "POWER_POOL_ID": "power", "POWER": {"SOLO_WEIGHT": 1.0},
             "pool_lock": threading.Lock(), "_apply_lock": threading.Lock(), "pools": {}, "ready_pools": [],
-            "_persist_pool_status": lambda pool, status: None, "_persist_pool_removed": lambda pid: None,
+            "POOL_STORE": mock.Mock(),
             "_run_pool_cross_check": cross_check, "_pub_pool_result": lambda pool, s: None,
             "_pool_delta_stats": lambda s: {"tokens": 100, "optimizerSteps": 500},
             "_any_sparse": lambda s: False, "_merge_pool_deltas": lambda pid, s: "/tmp/merged.delta",

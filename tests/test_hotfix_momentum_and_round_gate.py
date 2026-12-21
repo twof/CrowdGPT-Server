@@ -9,6 +9,7 @@ import time
 import unittest
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+from unittest import mock
 
 from crowdgpt_server import pool_policy as POOL_POLICY
 
@@ -80,9 +81,7 @@ class RoundEndGateTests(unittest.TestCase):
                 "STARVED_ADMIT_S": 600, "FORMING_TIMEOUT_S": 1800,
             },
             "POWER": {"JOIN_ANY_POOL": False},
-            "_persist_pool_created": lambda p: None,
-            "_persist_pool_join": lambda p, c: None,
-            "_persist_pool_removed": lambda pid: None,
+            "POOL_STORE": mock.Mock(),
             "_starved_peer_waiting": lambda p: False,
             "_pool_contains_same_actor": lambda p, k: False,
             "_activate_pool": lambda p: False,  # simulate round-end refusal

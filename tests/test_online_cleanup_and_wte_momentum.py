@@ -220,8 +220,7 @@ class InflightDeltaCleanupProtectionTests(unittest.TestCase):
             ns["MODEL_SIZE"] = 16
             ns["_apply_lock"] = threading.Lock()
             ns["PUB"] = SimpleNamespace(event=lambda *a, **kw: None)
-            ns["_persist_pool_status"] = lambda *a, **kw: None
-            ns["_persist_pool_removed"] = lambda *a, **kw: None
+            ns["POOL_STORE"] = mock.Mock()
             ns["_run_pool_cross_check"] = lambda _p: [(str(p1), 0.5), (str(p2), 0.5)]
             ns["_pub_pool_result"] = lambda *a, **kw: None
             ns["_pool_delta_stats"] = lambda _s: {"tokens": 2000, "optimizerSteps": 10}
@@ -679,14 +678,13 @@ class OnlineThroughputAndStalenessTests(unittest.TestCase):
                 "POWER_POOL_ID": "power_solo",
                 "MODEL_SIZE": 16,
                 "PUB": SimpleNamespace(event=lambda *a, **kw: None),
-                "_persist_pool_status": lambda *a, **kw: None,
+                "POOL_STORE": mock.Mock(),
                 "_pub_pool_result": lambda *a, **kw: None,
                 "_run_pool_cross_check": lambda p: [(list(p["deltas"].values())[0], 1.0)],
                 "_pool_delta_stats": lambda s: {"tokens": 1000, "optimizerSteps": 10},
                 "_any_sparse": lambda s: True,
                 "_merge_pool_deltas": lambda *a, **kw: None,
                 "_merge_power_solo": lambda *a, **kw: None,
-                "_persist_pool_removed": lambda *a, **kw: None,
                 "_wait_no_serving": lambda: None,
                 "apply_round_aggregation": _fake_apply,
             },

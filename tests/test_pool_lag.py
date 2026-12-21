@@ -8,6 +8,7 @@ import os
 import threading
 import time
 import unittest
+from unittest import mock
 
 from crowdgpt_server.pools.lag import WINDOW, PoolLag
 from server_source import SERVER_PY as SERVER
@@ -111,8 +112,7 @@ class CompletePoolPassesBaseStep(unittest.TestCase):
             "CROSS_CHECK": {"TARGET_BATCH_SIZE": 2}, "POWER_POOL_ID": "power", "POWER": {"SOLO_WEIGHT": 1.0},
             "pool_lock": threading.Lock(), "_apply_lock": threading.Lock(),
             "pools": {}, "ready_pools": ready,
-            "_persist_pool_status": lambda pool, status: None,
-            "_persist_pool_removed": lambda pid: None,
+            "POOL_STORE": mock.Mock(),
             "_run_pool_cross_check": lambda pool: [("/tmp/a.delta", 0.5), ("/tmp/b.delta", 0.5)],
             "_pub_pool_result": lambda pool, survivors: None,
             "_pool_delta_stats": lambda survivors: {"tokens": 100, "optimizerSteps": 500},
