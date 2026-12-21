@@ -35,7 +35,8 @@ class ModerationTest(unittest.TestCase):
         app.state.admin_secret = SECRET
         app.state.users, app.state.countries, app.state.public_log = self.users, countries, self.pub
         app.state.coordinator = Coordinator(
-            round_state={"current_round": 7, "is_aggregating": True}, pool_lock=threading.RLock(),
+            round_state={"current_round": 7, "is_aggregating": True}, round_lock=threading.RLock(), pool_lock=threading.RLock(),
+            persist_round_state=mock.Mock(),
             purge_user_work=self.purge, refresh_status=self.refresh, power_config={})
         app.include_router(moderation.router)
         self.app = app

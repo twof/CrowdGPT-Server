@@ -8,6 +8,7 @@ from typing import Annotated, Any, Optional
 
 from fastapi import Depends, Request
 
+from crowdgpt_server.client_version import ClientVersionGate
 from crowdgpt_server.public_log import PublicLog
 
 
@@ -25,6 +26,11 @@ def get_public_log(request: Request) -> PublicLog:
     return request.app.state.public_log
 
 
+def get_client_versions(request: Request) -> ClientVersionGate:
+    return request.app.state.client_versions
+
+
 Orch = Annotated[Optional[Any], Depends(get_orchestrator)]
 Nodes = Annotated[Optional[Any], Depends(get_node_registry)]
 Pub = Annotated[PublicLog, Depends(get_public_log)]
+Versions = Annotated[ClientVersionGate, Depends(get_client_versions)]
