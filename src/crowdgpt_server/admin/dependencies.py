@@ -55,14 +55,14 @@ class Coordinator:
     power_config: Dict[str, Any]            # POWER: how power users are matched and weighted
 
 
-def get_coordinator(request: Request) -> Coordinator:
+async def get_coordinator(request: Request) -> Coordinator:
     return request.app.state.coordinator
 
 
 Coord = Annotated[Coordinator, Depends(get_coordinator)]
 
 
-def get_public_url(request: Request) -> str:
+async def get_public_url(request: Request) -> str:
     """The server's public address, without a trailing slash."""
     return request.app.state.public_url
 

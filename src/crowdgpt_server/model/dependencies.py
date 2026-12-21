@@ -40,11 +40,11 @@ class Hub:
     direct_downloads: Callable[[], bool]    # whether clients can fetch the current weights from there
 
 
-def get_model(request: Request) -> ModelState:
+async def get_model(request: Request) -> ModelState:
     return request.app.state.model
 
 
-def get_model_files(request: Request) -> ModelFiles:
+async def get_model_files(request: Request) -> ModelFiles:
     return request.app.state.model_files
 
 
@@ -52,19 +52,19 @@ async def get_model_spec(request: Request) -> ModelSpec:
     return request.app.state.model_spec
 
 
-def get_weight_norm(request: Request) -> WeightNorm:
+async def get_weight_norm(request: Request) -> WeightNorm:
     return request.app.state.weight_norm
 
 
-def get_published(request: Request) -> PublicationState:
+async def get_published(request: Request) -> PublicationState:
     return request.app.state.published
 
 
-def get_hub(request: Request) -> Hub:
+async def get_hub(request: Request) -> Hub:
     return request.app.state.hub
 
 
-def get_run_stats(request: Request) -> RunStats:
+async def get_run_stats(request: Request) -> RunStats:
     return request.app.state.run_stats
 
 

@@ -22,11 +22,11 @@ class LiveClients:
         return sum(1 for ts in self.active.values() if now - ts < self.config["IP_TIMEOUT_S"])
 
 
-def get_countries(request: Request) -> CountryStore:
+async def get_countries(request: Request) -> CountryStore:
     return request.app.state.countries
 
 
-def get_country_lookup(request: Request) -> CountryLookup:
+async def get_country_lookup(request: Request) -> CountryLookup:
     return request.app.state.country_lookup
 
 
