@@ -16,7 +16,8 @@ from server_source import PACKAGE_DIR, SERVER_PY as SERVER
 TREE = ast.parse(SERVER.read_text(encoding="utf-8"))
 # Modules with route handlers. Each one is held to the same rules as server.py.
 HANDLER_TREES = [TREE] + [ast.parse((PACKAGE_DIR / path).read_text(encoding="utf-8"))
-                          for path in ("auth/router.py", "auth/dependencies.py", "leaderboards/router.py")]
+                          for path in ("auth/router.py", "auth/dependencies.py", "leaderboards/router.py",
+                                       "proposals/router.py")]
 THREAD_LOCKS = {"pool_lock", "uploads_lock", "USERS.lock", "users.lock", "shard_lock", "stats_lock"}
 # submit_chunk only updates byte counters under uploads_lock, and no holder of that lock does large IO.
 # startup runs once before the server accepts requests.
