@@ -196,6 +196,7 @@ from crowdgpt_server.public_log import PUB, PublicLog   # public event log + los
 from crowdgpt_server.bans import banned_client_keys, banned_users, expire as expire_bans, is_client_banned, is_user_banned
 from crowdgpt_server.client_ip import TRUSTED_PROXY_NETS, get_client_ip, peer_in_trusted
 from crowdgpt_server.auth import router as auth_router
+from crowdgpt_server.public_records import router as records_router
 from crowdgpt_server.auth.dependencies import get_current_user
 from crowdgpt_server.auth.service import AuthLimits, ResetMail
 from crowdgpt_server.auth.store import UserStore, generate_token, trust_score, write_json_atomic
@@ -9044,6 +9045,10 @@ app.state.users = USERS
 app.state.reset_mail = RESET_MAIL
 app.state.auth_limits = AUTH_LIMITS
 app.include_router(auth_router.router)
+app.state.orch = ORCH
+app.state.nodes = NodeRegistry(ORCH.store) if ORCH is not None else None
+app.state.public_log = PUB
+app.include_router(records_router.router)
 @app.middleware("http")
 async def _measure_control_plane(request: Request, call_next):
     """Count control-plane bytes; bulk object PUTs are deliberately excluded."""
@@ -10087,64 +10092,6 @@ def _finalize_upload(request: Request, data: dict, upload_id: str, slot_wait_s: 
                     up2["status"] = "open"; up2["last_activity"] = time.time()
 
 # ============ ADMIN ROUTES ============
-@app.get("/audit")
-def audit_page():
-    return HTMLResponse("""<!doctype html><html><head><meta charset="utf-8">
-<title>CrowdGPT audit</title><style>body{font:14px system-ui;max-width:1100px;margin:2rem auto}
-table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #ddd;padding:.35rem;text-align:left}
-code{font-size:12px}</style></head><body>
-<h1>CrowdGPT audit</h1><p>Append-only signed round records. Reported, checked and held-out values are never merged.</p>
-<p id="chain"></p><table><thead><tr><th>round</th><th>leader</th><th>record hash</th><th>weights</th><th>bytes</th></tr></thead>
-<tbody id="rows"></tbody></table>
-<script>
-async function main(){
- const r=await fetch('/api/audit/rounds').then(x=>x.json());
- const c=await fetch('/api/audit/chain').then(x=>x.json());
- document.getElementById('chain').textContent=`chain ok=${c.ok} rounds=${c.rounds} broken=${JSON.stringify(c.broken)}`;
- const tb=document.getElementById('rows');
- for(const item of r.rounds){
-  const rec=item.record, tr=document.createElement('tr');
-  tr.innerHTML=`<td>${rec.round}</td><td><code>${rec.leader}</code></td>`+
-   `<td><code>${(rec.certificate&&rec.certificate[0]?rec.certificate[0].sig:'').slice(0,16)}…</code></td>`+
-   `<td><code>${rec.aggregate_weights.slice(0,16)}…</code></td>`+
-   `<td>${rec.bytes.down}/${rec.bytes.up}</td>`;
-  tb.appendChild(tr);
- }
-}
-main();
-</script></body></html>""", media_type="text/html")
-
-@app.get("/api/audit/rounds")
-def audit_rounds():
-    if ORCH is None: return {"rounds": []}
-    return {"rounds": ORCH.audit.rounds()}
-
-@app.get("/api/audit/checkpoint")
-def audit_checkpoint(upto: int | None = None):
-    if ORCH is None: raise HTTPException(404, "Orchestrator state disabled")
-    return ORCH.audit.checkpoint(upto)
-
-@app.get("/api/audit/proof")
-def audit_proof(round: int):
-    if ORCH is None: raise HTTPException(404, "Orchestrator state disabled")
-    try: return ORCH.audit.inclusion(round)
-    except KeyError: raise HTTPException(404, f"round {round} not published")
-
-@app.get("/api/audit/chain")
-def audit_chain():
-    if ORCH is None: return {"rounds": 0, "broken": [], "ok": True}
-    return ORCH.audit.verify_chain()
-
-@app.get("/api/node")
-def get_node():
-    if ORCH is None: raise HTTPException(404, "Orchestrator state disabled")
-    nodes = NodeRegistry(ORCH.store).active()
-    return {"nodes": [n.record for n in nodes]}
-
-@app.get("/api/nodes")
-def get_nodes():
-    return get_node()
-
 @app.get("/api/checkpoints")
 def list_checkpoints(request: Request = None, secret: str = ""):
     if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
@@ -10904,19 +10851,6 @@ def get_stats(request: Request):
 async def admin_disk(request: Request = None, secret: str = ""):
     if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
     return await run_in_threadpool(_disk_report)
-
-# ============ PUBLIC LOG ENDPOINTS (no secret needed, no private data inside) ============
-@app.get("/api/public_log")
-def api_public_log(limit: int = 200, type: str = "", since: int = 0):
-    return {"events": PUB.tail(limit, type, since)}
-
-@app.get("/api/loss_history")
-def api_loss_history(rounds: int = 2000, pools: int = 2000):
-    with PUB._lock:
-        r = list(PUB.rounds)[-max(1, min(rounds, 20000)):]
-        p = list(PUB.pools)[-max(1, min(pools, 2000)):]
-    return {"rounds": r, "pools": p, "note": "loss = token-weighted client-reported training loss of cross-checked deltas; "
-            "heldoutLoss (when present) is the server-side evaluator's loss"}
 
 @app.get("/api/proposals")
 def list_proposals(limit: int = 100):
