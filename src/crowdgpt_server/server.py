@@ -196,6 +196,7 @@ from crowdgpt_server.public_log import PUB, PublicLog   # public event log + los
 from crowdgpt_server.bans import banned_client_keys, banned_users, expire as expire_bans, is_client_banned, is_user_banned
 from crowdgpt_server.client_ip import TRUSTED_PROXY_NETS, get_client_ip, peer_in_trusted
 from crowdgpt_server.auth import router as auth_router
+from crowdgpt_server.auth.dependencies import get_client_key, user_id_from_key
 from crowdgpt_server.public_records import router as records_router
 from crowdgpt_server.leaderboards import router as leaderboards_router
 from crowdgpt_server.auth.dependencies import get_current_user
@@ -1795,12 +1796,12 @@ def _pool_contains_same_actor(pool: dict, client_key: str) -> bool:
     can submit N colluding or identical deltas and pass verification.
     Applies to both logged-in clients (same UUID across devices) and
     anonymous clients (same IP across 'identities')."""
-    my_uid = _user_id_from_key(client_key)
+    my_uid = user_id_from_key(client_key)
     my_ip  = _client_ip_for(client_key)
     for c in pool.get("clients", []):
         if c == client_key:
             continue
-        if my_uid and _user_id_from_key(c) == my_uid:
+        if my_uid and user_id_from_key(c) == my_uid:
             return True
         if my_ip and _client_ip_for(c) == my_ip:
             return True
@@ -3041,7 +3042,7 @@ _country_save_pending = False
 
 def _canonical_country_id(client_key: str) -> str:
     """Dedup per user (3 devices → 1 person). Anonymous stays per-IP."""
-    uid = _user_id_from_key(client_key)   # resolved at runtime, fine
+    uid = user_id_from_key(client_key)   # resolved at runtime, fine
     return f"user:{uid}" if uid else client_key
 
 
@@ -3165,47 +3166,10 @@ def stamp_client_country(request: Request) -> Optional[str]:
     except Exception:
         return None
 
-# ============ v2.4: MULTI-DEVICE ============
-# A single account can run training on multiple devices. Each device sends a
-# stable X-Client-Device header (persisted client-side as device_id.json). The
-# server keys every per-client dict on "user:<uuid>:dev:<device>" so two
-# devices are treated as distinct training clients (separate pools, separate
-# delta slots, separate quotas, separate hardware sigs). User-level operations
-# (bans, flags, trust credit, token accounting) still key on the bare UUID.
-_DEVICE_ID_RE = re.compile(r'[^A-Za-z0-9_-]')
-
-def _sanitize_device_id(raw: Optional[str]) -> Optional[str]:
-    if not raw: return None
-    s = _DEVICE_ID_RE.sub('', str(raw))[:32]
-    return s or None
-
-def _user_id_from_key(client_key: str) -> Optional[str]:
-    """Extract user UUID from 'user:<uuid>' or 'user:<uuid>:dev:<device>'.
-    Returns None for 'ip:<ip>' or anything else."""
-    if not client_key or not client_key.startswith("user:"):
-        return None
-    rest = client_key[5:]
-    if ":dev:" in rest:
-        return rest.split(":dev:", 1)[0] or None
-    return rest or None
-
-def get_client_key(request: Request) -> str:
-    auth_header = request.headers.get("authorization")
-    if auth_header and auth_header.startswith("Bearer "):
-        token = auth_header[7:].strip()
-        # Runs on the event loop (country middleware); one dict read is atomic, and taking USERS.lock
-        # here would stall every request behind a users.json rewrite.
-        user_uuid = USERS.session_owner(token)
-        if user_uuid:
-            dev = _sanitize_device_id(request.headers.get("X-Client-Device"))
-            return f"user:{user_uuid}:dev:{dev}" if dev else f"user:{user_uuid}"
-    # Anonymous clients stay ip-keyed — no device suffix, keeps NAT ambiguity intact
-    return f"ip:{get_client_ip(request)}"
-
 def _banned_reason(request: Request) -> Optional[str]:
     ck = get_client_key(request)
     if is_client_banned(ck): return f"client banned ({ck})"
-    uid = _user_id_from_key(ck)
+    uid = user_id_from_key(ck)
     if uid and is_user_banned(uid): return f"account suspended ({uid})"
     if is_blacklisted(get_client_ip(request)): return "subnet temporarily blacklisted"
     return None
@@ -3474,7 +3438,7 @@ def _flag_byzantine(client_key: str, client_ip: str, reason: str):
     PUB.event("flag", user=PUB.who(client_key), reason=reason)
     log.warning(f"🚩 BYZANTINE FLAG: {client_key} ({client_ip}) — {reason}")
     with USERS.lock:
-        uid = _user_id_from_key(client_key)
+        uid = user_id_from_key(client_key)
         if uid and uid in USERS.db["users"]:
             u = USERS.db["users"][uid]
             u["stats"]["byzantine_flags"] = u["stats"].get("byzantine_flags", 0) + 1
@@ -4299,7 +4263,7 @@ POWER_POOL_ID = "power_solo"
 # A delta with no partner has no second opinion: it is discarded, never down-weighted.
 
 def _is_power_client(client_key: str) -> bool:
-    uid = _user_id_from_key(client_key)
+    uid = user_id_from_key(client_key)
     if not uid: return False
     with USERS.lock:
         u = USERS.db["users"].get(uid)
@@ -4326,7 +4290,7 @@ def _run_power_solo_check(pool: dict) -> Optional[list]:
             except Exception: pass
             continue
         survivors.append((ck, path))
-        uid = _user_id_from_key(ck)
+        uid = user_id_from_key(ck)
         if uid:
             with USERS.lock:
                 u = USERS.db["users"].get(uid)
@@ -5261,7 +5225,7 @@ def _run_pool_cross_check(pool: dict) -> Optional[list]:
                 ml = struct.unpack('<I', f.read(4))[0]
                 md = json.loads(f.read(ml).decode('utf-8'))
             nk = md.get("nodeKey", "")
-            uid = _user_id_from_key(nk)
+            uid = user_id_from_key(nk)
             if uid:
                 with USERS.lock:
                     u = USERS.db["users"].get(uid)
@@ -5619,7 +5583,7 @@ def _pool_cleanup_tick():
                     seen_ids = set()
                     has_dup = False
                     for c in alive:
-                        uid = _user_id_from_key(c)
+                        uid = user_id_from_key(c)
                         ip  = _client_ip_for(c)
                         if uid and ("u", uid) in seen_ids: has_dup = True; break
                         if ip  and ("i", ip)  in seen_ids: has_dup = True; break
@@ -9576,7 +9540,7 @@ async def submit_delta(request: Request):
     except ValueError: declared = 0
     if declared > MAX_DIRECT_BODY_BYTES:
         raise HTTPException(status_code=413, detail="Too large; use /fl/submit/init")
-    sender = _user_id_from_key(client_key) or client_ip
+    sender = user_id_from_key(client_key) or client_ip
     if not _take_direct_upload_slot(sender):
         raise HTTPException(status_code=429, detail="Too many direct uploads at once; use /fl/submit/init",
                             headers={"Retry-After": "30"})
@@ -10332,7 +10296,7 @@ def admin_loss_ratchet(request: Request = None, secret: str = "", mode: str = ""
 def admin_clear_byzantine(request: Request = None, secret: str = "", client_key: str = ""):
     if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
     if client_key:
-        uid = _user_id_from_key(client_key)
+        uid = user_id_from_key(client_key)
         if uid:
             with USERS.lock:
                 if uid in USERS.db["users"]:
@@ -10703,7 +10667,7 @@ def admin_ban_user(request: Request = None, secret: str = "", user_id: str = "",
             kept = []
             for p in round_state["pending_deltas"]:
                 m = _delta_metadata(p)
-                if m and _user_id_from_key(m.get("nodeKey", "")) == user_id:
+                if m and user_id_from_key(m.get("nodeKey", "")) == user_id:
                     try: os.remove(p)
                     except Exception: pass
                     purged += 1
@@ -10712,7 +10676,7 @@ def admin_ban_user(request: Request = None, secret: str = "", user_id: str = "",
         with pool_lock:
             for pid, pool in list(pools.items()):
                 if pool["status"] == "forming":
-                    gone = [c for c in pool["clients"] if _user_id_from_key(c) == user_id]
+                    gone = [c for c in pool["clients"] if user_id_from_key(c) == user_id]
                     for c in gone:
                         pool["clients"].remove(c)
                         if client_pool_map.get(c) == pid: client_pool_map.pop(c, None)
@@ -10721,7 +10685,7 @@ def admin_ban_user(request: Request = None, secret: str = "", user_id: str = "",
                     elif gone:
                         _persist_pool_join(pool, pool["clients"][0])
                 for ck in list(pool["deltas"].keys()):
-                    if _user_id_from_key(ck) == user_id:
+                    if user_id_from_key(ck) == user_id:
                         try: os.remove(pool["deltas"][ck])
                         except Exception: pass
                         del pool["deltas"][ck]

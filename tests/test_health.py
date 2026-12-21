@@ -44,7 +44,7 @@ class StatsVersionTest(unittest.TestCase):
     def test_stats_report_the_server_version(self):
         from starlette.requests import Request
         request = Request({"type": "http", "method": "GET", "path": "/api/stats", "headers": [],
-                           "query_string": b"", "client": ("127.0.0.1", 1)})
+                           "query_string": b"", "client": ("127.0.0.1", 1), "app": server.app})
         self.assertEqual(server.get_stats(request)["serverVersion"], server.SERVER_VERSION)
 
 

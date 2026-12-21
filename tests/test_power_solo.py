@@ -64,7 +64,7 @@ class PowerSolo(unittest.TestCase):
             "MODEL_SIZE": 16,
             "_compute_norm_server": lambda path, size: 1.0,
             "USERS": mock.MagicMock(db={"users": {}}),
-            "_user_id_from_key": lambda key: None,
+            "user_id_from_key": lambda key: None,
         })
         pool = {"pool_id": "p1",
                 "deltas": {"alice": "/tmp/power.delta"}}

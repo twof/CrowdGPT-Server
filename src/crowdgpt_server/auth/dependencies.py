@@ -4,6 +4,7 @@ The app owns its services: it puts them on ``app.state`` at startup (see server.
 reach them with ``Depends``. A test builds its own app with its own services, or swaps one with
 ``app.dependency_overrides``.
 """
+import re
 from typing import Annotated, Optional
 
 from fastapi import Depends, Request
@@ -16,6 +17,48 @@ from crowdgpt_server.auth.store import UserStore
 
 def get_users(request: Request) -> UserStore:
     return request.app.state.users
+
+
+# ---- Multi-device client keys ----
+# A single account can run training on multiple devices. Each device sends a
+# stable X-Client-Device header (persisted client-side as device_id.json). The
+# server keys every per-client dict on "user:<uuid>:dev:<device>" so two
+# devices are treated as distinct training clients (separate pools, separate
+# delta slots, separate quotas, separate hardware sigs). User-level operations
+# (bans, flags, trust credit, token accounting) still key on the bare UUID.
+_DEVICE_ID_RE = re.compile(r'[^A-Za-z0-9_-]')
+
+def sanitize_device_id(raw: Optional[str]) -> Optional[str]:
+    if not raw: return None
+    s = _DEVICE_ID_RE.sub('', str(raw))[:32]
+    return s or None
+
+def user_id_from_key(client_key: str) -> Optional[str]:
+    """Extract user UUID from 'user:<uuid>' or 'user:<uuid>:dev:<device>'.
+    Returns None for 'ip:<ip>' or anything else."""
+    if not client_key or not client_key.startswith("user:"):
+        return None
+    rest = client_key[5:]
+    if ":dev:" in rest:
+        return rest.split(":dev:", 1)[0] or None
+    return rest or None
+
+def get_client_key(request: Request) -> str:
+    users = get_users(request)
+    auth_header = request.headers.get("authorization")
+    if auth_header and auth_header.startswith("Bearer "):
+        token = auth_header[7:].strip()
+        # Runs on the event loop (country middleware); one dict read is atomic, and taking users.lock
+        # here would stall every request behind a users.json rewrite.
+        user_uuid = users.session_owner(token)
+        if user_uuid:
+            dev = sanitize_device_id(request.headers.get("X-Client-Device"))
+            return f"user:{user_uuid}:dev:{dev}" if dev else f"user:{user_uuid}"
+    # Anonymous clients stay ip-keyed — no device suffix, keeps NAT ambiguity intact
+    return f"ip:{get_client_ip(request)}"
+
+
+ClientKey = Annotated[str, Depends(get_client_key)]
 
 
 def get_reset_mail(request: Request) -> Optional[ResetMail]:

@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 from typing import Optional, Tuple
 
+from crowdgpt_server.auth.dependencies import user_id_from_key
 from server_source import SERVER_PY as SERVER
 SOURCE = SERVER.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE)
@@ -176,7 +177,7 @@ import test_pool_stability_and_matchmaking as _mm_tests  # noqa: E402
 
 A, B, C = "user:aaa:dev:x", "user:bbb:dev:y", "user:ccc:dev:y"
 TAKE = ("_measured_tok_s", "_rescue_seat_fits", "_take_rescue_seat", "_pools_compatible", "_norm_opt",
-        "_client_opt_caps", "_pool_contains_same_actor", "_user_id_from_key", "_client_ip_for",
+        "_client_opt_caps", "_pool_contains_same_actor", "_client_ip_for",
         "_hw_signature", "_gpu_arch_class", "_gpu_card_class")
 
 
@@ -191,6 +192,7 @@ class TakeSeatTests(unittest.TestCase):
         self.now = time.time()
         ns = _ns(pools={}, client_pool_map={}, client_hardware={},
                  round_state={"current_round": 7}, CROSS_CHECK={"TARGET_BATCH_SIZE": 2},
+                 user_id_from_key=user_id_from_key,
                  MODEL_CONFIG={"maxSeqLen": 2048}, POOL_BF16="arch", ORCH=None,
                  LEGACY_CLIENT_LR=1e-4,
                  _persist_pool_join=lambda p, c: None, _persist_pool_removed=lambda pid: None,

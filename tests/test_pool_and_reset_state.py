@@ -141,7 +141,7 @@ class BanFreesPoolSeatTest(unittest.TestCase):
             "ban_subnet": lambda *a: None,
             "round_state": {"pending_deltas": []}, "_delta_metadata": lambda p: None,
             "pools": pools, "client_pool_map": {"user:u1": "pair", "user:u2": "pair"},
-            "_user_id_from_key": lambda k: k.split(":", 1)[1],
+            "user_id_from_key": lambda k: k.split(":", 1)[1],
             "_persist_pool_removed": removed.append,
             "_persist_pool_join": lambda pool, c: joined.append(c),
             "PUB": SimpleNamespace(event=lambda *a, **k: None, who=lambda u: u),

@@ -24,7 +24,7 @@ PEER_UUID = "3f2b8c1e-9a4d-4e7b-8f10-2c6d5e4a1b90"
 def _request(path="/fl/round_status", ip="198.51.100.9"):
     return Request({"type": "http", "method": "GET", "path": path, "headers": [],
                     "query_string": b"", "client": (ip, 40000), "server": ("testserver", 80),
-                    "scheme": "http"})
+                    "scheme": "http", "app": server.app})
 
 
 class RoundStatusPrivacy(unittest.TestCase):
