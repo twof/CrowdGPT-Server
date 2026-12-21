@@ -13,6 +13,7 @@ import unittest
 import torch
 
 from crowdgpt_server import server  # noqa: E402
+from crowdgpt_server.model.norm import flat_norm
 
 
 class FlatNormTest(unittest.TestCase):
@@ -20,11 +21,11 @@ class FlatNormTest(unittest.TestCase):
         torch.manual_seed(0)
         t = (torch.randn(30_000_000) * 0.02).float()
         want = float(t.double().norm())
-        got = server.flat_norm(t, chunk=1_000_000)
+        got = flat_norm(t, chunk=1_000_000)
         self.assertAlmostEqual(got / want, 1.0, places=9)
 
     def test_empty_buffer_is_zero(self):
-        self.assertEqual(server.flat_norm(torch.zeros(0)), 0.0)
+        self.assertEqual(flat_norm(torch.zeros(0)), 0.0)
 
 
 class InitGateTest(unittest.TestCase):
@@ -35,7 +36,7 @@ class InitGateTest(unittest.TestCase):
         for mode in ("ln_identity", "flat"):
             with self.subTest(mode=mode):
                 w = server.build_init_weights(cfg, mode=mode)
-                got = server.flat_norm(w)
+                got = flat_norm(w)
                 want = server.expected_init_norm(cfg, mode=mode)
                 self.assertLessEqual(abs(got - want), 0.5,
                                      f"G0 gate: ‖W‖={got:.2f} vs expected ≈{want:.2f} ({mode})")
