@@ -125,7 +125,7 @@ import os, sys, io, json, zlib, gzip, time, struct, secrets, threading, requests
 import math, random, hashlib, uuid, shutil, tempfile, gc, atexit, re
 import asyncio, functools
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Dict, List, Tuple
 
@@ -145,7 +145,7 @@ try:
 except Exception: pass
 from fastapi import Depends, FastAPI, Request, Response, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse, JSONResponse, FileResponse, HTMLResponse
+from fastapi.responses import StreamingResponse, JSONResponse, FileResponse
 import anyio
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
@@ -213,8 +213,8 @@ from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.proposals import router as proposals_router
 from crowdgpt_server.auth.dependencies import get_current_user
 from crowdgpt_server.auth.service import AuthLimits, ResetMail
-from crowdgpt_server.auth.store import UserStore, generate_token, trust_score, write_json_atomic
-from crowdgpt_server.password_recovery import RESET_PATH, RESET_SECONDS, ResetMailer
+from crowdgpt_server.auth.store import UserStore, trust_score, write_json_atomic
+from crowdgpt_server.password_recovery import ResetMailer
 
 def _normalize_model_version(raw: Optional[str]) -> str:
     """Normalize CROWDGPT_MODEL_VERSION ('v1.6' default, or 'v1.7')."""

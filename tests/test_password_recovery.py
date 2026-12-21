@@ -17,7 +17,7 @@ from crowdgpt_server import bans, server
 from crowdgpt_server.auth import service, store
 from crowdgpt_server.auth.dependencies import get_auth_limits, get_reset_mail
 from crowdgpt_server.auth.service import AuthLimits, ResetMail
-from crowdgpt_server.password_recovery import RESET_PATH, ResetMailer, mailbox
+from crowdgpt_server.password_recovery import RESET_PATH, RESET_SECONDS, ResetMailer, mailbox
 
 EMAIL = "Alice@example.test"
 OLD_PASSWORD = "before-reset"
@@ -203,7 +203,7 @@ class PasswordRecoveryTests(unittest.TestCase):
             self.assertEqual(first.status_code, 200)
             first_url = first.json()["reset_url"]
             self.assertIn(RESET_PATH + "#token=", first_url)
-            self.assertEqual(first.json()["expires_in_seconds"], server.RESET_SECONDS)
+            self.assertEqual(first.json()["expires_in_seconds"], RESET_SECONDS)
             second = self.client.post("/api/admin/password_reset",
                                       params={"secret": "test-secret", "email": EMAIL})
             self.assertEqual(second.status_code, 200)
