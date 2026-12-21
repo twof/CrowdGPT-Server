@@ -92,7 +92,7 @@ The open round, its training pools and the pools waiting to be applied are kept 
 | `src/crowdgpt_server/leaderboards/` | Leaderboard routes: verified, reported, all-time and daily |
 | `src/crowdgpt_server/proposals/` | Proposal routes: list, create and vote |
 | `src/crowdgpt_server/geo/` | Client countries: the lookup, `user_countries.json` and `/api/geo` |
-| `src/crowdgpt_server/admin/` | `dependencies.py` (`require_admin`, the guard on every admin route), `moderation.py` (ban and unban routes) |
+| `src/crowdgpt_server/admin/` | `dependencies.py` (`require_admin`, the guard on every admin route), `moderation.py` (ban and unban routes), `accounts.py` (stats, flags, power users, reset links) |
 | `src/crowdgpt_server/dependencies.py` | `Depends` providers for services several routers share (orchestrator, node registry, public log) |
 | `src/crowdgpt_server/bans.py`, `client_ip.py` | Banned accounts, clients and subnets; the client address behind a trusted proxy |
 | `src/crowdgpt_server/orchestrator/` | Persistent state, admission, scheduling and audit records |

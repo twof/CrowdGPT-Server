@@ -50,6 +50,7 @@ class Coordinator:
     pool_lock: Any
     purge_user_work: Callable[[str], int]   # drops a user's deltas and pool seats, returns the delta count
     refresh_status: Callable[[], Any]       # rewrites status.json and leaderboard.json, without a push
+    power_config: Dict[str, Any]            # POWER: how power users are matched and weighted
 
 
 def get_coordinator(request: Request) -> Coordinator:
@@ -57,3 +58,11 @@ def get_coordinator(request: Request) -> Coordinator:
 
 
 Coord = Annotated[Coordinator, Depends(get_coordinator)]
+
+
+def get_public_url(request: Request) -> str:
+    """The server's public address, without a trailing slash."""
+    return request.app.state.public_url
+
+
+PublicUrl = Annotated[str, Depends(get_public_url)]

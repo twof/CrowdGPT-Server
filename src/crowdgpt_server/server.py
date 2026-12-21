@@ -196,7 +196,7 @@ from crowdgpt_server.public_log import PUB, PublicLog   # public event log + los
 from crowdgpt_server import bans
 from crowdgpt_server.bans import byzantine_flag_counts, expire as expire_bans, is_blacklisted, is_client_banned, is_user_banned
 from crowdgpt_server.client_ip import TRUSTED_PROXY_NETS, get_client_ip, get_subnet, peer_in_trusted
-from crowdgpt_server.admin import moderation as moderation_router
+from crowdgpt_server.admin import accounts as account_admin_router, moderation as moderation_router
 from crowdgpt_server.admin.dependencies import Coordinator, require_admin
 from crowdgpt_server.auth import router as auth_router
 from crowdgpt_server.auth.dependencies import get_client_key, user_id_from_key
@@ -8829,8 +8829,10 @@ app.state.live_clients = LiveClients(active=active_clients, hardware=client_hard
                                      round_state=round_state, config=FL_CONFIG)
 app.include_router(geo_router.router)
 app.state.coordinator = Coordinator(round_state=round_state, pool_lock=pool_lock, purge_user_work=_purge_user_work,
-                                    refresh_status=lambda: update_and_save_status(push_hf=False))
+                                    refresh_status=lambda: update_and_save_status(push_hf=False), power_config=POWER)
+app.state.public_url = HARDEN["PUBLIC_URL"]
 app.include_router(moderation_router.router)
+app.include_router(account_admin_router.router)
 @app.middleware("http")
 async def _measure_control_plane(request: Request, call_next):
     """Count control-plane bytes; bulk object PUTs are deliberately excluded."""
@@ -10049,83 +10051,6 @@ def admin_loss_ratchet(mode: str = ""):
             "lastAcceptedStep": loss_ratchet_state.get("lastAcceptedStep"),
             "recent": loss_ratchet_state["history"][-10:]}
 
-@app.post("/api/admin/clear_byzantine_flags", dependencies=[Depends(require_admin)])
-def admin_clear_byzantine(client_key: str = ""):
-    if client_key:
-        uid = user_id_from_key(client_key)
-        if uid:
-            with USERS.lock:
-                if uid in USERS.db["users"]:
-                    USERS.db["users"][uid]["stats"]["byzantine_flags"] = 0
-                    USERS.save()
-            try: update_and_save_status(push_hf=False)
-            except Exception as e: log.error(f"status refresh after clear: {e}")
-            return {"status": "cleared", "client": client_key}
-    else:
-        with USERS.lock:
-            for u in USERS.db["users"].values(): u["stats"]["byzantine_flags"] = 0
-            USERS.save()
-        byzantine_flag_counts.clear()
-        try: update_and_save_status(push_hf=False)
-        except Exception as e: log.error(f"status refresh after clear: {e}")
-        return {"status": "all_cleared"}
-    raise HTTPException(404, "Not found")
-
-@app.post("/api/admin/set_user_stats", dependencies=[Depends(require_admin)])
-def admin_set_user_stats(user_id: str = "",
-    contributions: Optional[int] = None, byzantine_flags: Optional[int] = None,
-    total_tokens: Optional[int] = None, total_steps: Optional[int] = None):
-    if not user_id: raise HTTPException(400, "user_id required")
-    with USERS.lock:
-        u = USERS.db["users"].get(user_id)
-        if not u: raise HTTPException(404, "User not found")
-        s = u.setdefault("stats", {})
-        if contributions is not None: s["contributions"] = max(0, int(contributions))
-        if byzantine_flags is not None: s["byzantine_flags"] = max(0, int(byzantine_flags))
-        if total_tokens is not None: s["totalTokens"] = max(0, int(total_tokens))
-        if total_steps is not None: s["totalSteps"] = max(0, int(total_steps))
-        USERS.save()
-    try: update_and_save_status(push_hf=False)
-    except Exception as e: log.error(f"status refresh after set_user_stats: {e}")
-    return {"user_id": user_id, "username": u["username"],
-        "stats": {k: s.get(k, 0) for k in ("contributions","byzantine_flags","totalTokens","totalSteps")},
-        "trustScore": trust_score(s)}
-
-@app.api_route("/api/admin/password_reset", methods=["GET", "POST"], dependencies=[Depends(require_admin)])
-def admin_password_reset(email: str = "", username: str = ""):
-    """Issue a password-reset link for manual delivery, without needing SMTP. Requires the admin
-    secret and a username or email. Replaces any previous reset link on the account."""
-    want_user = username.strip().lower()
-    want_email = email.strip().lower()
-    if not want_user and not want_email:
-        raise HTTPException(400, "username or email required")
-    with USERS.lock:
-        matches = [(uid, user) for uid, user in USERS.db["users"].items()
-                   if (want_user and str(user.get("username", "")).lower() == want_user)
-                   or (want_email and str(user.get("email", "")).lower() == want_email)]
-        if not matches: raise HTTPException(404, "Account not found")
-        if len(matches) > 1: raise HTTPException(409, "More than one account matches")
-        uid, user = matches[0]
-        if is_user_banned(uid): raise HTTPException(403, "Account suspended")
-        token = generate_token()
-        reset = {"digest": hashlib.sha256(token.encode("ascii")).hexdigest(),
-                 "expires_at": time.time() + RESET_SECONDS}
-        try:
-            USERS.replace_user(uid, {**user, "password_reset": reset})
-        except OSError:
-            log.error("Could not save admin password reset link")
-            raise HTTPException(503, "Could not save the reset link; try again") from None
-    base = (CROWDGPT_PUBLIC_URL or HARDEN.get("PUBLIC_URL") or "https://server.crowdgpt.net").rstrip("/")
-    link = f"{base}{RESET_PATH}#token={token}"
-    log.info(f"🔑 Admin issued a password reset link for {user['username']}")
-    return JSONResponse({
-        "status": "ok",
-        "username": user["username"],
-        "email": user.get("email"),
-        "reset_url": link,
-        "expires_in_seconds": RESET_SECONDS,
-    }, headers={"Cache-Control": "no-store"})
-
 def _reset_weights_to_init():
     """Same initialisation as startup (initialize_model): mode-aware base init + N(0, 0.02) engram."""
     global global_weights, global_engram_weights, global_step, global_stats, lora_stats
@@ -10348,42 +10273,6 @@ def _pool_verified_tokens(pool_result: dict) -> int:
         return min(per_peer, assigned) if per_peer > 0 else 0
     fallback_cap = max(1, int(CROSS_CHECK.get("TARGET_LOCAL_STEPS") or 500) * max(1, t_bs) * max(1, seq))
     return min(per_peer, fallback_cap) if per_peer > 0 else 0
-
-def _find_user_uuid(user_id: str = "", username: str = "") -> Optional[str]:
-    if user_id and user_id in USERS.db["users"]: return user_id
-    if username:
-        for u in USERS.db["users"].values():
-            if u.get("username_lower") == username.lower(): return u["uuid"]
-    return None
-
-@app.post("/api/admin/power_user", dependencies=[Depends(require_admin)])
-def admin_power_user(user_id: str = "", username: str = "",
-                           enabled: bool = True, note: str = ""):
-    """Make an account a power user (enabled=true, default) or remove it (enabled=false).
-    Identify the account by user_id (uuid) or username."""
-    if not user_id and not username: raise HTTPException(400, "user_id or username required")
-    with USERS.lock:
-        uid = _find_user_uuid(user_id, username)
-        if not uid: raise HTTPException(404, "User not found")
-        u = USERS.db["users"][uid]
-        if enabled:
-            u["power"] = True; u["power_since"] = datetime.now(timezone.utc).isoformat()
-            if note: u["power_note"] = note[:200]
-        else:
-            u.pop("power", None); u.pop("power_since", None); u.pop("power_note", None)
-        USERS.save()
-        name = u["username"]
-    log.warning(f"⚡ Admin {'granted' if enabled else 'removed'} power user: {name} ({uid})")
-    try: update_and_save_status(push_hf=False)       # refresh leaderboard.json so the shield shows up
-    except Exception as e: log.error(f"status refresh after power_user: {e}")
-    return {"status": "power_enabled" if enabled else "power_removed", "user_id": uid, "username": name}
-
-@app.get("/api/admin/power_users", dependencies=[Depends(require_admin)])
-def admin_list_power_users():
-    with USERS.lock:
-        out = [{"user_id": u["uuid"], "username": u["username"], "since": u.get("power_since"),
-                "note": u.get("power_note", "")} for u in USERS.db["users"].values() if u.get("power")]
-    return {"count": len(out), "soloWeight": POWER["SOLO_WEIGHT"], "soloEnabled": POWER["SOLO_ENABLED"], "joinAnyPool": POWER["JOIN_ANY_POOL"], "powerUsers": out}
 
 # ============ PUBLIC STATS ============
 _STARTED_AT = time.time()
