@@ -6,7 +6,7 @@ from fastapi import Depends, Request
 from crowdgpt_server.dataset.state import DatasetState
 
 
-def get_dataset(request: Request) -> DatasetState:
+async def get_dataset(request: Request) -> DatasetState:
     return request.app.state.dataset
 
 

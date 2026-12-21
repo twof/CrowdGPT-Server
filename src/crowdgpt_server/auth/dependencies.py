@@ -15,7 +15,7 @@ from crowdgpt_server.auth.service import AuthLimits, ResetMail
 from crowdgpt_server.auth.store import UserStore
 
 
-def get_users(request: Request) -> UserStore:
+async def get_users(request: Request) -> UserStore:
     return request.app.state.users
 
 
@@ -44,7 +44,7 @@ def user_id_from_key(client_key: str) -> Optional[str]:
     return rest or None
 
 def get_client_key(request: Request) -> str:
-    users = get_users(request)
+    users = request.app.state.users
     auth_header = request.headers.get("authorization")
     if auth_header and auth_header.startswith("Bearer "):
         token = auth_header[7:].strip()
@@ -61,12 +61,12 @@ def get_client_key(request: Request) -> str:
 ClientKey = Annotated[str, Depends(get_client_key)]
 
 
-def get_reset_mail(request: Request) -> Optional[ResetMail]:
+async def get_reset_mail(request: Request) -> Optional[ResetMail]:
     """None when password recovery is not configured."""
     return request.app.state.reset_mail
 
 
-def get_auth_limits(request: Request) -> AuthLimits:
+async def get_auth_limits(request: Request) -> AuthLimits:
     return request.app.state.auth_limits
 
 

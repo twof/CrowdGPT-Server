@@ -2,7 +2,9 @@
 
 The app owns its services: server.py puts them on ``app.state``, and handlers reach them with
 ``Depends``. A test builds its own app with its own services, or swaps one with
-``app.dependency_overrides``. Domain-specific providers live with their domain (auth/dependencies.py).
+``app.dependency_overrides``. Providers that only read ``app.state`` are ``async``: FastAPI would
+run a plain ``def`` on the worker threads, and an async route would wait for a free one.
+Domain-specific providers live with their domain (auth/dependencies.py).
 """
 from dataclasses import dataclass
 from typing import Annotated, Any, Dict, Optional
@@ -20,25 +22,25 @@ class Settings:
     matchmaking: Dict[str, Any]
 
 
-def get_orchestrator(request: Request) -> Optional[Any]:
+async def get_orchestrator(request: Request) -> Optional[Any]:
     """The durable orchestrator, or None when its package or database is unavailable."""
     return request.app.state.orch
 
 
-def get_node_registry(request: Request) -> Optional[Any]:
+async def get_node_registry(request: Request) -> Optional[Any]:
     """The orchestrator's node registry, or None without an orchestrator."""
     return request.app.state.nodes
 
 
-def get_public_log(request: Request) -> PublicLog:
+async def get_public_log(request: Request) -> PublicLog:
     return request.app.state.public_log
 
 
-def get_client_versions(request: Request) -> ClientVersionGate:
+async def get_client_versions(request: Request) -> ClientVersionGate:
     return request.app.state.client_versions
 
 
-def get_settings(request: Request) -> Settings:
+async def get_settings(request: Request) -> Settings:
     return request.app.state.settings
 
 

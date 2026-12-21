@@ -58,6 +58,20 @@ class AsyncHandlerTest(unittest.TestCase):
             if isinstance(node, ast.AsyncFunctionDef):
                 self.assertEqual(_locks_taken(node) - ALLOWED.get(node.name, set()), set(), node.name)
 
+    def test_app_state_providers_stay_on_the_event_loop(self):
+        """FastAPI runs a plain `def` provider on the worker threads, so an async route that uses one
+        waits for a free thread. Providers that only read app.state have no reason to."""
+        found, blocking = 0, []
+        for path in sorted(PACKAGE_DIR.rglob("dependencies.py")):
+            for node in ast.parse(path.read_text(encoding="utf-8")).body:
+                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)): continue
+                last = node.body[-1]
+                if isinstance(last, ast.Return) and ast.unparse(last).startswith("return request.app.state."):
+                    found += 1
+                    if isinstance(node, ast.FunctionDef): blocking.append(node.name)
+        self.assertGreater(found, 20)
+        self.assertEqual(blocking, [])
+
     def test_heavy_handlers_hand_off_to_a_worker_thread(self):
         for name in ("submit_init", "submit_finalize"):
             self.assertTrue(_calls(_function(name), "_run_upload"), name)
