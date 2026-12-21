@@ -1,4 +1,5 @@
 """What a reported GPU name says about the card. Pools group clients by these classes."""
+import re
 from typing import Dict
 
 
@@ -43,7 +44,7 @@ def gpu_display_class(gpu_name: str) -> str:
     """Public-page family bucket for an AMD card name ('' when not an AMD
     card we can place). Display only: matchmaking keeps using gpu_arch_class,
     so this never changes who pairs with whom (DirectML clients are exempted
-    from name-derived arch/cc entirely, see _hw_signature). The client already
+    from name-derived arch/cc entirely, see Compatibility.signature). The client already
     sends the full marketing name (torch.cuda.get_device_name on ROCm, the
     DirectML device name on Windows), so no client update is needed for these
     labels to appear. gfxNNN names are accepted too in case a runtime reports
@@ -126,3 +127,41 @@ def pool_hardware_breakdown(pool_list, hardware: Dict[str, dict]) -> dict:
         if status in ("forming", "training", "idle", "completing"):
             breakdown[keys[0]][status] += 1
     return breakdown
+
+def infer_compute_cap(gpu_name: str, backend: str) -> str:
+    """Fallback cc inference from GPU name when the client doesn't send
+    X-Client-Compute-Cap. Client header (when present) is authoritative."""
+    b = (backend or "").upper()
+    if b == "ROCM": return "gfx_unknown"
+    if b == "DIRECTML": return ""   # name is display-only for DirectML; inferring cc from it would change pooling (see Compatibility.signature)
+    if b == "XPU": return infer_xpu_family(gpu_name)
+    g = (gpu_name or "").lower().strip()
+    if not g: return ""
+    if any(x in g for x in ("gb10","dgx spark")):                          return "sm_121"
+    if any(x in g for x in ("gb200","b100","b200","grace blackwell")):     return "sm_100"
+    if "rtx pro" in g and "blackwell" in g:                                 return "sm_120"
+    if any(x in g for x in ("5090","5080","5070","5060","5050","rtx 50")): return "sm_120"
+    if any(x in g for x in ("h100","h200","gh200","hopper")):              return "sm_90"
+    if any(x in g for x in ("4090","4080","4070","4060","4050","rtx 40",
+                            "l4 ","l40","rtx 6000 ada")) or g.endswith(" l4"): return "sm_89"
+    if "a100" in g:                                                         return "sm_80"
+    if any(x in g for x in ("3090","3080","3070","3060","3050","rtx 30",
+                            "a6000","a5000","a4000","a10g","a10","a30","a40")): return "sm_86"
+    if any(x in g for x in ("2080","2070","2060","rtx 20","t4","titan rtx",
+                            "quadro rtx")):                                 return "sm_75"
+    if "v100" in g:                                                         return "sm_70"
+    if any(x in g for x in ("1080","1070","1060","1050","titan x")):        return "sm_61"
+    return ""
+
+def infer_xpu_family(gpu_name: str) -> str:
+    """Intel GPU generation for an XPU client. Clients send no compute cap for
+    XPU, and bf16 pools in "arch"/"strict" mode reject an empty one, so without
+    this every bf16 XPU client sat alone in its own pool."""
+    g = (gpu_name or "").lower()
+    if "max" in g and "data center" in g:            return "xe_hpc"
+    if "flex" in g and "data center" in g:           return "xe_hpg"
+    if re.search(r"\barc\D*\bb\d{2,3}\b", g):        return "xe2_hpg"   # Battlemage: B570, B580, Pro B60
+    if re.search(r"\barc\D*\ba\d{2,3}m?\b", g):      return "xe_hpg"    # Alchemist: A380, A770, Pro A60
+    if re.search(r"\b1[34]0v\b", g):                 return "xe2_lpg"   # Lunar Lake iGPU
+    if "arc" in g:                                   return "xe_lpg"    # Meteor/Arrow Lake iGPU "Arc Graphics"
+    return "xpu_unknown"

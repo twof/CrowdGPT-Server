@@ -13,7 +13,7 @@ from typing import Dict, List, Optional, Tuple
 
 from crowdgpt_server import pool_policy as POOL_POLICY
 
-from crowdgpt_server.pools.gpu import gpu_arch_class, gpu_card_class
+from crowdgpt_server.pools.compat import Compatibility, autocast_rank
 from server_source import SERVER_PY as SERVER
 SOURCE = SERVER.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE)
@@ -70,7 +70,7 @@ class RoundEndGateTests(unittest.TestCase):
         ns = {
             "Optional": Optional, "Dict": Dict, "List": List, "Tuple": Tuple,
             "time": time, "secrets": secrets, "log": log,
-            "POOL_BF16": "arch", "POOL_POLICY": POOL_POLICY, "ORCH": None,
+            "autocast_rank": autocast_rank, "POOL_POLICY": POOL_POLICY, "ORCH": None,
             "pool_lock": threading.Lock(),
             "pools": {"pool_a": p_a},
             "client_pool_map": {"user:a": "pool_a"},
@@ -93,12 +93,10 @@ class RoundEndGateTests(unittest.TestCase):
             "_persist_pool_removed": lambda pid: None,
             "_starved_peer_waiting": lambda p: False,
             "_pool_contains_same_actor": lambda p, k: False,
-            "gpu_arch_class": gpu_arch_class, "gpu_card_class": gpu_card_class,
             "_activate_pool": lambda p: False,  # simulate round-end refusal
         }
+        ns["COMPAT"] = Compatibility(ns["client_hardware"], bf16="arch", model_version="v1.6")
         _load((
-            "_compute_cap_for", "_pool_ccs",
-            "_client_opt_caps", "_hw_signature", "_pools_compatible", "_autocast_rank",
             "_mark_waiting", "_clear_waiting", "_waited_s", "_matchmake",
         ), ns)
 

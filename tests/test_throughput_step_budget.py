@@ -17,6 +17,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Dict, List, Optional, Tuple
 
 from crowdgpt_server.dataset.state import DatasetState
@@ -70,7 +71,8 @@ def _load(fraction=FRACTION, unmeasured=UNMEASURED, unmeasured_cpu=UNMEASURED_CP
         "MODEL_CONFIG": {"maxSeqLen": SEQ},
         "ROUND_END_MARGIN_S": 300,
         "HARDEN": {"MAX_TOKENS_PER_SEC": 1_000_000.0},
-        "_pool_target_autocast": lambda pool: "bf16", "_pool_target_optimizer": lambda pool: "adamw_fp32",
+        "COMPAT": SimpleNamespace(target_autocast=lambda pool: "bf16", target_optimizer=lambda pool: "adamw_fp32",
+                                  target_deltanet_kernel=lambda pool, ac=None: None),
         # constants _pool_target_warmup_steps/_pool_target_lr read (shipped values in server.py)
         "LEGACY_CLIENT_LR": 1e-4, "MAX_TARGET_LR": 1e-2, "MAX_TARGET_WARMUP_STEPS": 32,
         "_pool_target_warmup_steps": lambda pool: 0, "_pool_target_lr": lambda pool: 3e-4,
@@ -285,7 +287,7 @@ class PerPrecisionThroughputTest(_Base):
 
     def _activate_hw(self, members, autocast="bf16", left_s=None):
         ns = _load()
-        ns["_pool_target_autocast"] = lambda pool: autocast
+        ns["COMPAT"].target_autocast = lambda pool: autocast
         if left_s is not None:
             ns["round_state"] = {"current_round": 7, "round_duration_hours": 3.0,
                                  "round_start_time": time.time() - (3.0 * 3600 - left_s)}

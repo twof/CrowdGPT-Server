@@ -216,7 +216,8 @@ from crowdgpt_server.model.norm import WeightNorm, flat_norm
 from crowdgpt_server.model.publication import PublicationState
 from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.model.stats import RunStats, no_lora, no_totals
-from crowdgpt_server.pools.gpu import force_fp32_arch, gpu_arch_class, gpu_card_class, pool_hardware_breakdown
+from crowdgpt_server.pools.compat import Compatibility, autocast_rank, backend_forces_fp32, norm_opt
+from crowdgpt_server.pools.gpu import force_fp32_arch, gpu_arch_class, gpu_card_class, infer_compute_cap, pool_hardware_breakdown
 from crowdgpt_server.pools.lag import PoolLag
 from crowdgpt_server.pools.state import PoolState
 from crowdgpt_server.pools.times import PoolTimes
@@ -2260,6 +2261,7 @@ N2_MIN_COS = _env_float("CROWDGPT_N2_MIN_COS", 0.5)
 # Power-solo pools are not cross-checked, so they keep the client's native precision in every mode.
 POOL_BF16 = (os.getenv("CROWDGPT_POOL_BF16", "arch") or "arch").strip().lower()
 if POOL_BF16 not in ("off", "arch", "strict", "on"): POOL_BF16 = "arch"
+COMPAT = Compatibility(client_hardware, bf16=POOL_BF16, model_version=MODEL_VERSION)
 if CROSS_CHECK["MAX_OVERFLOW"] < 0: CROSS_CHECK["MAX_OVERFLOW"] = 0
 if CROSS_CHECK["MAX_OVERFLOW"] > 2: CROSS_CHECK["MAX_OVERFLOW"] = 2
 if CROSS_CHECK["TARGET_BATCH_SIZE"] < 0: CROSS_CHECK["TARGET_BATCH_SIZE"] = 0
@@ -2397,7 +2399,7 @@ def _starved_peer_waiting(pool) -> bool:
         if time.time() - active_clients.get(key, 0) > FL_CONFIG["IP_TIMEOUT_S"]:
             continue  # stopped polling; its entry is pruned by the cleanup loop
         hw = entry.get("hw")
-        if hw is None or not _pools_compatible(hw, pool["hardware_sig"]):
+        if hw is None or not COMPAT.compatible(hw, pool["hardware_sig"]):
             continue
         if _pool_contains_same_actor(pool, key):
             continue
@@ -2569,73 +2571,6 @@ def _credit_daily(stats: dict, tokens: int, steps: int):
     if len(d) > DAILY_KEEP_DAYS:
         for k in sorted(d)[:len(d) - DAILY_KEEP_DAYS]: d.pop(k, None)
 
-def _infer_compute_cap(gpu_name: str, backend: str) -> str:
-    """Fallback cc inference from GPU name when the client doesn't send
-    X-Client-Compute-Cap. Client header (when present) is authoritative."""
-    b = (backend or "").upper()
-    if b == "ROCM": return "gfx_unknown"
-    if b == "DIRECTML": return ""   # name is display-only for DirectML; inferring cc from it would change pooling (see _hw_signature)
-    if b == "XPU": return _infer_xpu_family(gpu_name)
-    g = (gpu_name or "").lower().strip()
-    if not g: return ""
-    if any(x in g for x in ("gb10","dgx spark")):                          return "sm_121"
-    if any(x in g for x in ("gb200","b100","b200","grace blackwell")):     return "sm_100"
-    if "rtx pro" in g and "blackwell" in g:                                 return "sm_120"
-    if any(x in g for x in ("5090","5080","5070","5060","5050","rtx 50")): return "sm_120"
-    if any(x in g for x in ("h100","h200","gh200","hopper")):              return "sm_90"
-    if any(x in g for x in ("4090","4080","4070","4060","4050","rtx 40",
-                            "l4 ","l40","rtx 6000 ada")) or g.endswith(" l4"): return "sm_89"
-    if "a100" in g:                                                         return "sm_80"
-    if any(x in g for x in ("3090","3080","3070","3060","3050","rtx 30",
-                            "a6000","a5000","a4000","a10g","a10","a30","a40")): return "sm_86"
-    if any(x in g for x in ("2080","2070","2060","rtx 20","t4","titan rtx",
-                            "quadro rtx")):                                 return "sm_75"
-    if "v100" in g:                                                         return "sm_70"
-    if any(x in g for x in ("1080","1070","1060","1050","titan x")):        return "sm_61"
-    return ""
-
-def _infer_xpu_family(gpu_name: str) -> str:
-    """Intel GPU generation for an XPU client. Clients send no compute cap for
-    XPU, and bf16 pools in "arch"/"strict" mode reject an empty one, so without
-    this every bf16 XPU client sat alone in its own pool."""
-    g = (gpu_name or "").lower()
-    if "max" in g and "data center" in g:            return "xe_hpc"
-    if "flex" in g and "data center" in g:           return "xe_hpg"
-    if re.search(r"\barc\D*\bb\d{2,3}\b", g):        return "xe2_hpg"   # Battlemage: B570, B580, Pro B60
-    if re.search(r"\barc\D*\ba\d{2,3}m?\b", g):      return "xe_hpg"    # Alchemist: A380, A770, Pro A60
-    if re.search(r"\b1[34]0v\b", g):                 return "xe2_lpg"   # Lunar Lake iGPU
-    if "arc" in g:                                   return "xe_lpg"    # Meteor/Arrow Lake iGPU "Arc Graphics"
-    return "xpu_unknown"
-
-def _compute_cap_for(client_key: str) -> str:
-    return (client_hardware.get(client_key) or {}).get("compute_cap") or ""
-
-def _pool_ccs(pool: dict) -> set:
-    """Distinct compute capabilities across the pool's clients. Empty if unknown."""
-    return {cc for c in pool["clients"] if (cc := _compute_cap_for(c))}
-
-def _pool_archs(pool: dict) -> set:
-    """Distinct GPU arch classes across the pool's clients."""
-    out = set()
-    for c in pool["clients"]:
-        hw = client_hardware.get(c) or {}
-        if (hw.get("backend") or "").upper() == "DIRECTML": continue   # display-only name; arch stays unknown (see _hw_signature)
-        a = gpu_arch_class(hw.get("gpu") or "")
-        if a and a != "unknown":
-            out.add(a)
-    return out
-
-def _pool_cards(pool: dict) -> set:
-    """Distinct GPU card classes across the pool's clients."""
-    out = set()
-    for c in pool["clients"]:
-        hw = client_hardware.get(c) or {}
-        if (hw.get("backend") or "").upper() == "DIRECTML": continue
-        card = gpu_card_class(hw.get("gpu") or "")
-        if card and card != "unknown":
-            out.add(card)
-    return out
-
 def _parse_bool_header(v) -> Optional[bool]:
     if v is None: return None
     s = str(v).strip().lower()
@@ -2652,46 +2587,6 @@ def _parse_tokens_per_sec(v) -> Optional[float]:
     except (TypeError, ValueError): return None
     if not math.isfinite(rate) or rate <= 0: return None
     return min(rate, float(HARDEN["MAX_TOKENS_PER_SEC"]))
-
-def _client_opt_caps(client_key: str) -> tuple:
-    """Returns (can_fp32, can_8bit).
-    Preference order:
-      1. Explicit X-Client-Optim-Can-Fp32 / X-Client-Optim-Can-8bit headers (v2.6+)
-      2. Fallback: infer can_8bit from reported native optimizer
-         (can_fp32 is always True — every backend supports torch.optim.AdamW)
-    """
-    hw = client_hardware.get(client_key) or {}
-    can_fp32 = hw.get("optim_can_fp32")
-    can_8bit = hw.get("optim_can_8bit")
-    if can_fp32 is None: can_fp32 = True
-    if can_8bit is None:
-        native = (hw.get("optim") or "").lower()
-        can_8bit = native in ("adamw8bit", "adamw8", "adamw_8bit", "8bit")
-    return bool(can_fp32), bool(can_8bit)
-
-def _norm_opt(s) -> str:
-    s = str(s or "any").lower()
-    if s in ("adamw32", "adamw_fp32", "adamw", "fp32"): return "adamw_fp32"
-    if s in ("adamw8", "adamw_8bit", "8bit", "adamw8bit"): return "adamw8bit"
-    return s
-
-def _pool_target_optimizer(pool: dict) -> str:
-    """Pool-wide optimizer, decided by the WEAKEST LINK.
-    - All members report can_8bit → 'adamw8bit'
-    - Any member reports can_8bit=0 → 'adamw_fp32' (everyone downgrades)
-    - Solo power user → honor native
-
-    The pool activates with one shared optimizer, so every member runs the
-    same algorithm and the cross-check sees the same numerical path.
-    """
-    if pool.get("power") and len(pool["clients"]) == 1:
-        native = _norm_opt((client_hardware.get(pool["clients"][0]) or {}).get("optim"))
-        return "adamw8bit" if native == "adamw8bit" else "adamw_fp32"
-    for c in pool["clients"]:
-        _can_fp32, can_8bit = _client_opt_caps(c)
-        if not can_8bit:
-            return "adamw_fp32"
-    return "adamw8bit"
 
 def _pool_target_warmup_steps(pool: dict) -> int:
     """Pool-wide cold-start linear LR warmup (in optimizer steps), negotiated by capability.
@@ -3262,194 +3157,7 @@ def _crash_recovery():
 
 LIVE_CLIENTS = LiveClients(active=active_clients, hardware=client_hardware, round_state=round_state, config=FL_CONFIG)
 
-def _backend_forces_fp32(backend: str) -> bool:
-    """Backends whose pools always train in fp32 regardless of what the client asks for.
-    WebGPU has no bf16 type; DirectML already forced fp32 via its display-only card name."""
-    return (backend or "").strip().upper() in ("DIRECTML", "WEBGPU")
-
 # ============ MATCHMAKING (STRICT, FP32-FIRST, v2.3) ============
-def _hw_signature(client_key: str) -> tuple:
-    hw = client_hardware.get(client_key) or {}
-    backend  = (hw.get("backend")  or "?").upper()
-    bs       = int(hw.get("bs") or 0)
-    # Bucket on the value the client declared at startup, never on the live one:
-    # a 16 GB card that halves its batch after an OOM is the same machine, and
-    # re-bucketing it here is what made its deltas look like a different peer's.
-    declared = int(hw.get("bs_declared") or 0) or bs
-    bucket   = (1 << (declared.bit_length() - 1)) if declared > 0 else 0
-    autocast = (hw.get("autocast") or "any").lower()
-    if POOL_BF16 == "off": autocast = "fp32"     # pools never train in bf16; fp32 pools accept any client
-    optim    = (hw.get("optim")    or "any").lower()
-    gpu      = hw.get("gpu") or ""
-    cc       = (hw.get("compute_cap") or "").lower()
-    engram   = bool(hw.get("engram", True))
-    compiled = hw.get("compiled")   # True / False from 4.23+ X-Client-Compiled, None for legacy
-    # DirectML clients now report their real card name for the public page's
-    # family labels, but that name must not enter matchmaking: a DirectML
-    # client used to arrive as arch/card "unknown" with no cc, and it must
-    # keep pooling exactly as before (see gpu_display_class).
-    if backend == "DIRECTML":
-        arch = card = "unknown"
-        cc = ""
-    else:
-        arch, card = gpu_arch_class(gpu), gpu_card_class(gpu)
-    sig = (backend, bucket, autocast, optim, arch, card, cc, engram, compiled)
-    if globals().get("MODEL_VERSION") == "v1.7":
-        dn_kernel = (hw.get("deltanet_kernel") or "").strip().lower() or None
-        return sig + (dn_kernel,)
-    return sig
-
-def _pools_compatible(client_sig: tuple, pool_sig: tuple, *, allow_fallback: bool = False) -> bool:
-    """v2.3 ASYMMETRIC matching — backend exact, optimizer normalize+wildcard,
-    autocast asymmetric (FP32 pool accepts anyone; BF16 pool requires bf16).
-
-    Optimizer aliases:
-      adamw32 / adamw_fp32 / adamw / fp32  → adamw_fp32
-      adamw8 / adamw_8bit / 8bit           → adamw8bit
-    By default (allow_fallback=False) fp32-AdamW and 8bit-AdamW do not mix, and bf16 pools
-    require matching generation/cc. When allow_fallback=True (after FALLBACK_WAIT_S solo wait),
-    cross-gen bf16 peers may pair into a forced-fp32 pool and adamw8bit/adamw_fp32 peers may
-    pair into a forced-adamw_fp32 pool; _pool_target_autocast and _pool_target_optimizer then
-    align every member on the exact same numerical path for the mandatory cross-check.
-
-    Autocast rule (asymmetric):
-      * FP32 pool: accepts bf16 OR fp32 clients (joiner trains in fp32 via
-        task-payload crossCheck.targetAutocast).
-      * BF16 pool: accepts only bf16-native clients (or fp32 clients under fallback,
-        which forces the whole pool to fp32).
-      * Other / any: require exact autocast match.
-
-    Arch is intentionally ignored (cross-arch tolerated at 5× threshold)."""
-    if len(client_sig) < 4 or len(pool_sig) < 4: return False
-    if client_sig[0] != pool_sig[0]: return False  # backend exact
-    # Pools saved before the Engram flag have 7-entry signatures; treat them as Engram pools.
-    c_engram = client_sig[7] if len(client_sig) > 7 else True
-    p_engram = pool_sig[7] if len(pool_sig) > 7 else True
-    if c_engram != p_engram: return False  # an Engram-less delta has no Engram tail to merge
-
-    # Separate compiled vs eager peers under strict matching when both report X-Client-Compiled
-    # (legacy 8-entry signatures have None and stay compatible; starvation fallback still pairs).
-    c_comp = client_sig[8] if len(client_sig) > 8 else None
-    p_comp = pool_sig[8] if len(pool_sig) > 8 else None
-    if not allow_fallback and c_comp is not None and p_comp is not None and c_comp != p_comp:
-        return False
-
-    # Crowd-v1.7 DeltaNet kernel cohorting (10th element, present only when MODEL_VERSION == "v1.7"):
-    # Keep fla-core Triton peers and pure-PyTorch peers in separate pools under strict matching;
-    # under starvation fallback, allow pairing and force targetDeltaNetKernel='torch' for parity.
-    c_dn = client_sig[9] if len(client_sig) > 9 else None
-    p_dn = pool_sig[9] if len(pool_sig) > 9 else None
-    if not allow_fallback and c_dn is not None and p_dn is not None and c_dn != p_dn:
-        return False
-
-    def _norm_opt(s):
-        s = str(s or "any").lower()
-        if s in ("adamw32", "adamw_fp32", "adamw", "fp32"): return "adamw_fp32"
-        if s in ("adamw8", "adamw_8bit", "8bit", "adamw8bit"): return "adamw8bit"
-        return s
-    c_opt = _norm_opt(client_sig[3])
-    p_opt = _norm_opt(pool_sig[3])
-    # Optimizers must match strictly unless starvation fallback is active, in which case
-    # adamw8bit and adamw_fp32 may pair and _pool_target_optimizer forces adamw_fp32 for all.
-    if c_opt != "any" and p_opt != "any" and c_opt != p_opt:
-        if not (allow_fallback and {c_opt, p_opt} == {"adamw_fp32", "adamw8bit"}):
-            return False
-
-    pool_ac   = str((pool_sig[2]   if len(pool_sig)   > 2 else "any") or "any").lower()
-    client_ac = str((client_sig[2] if len(client_sig) > 2 else "any") or "any").lower()
-    if pool_ac == "fp32": return True
-    if pool_ac == "bf16":
-        if client_ac == "fp32" and allow_fallback:
-            return True
-        if client_ac != "bf16": return False
-        if not allow_fallback and POOL_BF16 in ("arch", "strict"):
-            # sig = (backend, bucket, autocast, optim, arch_class, card_class, cc)
-            if len(client_sig) < 7 or len(pool_sig) < 7: return False
-            if not client_sig[6] or client_sig[6] != pool_sig[6] or client_sig[4] != pool_sig[4]: return False   # same generation
-            if POOL_BF16 == "strict" and client_sig[5] != pool_sig[5]: return False                                 # same card model
-        return True
-    return pool_ac == client_ac
-
-def _autocast_rank(pool_or_sig) -> int:
-    """Rank autocast precision for matchmaking priority.
-    Lower = higher priority. FP32 (0) beats BF16 (1) beats any/other (2)."""
-    try:
-        if isinstance(pool_or_sig, dict):
-            sig = pool_or_sig.get("hardware_sig") or ()
-        else:
-            sig = pool_or_sig
-        ac = (sig[2] if len(sig) > 2 else "any") or "any"
-        ac = str(ac).lower()
-    except Exception:
-        ac = "any"
-    if ac == "fp32": return 0
-    if ac == "bf16": return 1
-    return 2
-
-def _pool_target_autocast(pool: dict) -> str:
-    # Power-solo: preserve native autocast (single client, no cohort to match)
-    if pool.get("power") and len(pool["clients"]) == 1:
-        hw = client_hardware.get(pool["clients"][0]) or {}
-        native = (hw.get("autocast") or "any").lower()
-        return native if native in ("bf16", "fp32") else "fp32"
-
-    if POOL_BF16 == "off": return "fp32"
-    # If any member is native fp32, force fp32 for the whole pool.
-    for c in pool["clients"]:
-        if str((client_hardware.get(c) or {}).get("autocast") or "").lower() == "fp32":
-            return "fp32"
-    pccs = _pool_ccs(pool)
-    if len(pccs) > 1:
-        # Mixed compute capabilities → fp32 for numerical alignment.
-        return "fp32"
-    if POOL_BF16 in ("arch", "strict") and len(_pool_archs(pool)) > 1:
-        return "fp32"
-    if POOL_BF16 == "strict" and len(_pool_cards(pool)) > 1:
-        return "fp32"
-    # Homogeneous (or unknown) → use the pool's creation autocast.
-    pool_ac = str((pool["hardware_sig"][2] if len(pool["hardware_sig"]) > 2 else "any") or "any").lower()
-    if pool_ac in ("fp32", "bf16"): return pool_ac
-    return "bf16"   # unknown native → safe default for homogeneous pools
-
-
-def _pool_target_deltanet_kernel(pool: dict, target_autocast: Optional[str] = None) -> Optional[str]:
-    """Pool-wide DeltaNet kernel for Crowd-v1.7 ('fla' or 'torch'), or None on v1.6.
-
-    When the pool runs in fp32 (e.g. mixed GPU compute capabilities or FP32-only GPUs),
-    always force deterministic 'torch' because fla-core's Triton kernel requires bf16/fp16
-    and strict-fla clients reject an fp32+fla assignment. Otherwise, when every member
-    natively supports 'fla' (fla-core Triton), the pool runs 'fla'; if any member only
-    supports pure-PyTorch ('torch' or absent), every member is aligned on deterministic
-    'torch' so mandatory cross-check compares identical math.
-    """
-    if globals().get("MODEL_VERSION") != "v1.7":
-        return None
-    ac = (target_autocast or pool.get("target_autocast") or "").strip().lower()
-    if not ac:
-        _ac_fn = globals().get("_pool_target_autocast")
-        if callable(_ac_fn):
-            try:
-                ac = str(_ac_fn(pool) or "").strip().lower()
-            except Exception:
-                ac = ""
-    if ac == "fp32":
-        return "torch"
-    kernels = []
-    hw_sig = pool.get("hardware_sig") or ()
-    sig_kernel = str(hw_sig[9]).strip().lower() if len(hw_sig) >= 10 else ""
-    for c in pool.get("clients", []):
-        hw = client_hardware.get(c)
-        if hw is not None:
-            k = str(hw.get("deltanet_kernel") or "").strip().lower()
-        else:
-            # Member restored across a restart before re-polling: recover its kernel
-            # from the persisted 10-tuple pool hardware_sig rather than silently downgrading.
-            k = sig_kernel
-        kernels.append(k if k in ("fla", "torch") else "torch")
-    if kernels and all(k == "fla" for k in kernels):
-        return "fla"
-    return "torch"
-
 def _measured_tok_s(hw, precision: Optional[str] = None) -> Optional[float]:
     """Measured training throughput for one member in `precision` ('bf16' or 'fp32'), or None.
 
@@ -3595,7 +3303,7 @@ def _activate_pool(pool: dict):
     scaled_steps = int(BASE_STEPS * hw_multiplier)
     target_steps = max(max(1, BASE_STEPS // 5), min(BASE_STEPS * 5, scaled_steps))
     vram_steps = target_steps
-    pool_autocast = _pool_target_autocast(pool)
+    pool_autocast = COMPAT.target_autocast(pool)
     target_steps, slowest_tok_s, tok_s_assumed, step_note = _throughput_step_cap(pool_id, pool["clients"], target_steps, precision=pool_autocast)
     # Then the round boundary, and this must happen BEFORE a chunk is taken: a pool that
     # cannot finish inside the round must not consume a chunk or open a task.
@@ -3618,11 +3326,10 @@ def _activate_pool(pool: dict):
         chunk_idx = DATASET.position["currentChunkIdx"]
         _advance_chunk_pointer()
         save_dataset_state()
-    pool_optimizer = _pool_target_optimizer(pool)
+    pool_optimizer = COMPAT.target_optimizer(pool)
     pool_warmup = _pool_target_warmup_steps(pool)
     pool_lr = _pool_target_lr(pool)
-    _dn_fn = globals().get("_pool_target_deltanet_kernel")
-    pool_dn_kernel = _dn_fn(pool, pool_autocast) if callable(_dn_fn) else None
+    pool_dn_kernel = COMPAT.target_deltanet_kernel(pool, pool_autocast)
     pool["target_autocast"] = pool_autocast
     pool["target_optimizer"] = pool_optimizer
     pool["target_lr"] = pool_lr
@@ -3861,9 +3568,9 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
         (or popped if empty) and the client migrates.
 
     If no candidates and no solo pool → create a new pool from hw_sig."""
-    hw_sig = _hw_signature(client_key)
+    hw_sig = COMPAT.signature(client_key)
     _mark_waiting(client_key, hw_sig)
-    my_cc = _compute_cap_for(client_key)
+    my_cc = COMPAT.compute_cap(client_key)
     with pool_lock:
         pid = client_pool_map.get(client_key)
         existing_solo = None
@@ -3910,7 +3617,7 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
         now_mm = time.time()
         fallback_s = float(MATCHMAKING.get("FALLBACK_WAIT_S", 90))
         client_waited = _waited_s(client_key)
-        my_can_fp32, my_8bit = _client_opt_caps(client_key)
+        my_can_fp32, my_8bit = COMPAT.opt_caps(client_key)
         for pool in pools.values():
             if pool is existing_solo: continue
             if pool["status"] != "forming": continue
@@ -3920,18 +3627,18 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
                                       overflow_max=MATCHMAKING["POOL_OVERFLOW_MAX"],
                                       starved_s=MATCHMAKING["STARVED_ADMIT_S"]):
                 continue
-            strict_ok = _pools_compatible(hw_sig, pool["hardware_sig"])
+            strict_ok = COMPAT.compatible(hw_sig, pool["hardware_sig"])
             used_fallback = False
             if not strict_ok:
                 pool_waited = max(0.0, now_mm - float(pool.get("created_at", now_mm)))
                 if fallback_s <= 0 or (client_waited < fallback_s and pool_waited < fallback_s):
                     continue
                 # Safe starvation fallback: only if both sides can run fp32-AdamW when
-                # downgrading optimizer, and _pool_target_autocast/_pool_target_optimizer
+                # downgrading optimizer, and COMPAT.target_autocast/target_optimizer
                 # will force a single shared precision + optimizer for all pool members.
-                if not my_can_fp32 or not all(_client_opt_caps(c)[0] for c in pool["clients"]):
+                if not my_can_fp32 or not all(COMPAT.opt_caps(c)[0] for c in pool["clients"]):
                     continue
-                if not _pools_compatible(hw_sig, pool["hardware_sig"], allow_fallback=True):
+                if not COMPAT.compatible(hw_sig, pool["hardware_sig"], allow_fallback=True):
                     continue
                 used_fallback = True
             # NEW: never let one actor occupy two slots in the same pool.
@@ -3950,7 +3657,7 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
         if candidates:
             def _priority(item):
                 p, is_fb = item
-                pccs = _pool_ccs(p)
+                pccs = COMPAT.pool_ccs(p)
                 # 0 = same-cc (all pool members share my cc) → bf16 fast path
                 # 1 = anything else (mixed or unknown) → will be forced to fp32 at activation
                 same_cc = 0 if (pccs and my_cc and pccs == {my_cc}) else 1
@@ -3959,7 +3666,7 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
                 # so 8bit-capable clients cluster and fp32-only clients don't
                 # force a whole pool of 8bit-native GPUs down to fp32.
                 pool_all_8bit = all(
-                    _client_opt_caps(c)[1] for c in p["clients"]
+                    COMPAT.opt_caps(c)[1] for c in p["clients"]
                 )
                 joins_as_8bit = pool_all_8bit and my_8bit
                 if my_8bit:
@@ -3970,7 +3677,7 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
 
                 # Strict native matches always beat starvation fallbacks; within equal
                 # compatibility, oldest waiting pool (FIFO) is filled first to prevent starvation.
-                return (1 if is_fb else 0, same_cc, opt_pref, _autocast_rank(p),
+                return (1 if is_fb else 0, same_cc, opt_pref, autocast_rank(p),
                         -len(p["clients"]), float(p.get("created_at", 0.0)))
             best, best_fallback = min(candidates, key=_priority)
 
@@ -4067,8 +3774,7 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
     _dn_kernel = pool.get("target_deltanet_kernel") or _task_meta.get("targetDeltaNetKernel")
     _eff_ac = str(pool.get("target_autocast") or CROSS_CHECK["TARGET_AUTOCAST"] or "").strip().lower()
     if _dn_kernel is None and globals().get("MODEL_VERSION") == "v1.7":
-        _dn_fn = globals().get("_pool_target_deltanet_kernel")
-        _dn_kernel = _dn_fn(pool, _eff_ac) if callable(_dn_fn) else None
+        _dn_kernel = COMPAT.target_deltanet_kernel(pool, _eff_ac)
     elif _dn_kernel == "fla" and _eff_ac == "fp32":
         _dn_kernel = "torch"
     metadata = {
@@ -4518,11 +4224,11 @@ def _rescue_seat_fits(pool: dict, client_key: str, hw_sig: tuple, now: float) ->
     if base is None or MODEL.step - int(base) > CROWDGPT_MAX_STALE_STEPS // 2: return False
     # The task is already fixed: the joiner has to train it exactly as the members did.  An
     # fp32 pool accepts any precision, and the optimizer is checked against the target below.
-    if not _pools_compatible(hw_sig, pool["hardware_sig"],
+    if not COMPAT.compatible(hw_sig, pool["hardware_sig"],
                              allow_fallback=(pool.get("target_autocast") == "fp32")):
         return False
-    can_fp32, can_8bit = _client_opt_caps(client_key)
-    target_opt = _norm_opt(pool.get("target_optimizer"))
+    can_fp32, can_8bit = COMPAT.opt_caps(client_key)
+    target_opt = norm_opt(pool.get("target_optimizer"))
     if (target_opt == "adamw8bit" and not can_8bit) or (target_opt == "adamw_fp32" and not can_fp32):
         return False
     if _pool_contains_same_actor(pool, client_key): return False
@@ -6593,9 +6299,9 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
             # delta implies the client either honored targetOptimizer or the
             # v2.0+ client logic would have aborted the round. Record the
             # expected optimizer in the delta metadata for post-hoc analysis.
-            tgt_opt_n = _norm_opt(task_meta.get("targetOptimizer"))
-            if cc_actual_opt and tgt_opt_n not in ("any", "") and _norm_opt(cc_actual_opt) != tgt_opt_n:
-                log.warning(f"⚠️ {client_key}: optimizer mismatch actual={_norm_opt(cc_actual_opt)} target={tgt_opt_n}")
+            tgt_opt_n = norm_opt(task_meta.get("targetOptimizer"))
+            if cc_actual_opt and tgt_opt_n not in ("any", "") and norm_opt(cc_actual_opt) != tgt_opt_n:
+                log.warning(f"⚠️ {client_key}: optimizer mismatch actual={norm_opt(cc_actual_opt)} target={tgt_opt_n}")
             cc_matches_ticket = False
             if cc_used and CROSS_CHECK["ENABLED"]:
                 tgt_steps = task_meta.get("targetLocalSteps")
@@ -6683,7 +6389,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                 **({"soloModule": cc_solo_module, "soloModules": cc_solo_modules,
                     "soloSplit": cc_solo_split} if cc_solo_module is not None else {}),
                 "paradigm": cc_paradigm, "dilocoInner": cc_diloco_inner,
-                "expected_optimizer": _norm_opt(task_meta.get("targetOptimizer")),   # ← add this
+                "expected_optimizer": norm_opt(task_meta.get("targetOptimizer")),   # ← add this
                 # A dense delta is aggregated like any other; this only records that it came in
                 # on the deprecated transport, and how much of it survived the strip, so the log
                 # and the round record can show it without re-reading the whole file.
@@ -6794,7 +6500,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                 n_sub = len(pool["deltas"]); n_need = len(pool["clients"])
                 log.info(f"📥 {client_key} → pool {pool_id} ({n_sub}/{n_need}, chunk={pool['chunk_idx']}, "
                          f"norm={delta_norm:.2f}, cc={cc_used}, "
-                         f"tgt_opt={_norm_opt(task_meta.get('targetOptimizer'))}, "
+                         f"tgt_opt={norm_opt(task_meta.get('targetOptimizer'))}, "
                          f"tokens={delta_metadata['tokensProcessed']:,})")
                 PUB.event("submission", user=PUB.who(client_key), tokens=delta_metadata["tokensProcessed"], pool=pool_id, filled=f"{n_sub}/{n_need}", cross_check=bool(cc_used))
                 if _maybe_complete_pool(pool): pool_for_completion = pool
@@ -8727,7 +8433,7 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
         "optim_can_8bit": _parse_bool_header(request.headers.get("X-Client-Optim-Can-8bit")),
         # NEW (v2.6): prefer client header; infer from GPU name when absent
         "compute_cap": ((request.headers.get("X-Client-Compute-Cap") or "").lower().strip()
-                        or _infer_compute_cap(
+                        or infer_compute_cap(
                             request.headers.get("X-Client-Gpu-Name") or "",
                             request.headers.get("X-Client-Backend") or "")),
         "client_ip": client_ip,             # ← NEW: used by same-actor pool check
@@ -8744,14 +8450,14 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
     }
     hw = client_hardware[client_key]
     # ── Force fp32 for legacy/divergent archs and WebGPU ──
-    # DirectML always (its reported name is display-only and must not un-force fp32; see _hw_signature).
+    # DirectML always (its reported name is display-only and must not un-force fp32; see Compatibility.signature).
     # WebGPU has no bf16 type in WGSL, so browser pools are always fp32 and AdamW fp32.
     _backend = (hw.get("backend") or "").upper()
     if _backend == "WEBGPU":
         hw["optim"] = "adamw_fp32"
         hw["optim_can_fp32"] = True
         hw["optim_can_8bit"] = False
-    if _backend_forces_fp32(_backend) or force_fp32_arch(hw.get("gpu") or ""):
+    if backend_forces_fp32(_backend) or force_fp32_arch(hw.get("gpu") or ""):
         native_ac = hw["autocast"]
         hw["autocast"] = "fp32"
         # Only when it actually changes something: a client that is already fp32 (MPS, CPU, a

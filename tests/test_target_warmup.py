@@ -12,6 +12,7 @@ import types
 import unittest
 from pathlib import Path
 
+from crowdgpt_server.pools.compat import Compatibility
 from server_source import SERVER_PY as SERVER_PATH
 
 
@@ -171,14 +172,7 @@ class ServerWarmupContractTests(unittest.TestCase):
         self.assertIn("X-Client-Compiled", src)
 
     def test_compiled_vs_eager_matchmaking_separates_strictly_and_allows_fallback(self):
-        src = SERVER_PATH.read_text(encoding="utf-8")
-        tree = ast.parse(src, filename=str(SERVER_PATH))
-        ns = {"POOL_BF16": "arch"}
-        for name in ("_pools_compatible",):
-            for node in tree.body:
-                if isinstance(node, ast.FunctionDef) and node.name == name:
-                    exec(ast.get_source_segment(src, node), ns)
-        compat = ns["_pools_compatible"]
+        compat = Compatibility({}, bf16="arch", model_version="v1.6").compatible
         sig_comp = ("CUDA", 2, "bf16", "adamw_fp32", "ada", "4090", "8.9", True, True)
         sig_eager = ("CUDA", 2, "bf16", "adamw_fp32", "ada", "4090", "8.9", True, False)
         sig_legacy = ("CUDA", 2, "bf16", "adamw_fp32", "ada", "4090", "8.9", True)
