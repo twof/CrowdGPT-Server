@@ -69,7 +69,7 @@ the round stays open. Restore rebuilds:
 The legacy sweeping of `checkpoints/pending_deltas` is skipped when a round was
 restored, so the reconstructed delta paths remain valid.
 
-`_restore_agg_queue()` runs on every boot, whether or not the round was restored. Pools in
+`AggregationQueue.restore()` runs on every boot, whether or not the round was restored. Pools in
 state `queued` go back to the aggregation queue and their deltas are kept. Pools in state
 `applying` belong to a batch the restart cut short and are not applied again: the saved
 weights may already hold part of it.

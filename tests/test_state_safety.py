@@ -108,7 +108,7 @@ class CleanupTest(unittest.TestCase):
             "DELTA_TEMP_DIR": _DeltaDir(), "UPLOADS": SimpleNamespace(expire=noop),
             "_sweep_orphans": noop, "LIFECYCLE": SimpleNamespace(tick=noop),
             # _cleanup_tick sweeps orphans under pool_lock against live pools/deltas
-            "pool_lock": threading.Lock(), "pools": {}, "ready_pools": [], "_inflight_agg_deltas": {},
+            "pool_lock": threading.Lock(), "pools": {}, "ready_pools": [], "AGG_QUEUE": SimpleNamespace(in_use={}),
         })
 
     def test_tick_survives_delta_file_vanishing_and_expires_bans(self):

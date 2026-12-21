@@ -4,10 +4,12 @@
 from types import SimpleNamespace
 from unittest import mock
 
+from crowdgpt_server.aggregation.queue import AggregationQueue
 from crowdgpt_server.dataset.state import DatasetState
 from crowdgpt_server.geo.dependencies import LiveClients
 from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.pools.activation import PoolActivator
+from crowdgpt_server.pools.completion import PoolCompletion
 from crowdgpt_server.pools.lifecycle import PoolLifecycle
 from crowdgpt_server.pools.matchmaker import Matchmaker
 from crowdgpt_server.pools.rescue import RescueSeats
@@ -61,3 +63,15 @@ def lifecycle(ns: dict, activate=None) -> PoolLifecycle:
         tasks=ns.get("db", {"tasks": {}})["tasks"], matchmaking=ns.get("MATCHMAKING", {"POOL_SIZE": 2}),
         cross_check=ns.get("CROSS_CHECK", {}), model_version=ns.get("MODEL_VERSION", "v1.6"),
         complete=ns.get("complete") or mock.Mock())
+
+
+def aggregation_queue(pools: PoolState, apply, *, scheduling=None, model=None, wait_idle=lambda: None, max_batch=8) -> AggregationQueue:
+    return AggregationQueue(pools, scheduling=scheduling, model=model or ModelState(), apply=apply, wait_idle=wait_idle, max_batch=max_batch)
+
+
+def completion(pools: PoolState, queue: AggregationQueue, survivors, *, online=True, times=None, merger=None) -> PoolCompletion:
+    """`survivors(pool)` stands in for the cross-check: the (path, weight) pairs that passed."""
+    return PoolCompletion(
+        pools, cross_checks=mock.Mock(run=survivors), verdicts=mock.Mock(), merger=merger or mock.Mock(), queue=queue, store=mock.Mock(),
+        times=times or mock.Mock(), publog=mock.Mock(), online=online, model_size=16, cross_check={"TARGET_BATCH_SIZE": 2},
+        power={"SOLO_WEIGHT": 0.5})
