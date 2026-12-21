@@ -90,6 +90,7 @@ The open round, its training pools and the pools waiting to be applied are kept 
 | `src/crowdgpt_server/auth/` | Accounts and `/auth` routes: `store.py` (users.json, sessions, password hashing), `service.py` (registration, login, recovery, logout), `dependencies.py` (`Depends` providers such as `get_users` and `get_current_user`), `router.py` |
 | `src/crowdgpt_server/public_records/` | Read-only public routes: the audit trail, node registry, public event log and loss history |
 | `src/crowdgpt_server/leaderboards/` | Leaderboard routes: verified, reported, all-time and daily |
+| `src/crowdgpt_server/proposals/` | Proposal routes: list, create and vote |
 | `src/crowdgpt_server/dependencies.py` | `Depends` providers for services several routers share (orchestrator, node registry, public log) |
 | `src/crowdgpt_server/bans.py`, `client_ip.py` | Banned accounts and clients; the client address behind a trusted proxy |
 | `src/crowdgpt_server/orchestrator/` | Persistent state, admission, scheduling and audit records |

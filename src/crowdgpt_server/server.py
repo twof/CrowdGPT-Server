@@ -199,6 +199,7 @@ from crowdgpt_server.auth import router as auth_router
 from crowdgpt_server.auth.dependencies import get_client_key, user_id_from_key
 from crowdgpt_server.public_records import router as records_router
 from crowdgpt_server.leaderboards import router as leaderboards_router
+from crowdgpt_server.proposals import router as proposals_router
 from crowdgpt_server.auth.dependencies import get_current_user
 from crowdgpt_server.auth.service import AuthLimits, ResetMail
 from crowdgpt_server.auth.store import UserStore, generate_token, trust_score, write_json_atomic
@@ -9016,6 +9017,7 @@ app.state.public_log = PUB
 app.include_router(records_router.router)
 app.state.leaderboard_file = BASE_DIR / "leaderboard.json"
 app.include_router(leaderboards_router.router)
+app.include_router(proposals_router.router)
 @app.middleware("http")
 async def _measure_control_plane(request: Request, call_next):
     """Count control-plane bytes; bulk object PUTs are deliberately excluded."""
@@ -10818,32 +10820,6 @@ def get_stats(request: Request):
 async def admin_disk(request: Request = None, secret: str = ""):
     if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
     return await run_in_threadpool(_disk_report)
-
-@app.get("/api/proposals")
-def list_proposals(limit: int = 100):
-    if ORCH is None: return {"proposals": []}
-    return {"proposals": ORCH.proposals.list(limit)}
-
-@app.post("/api/proposals")
-async def create_proposal(request: Request):
-    if ORCH is None: raise HTTPException(404, "Orchestrator state disabled")
-    body = await request.json()
-    actor = (get_current_user(request, USERS) or {}).get("uuid") or get_client_key(request)
-    try:
-        return ORCH.proposals.create(body.get("title", ""), body.get("body", ""), actor)
-    except ValueError as exc:
-        raise HTTPException(400, {"reason": str(exc)})
-
-@app.post("/api/proposals/{proposal_id}/vote")
-def vote_proposal(proposal_id: str, request: Request):
-    if ORCH is None: raise HTTPException(404, "Orchestrator state disabled")
-    actor = (get_current_user(request, USERS) or {}).get("uuid") or get_client_key(request)
-    try:
-        return ORCH.proposals.vote_with_ledger(proposal_id, actor)
-    except KeyError:
-        raise HTTPException(404, {"reason": "proposal_not_found"})
-    except PermissionError as exc:
-        raise HTTPException(403, {"reason": str(exc)})
 
 @app.get("/api/checkpoint")
 def get_checkpoint(request: Request, format: str = "bf16"):
