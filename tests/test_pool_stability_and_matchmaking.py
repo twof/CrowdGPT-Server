@@ -16,6 +16,7 @@ from crowdgpt_server import pool_policy as POOL_POLICY
 
 from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.model.publication import PublicationState
+from crowdgpt_server.pools.waiting import WaitingClients
 from crowdgpt_server.pools.compat import Compatibility, autocast_rank
 from server_source import SERVER_PY as SERVER
 SOURCE = SERVER.read_text(encoding="utf-8")
@@ -164,7 +165,7 @@ class SafeMatchmakingFallbackTests(unittest.TestCase):
             "client_hardware": {},
             "round_state": {"current_round": 1},
             "db": {"tasks": {}},
-            "_WAITERS": {},
+            "WAITING": WaitingClients(),
             "MATCHMAKING": {
                 "POOL_SIZE": 2,
                 "POOL_OVERFLOW_MAX": 0,
@@ -174,16 +175,14 @@ class SafeMatchmakingFallbackTests(unittest.TestCase):
             },
             "POWER": {"JOIN_ANY_POOL": False},
             "POOL_STORE": mock.Mock(),
+            "RESCUE": mock.Mock(take=lambda *a: None),
             "_starved_peer_waiting": lambda p: False,
             "_activated": activated,
         }
         ns["COMPAT"] = Compatibility(ns["client_hardware"], bf16=pool_bf16, model_version="v1.6")
-        _load((
-            "_mark_waiting", "_clear_waiting", "_waited_s",
-            "_matchmake",
-        ), ns)
+        _load(("_matchmake",), ns)
 
-        def same_actor(pool, ck):
+        def same_actor(pool, ck, hardware):
             my_ip = (ns["client_hardware"].get(ck) or {}).get("client_ip")
             for c in pool["clients"]:
                 if c == ck:
@@ -200,7 +199,7 @@ class SafeMatchmakingFallbackTests(unittest.TestCase):
             ns["db"]["tasks"][pool["task_id"]] = {"round": 1}
             activated.append(pool)
 
-        ns["_pool_contains_same_actor"] = same_actor
+        ns["has_same_actor"] = same_actor
         ns["_activate_pool"] = activate
         return ns
 
@@ -225,7 +224,7 @@ class SafeMatchmakingFallbackTests(unittest.TestCase):
 
         # After waiting > 90s: 3090 joins 4090 via safe fallback and pool activates in fp32
         pa["created_at"] = time.time() - 120
-        ns["_WAITERS"]["user:b"]["since"] = time.time() - 120
+        ns["WAITING"].entries["user:b"]["since"] = time.time() - 120
         joined = ns["_matchmake"]("user:b")
         self.assertEqual(joined["pool_id"], pa["pool_id"])
         self.assertEqual(joined["status"], "training")

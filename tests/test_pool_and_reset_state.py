@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from crowdgpt_server.model.norm import WeightNorm
 from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.model.stats import RunStats, no_lora, no_totals
+from crowdgpt_server.pools.waiting import WaitingClients
 from crowdgpt_server.pools.compat import Compatibility
 from server_source import SERVER_PY as SERVER
 TREE = ast.parse(SERVER.read_text(encoding="utf-8"))
@@ -67,9 +68,9 @@ class StarvedWaiterTest(unittest.TestCase):
         self.now = time.time()
         self.ns = _load(("_starved_peer_waiting",), {
             "time": time, "MATCHMAKING": {"STARVED_ADMIT_S": 10}, "FL_CONFIG": {"IP_TIMEOUT_S": 900},
-            "_WAITERS": {"ip:w": {"since": self.now - 100, "hw": _sig(True)}},
+            "WAITING": WaitingClients({"ip:w": {"since": self.now - 100, "hw": _sig(True)}}), "client_hardware": {},
             "active_clients": {},
-            "COMPAT": SimpleNamespace(compatible=lambda a, b: True), "_pool_contains_same_actor": lambda p, k: False,
+            "COMPAT": SimpleNamespace(compatible=lambda a, b: True), "has_same_actor": lambda p, k, hardware: False,
         })
         self.pool = {"clients": ["ip:a"], "hardware_sig": _sig(True)}
 

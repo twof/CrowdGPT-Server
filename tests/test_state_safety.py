@@ -22,6 +22,7 @@ from pathlib import Path
 
 import numpy as np
 
+from crowdgpt_server.pools.waiting import WaitingClients
 from crowdgpt_server.model.state import ModelState
 from server_source import SERVER_PY
 TREE = ast.parse(SERVER_PY.read_text(encoding="utf-8"))
@@ -99,7 +100,7 @@ class CleanupTest(unittest.TestCase):
         return _load(("cleanup_loop", "_cleanup_tick"), {
             "time": time, "_trim_heap": noop, "gc": type("G", (), {"collect": staticmethod(noop)}),
             "log": logging.getLogger("test"), "AUTH_LIMITS": SimpleNamespace(prune=lambda now: None),
-            "active_clients": {}, "_WAITERS": {},
+            "active_clients": {}, "WAITING": WaitingClients(),
             "client_hardware": {}, "client_last_submit": {},
             "expire_bans": lambda now: self.expired.append(now),
             "db": {"tasks": {}, "shardMeta": {}, "pendingSubmissions": {}},

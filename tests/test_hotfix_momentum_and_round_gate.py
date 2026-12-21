@@ -15,6 +15,7 @@ from crowdgpt_server import pool_policy as POOL_POLICY
 
 from crowdgpt_server.pools.compat import Compatibility, autocast_rank
 from crowdgpt_server.pools.sizing import TaskSizer
+from crowdgpt_server.pools.waiting import WaitingClients
 from server_source import SERVER_PY as SERVER
 SOURCE = SERVER.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE)
@@ -75,7 +76,7 @@ class RoundEndGateTests(unittest.TestCase):
             },
             "round_state": {"current_round": 1},
             "db": {"tasks": {}},
-            "_WAITERS": {},
+            "WAITING": WaitingClients(), "RESCUE": mock.Mock(take=lambda *a: None),
             "MATCHMAKING": {
                 "POOL_SIZE": 2, "POOL_OVERFLOW_MAX": 0,
                 "STARVED_ADMIT_S": 600, "FORMING_TIMEOUT_S": 1800,
@@ -83,13 +84,11 @@ class RoundEndGateTests(unittest.TestCase):
             "POWER": {"JOIN_ANY_POOL": False},
             "POOL_STORE": mock.Mock(),
             "_starved_peer_waiting": lambda p: False,
-            "_pool_contains_same_actor": lambda p, k: False,
+            "has_same_actor": lambda p, k, hardware: False,
             "_activate_pool": lambda p: False,  # simulate round-end refusal
         }
         ns["COMPAT"] = Compatibility(ns["client_hardware"], bf16="arch", model_version="v1.6")
-        _load((
-            "_mark_waiting", "_clear_waiting", "_waited_s", "_matchmake",
-        ), ns)
+        _load(("_matchmake",), ns)
 
         res = ns["_matchmake"]("user:b")
         # pool_a must NOT be left jammed with 2/2 clients in status='forming'
