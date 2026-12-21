@@ -15,8 +15,9 @@ from unittest import mock
 from crowdgpt_server.auth.dependencies import user_id_from_key
 from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.dataset.state import DatasetState
-from crowdgpt_server.pools.compat import Compatibility, norm_opt
-from crowdgpt_server.pools.sizing import TaskSizer, measured_tok_s
+from crowdgpt_server.pools.compat import Compatibility
+from crowdgpt_server.pools.sizing import TaskSizer
+from pool_services import rescue_seats
 from server_source import SERVER_PY as SERVER
 SOURCE = SERVER.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE)
@@ -56,12 +57,16 @@ def _ns(round_left_s=7200.0, **over):
         "MODEL": ModelState(step=100),
         "PUB": _Pub(),
         "POOL_STORE": mock.Mock(),
-        "norm_opt": norm_opt, "measured_tok_s": measured_tok_s,
     }
     ns.update(over)
     ns["SIZER"] = sizer = TaskSizer(ns.get("client_hardware", {}), round_state={}, cross_check=ns.get("CROSS_CHECK", {}),
                                     matchmaking=ns["MATCHMAKING"], max_seq_len=2048, round_end_margin_s=300)
     sizer.round_time_left_s = lambda: round_left_s
+    return ns
+
+
+def _with_seats(ns):
+    ns["RESCUE"] = rescue_seats(ns)
     return ns
 
 
@@ -72,14 +77,11 @@ def _pool(**over):
     return p
 
 
-OPEN = ("_rescue_deadline", "_open_rescue_seat")
-
-
 class OpenSeatTests(unittest.TestCase):
     def test_opens_seat_with_deadline_capped_by_pool_window(self):
-        ns = _load(OPEN, _ns())
+        ns = _with_seats(_ns())
         pool = _pool()
-        self.assertTrue(ns["_open_rescue_seat"](pool, "silent", 1000.0))
+        self.assertTrue(ns["RESCUE"].open(pool, "silent", 1000.0))
         r = pool["rescue"]
         self.assertEqual(r["deadline"], 1000.0 + 4500)
         self.assertIs(r["open"], True)
@@ -91,21 +93,21 @@ class OpenSeatTests(unittest.TestCase):
         json.dumps(pool)
 
     def test_deadline_capped_by_round_end(self):
-        ns = _load(OPEN, _ns(round_left_s=2000.0))
+        ns = _with_seats(_ns(round_left_s=2000.0))
         pool = _pool()
-        self.assertTrue(ns["_open_rescue_seat"](pool, "deadline", 1000.0))
+        self.assertTrue(ns["RESCUE"].open(pool, "deadline", 1000.0))
         self.assertEqual(pool["rescue"]["deadline"], 1000.0 + 2000 - 300)
 
     def test_unconfigured_round_uses_pool_window(self):
-        ns = _load(OPEN, _ns(round_left_s=float("inf")))
+        ns = _with_seats(_ns(round_left_s=float("inf")))
         pool = _pool()
-        self.assertTrue(ns["_open_rescue_seat"](pool, "silent", 1000.0))
+        self.assertTrue(ns["RESCUE"].open(pool, "silent", 1000.0))
         self.assertEqual(pool["rescue"]["deadline"], 1000.0 + 4500)
         json.dumps(pool, allow_nan=False)
 
     def _assert_refused(self, ns, pool, had_rescue=False):
         before = dict(pool)
-        self.assertFalse(ns["_open_rescue_seat"](pool, "silent", 1000.0))
+        self.assertFalse(ns["RESCUE"].open(pool, "silent", 1000.0))
         self.assertEqual(pool, before)
         if not had_rescue:
             self.assertNotIn("rescue", pool)
@@ -114,25 +116,25 @@ class OpenSeatTests(unittest.TestCase):
     def test_refuses_when_disabled(self):
         ns = _ns()
         ns["MATCHMAKING"]["RESCUE_ENABLED"] = False
-        self._assert_refused(_load(OPEN, ns), _pool())
+        self._assert_refused(_with_seats(ns), _pool())
 
     def test_refuses_power_pool(self):
-        self._assert_refused(_load(OPEN, _ns()), _pool(power=True))
+        self._assert_refused(_with_seats(_ns()), _pool(power=True))
 
     def test_refuses_second_rescue(self):
         old = {"reason": "silent", "opened_at": 1.0, "deadline": 2.0, "open": False,
                "by": "c", "taken_at": 1.5}
-        self._assert_refused(_load(OPEN, _ns()), _pool(rescue=old), had_rescue=True)
+        self._assert_refused(_with_seats(_ns()), _pool(rescue=old), had_rescue=True)
 
     def test_refuses_little_round_left(self):
-        self._assert_refused(_load(OPEN, _ns(round_left_s=300 + 899)), _pool())
+        self._assert_refused(_with_seats(_ns(round_left_s=300 + 899)), _pool())
 
     def test_refuses_stale_base(self):
-        self._assert_refused(_load(OPEN, _ns(MODEL=ModelState(step=133))), _pool(base_step=100))
+        self._assert_refused(_with_seats(_ns(MODEL=ModelState(step=133))), _pool(base_step=100))
 
     def test_base_at_the_limit_is_fine(self):
-        ns = _load(OPEN, _ns(MODEL=ModelState(step=132)))
-        self.assertTrue(ns["_open_rescue_seat"](_pool(base_step=100), "silent", 1000.0))
+        ns = _with_seats(_ns(MODEL=ModelState(step=132)))
+        self.assertTrue(ns["RESCUE"].open(_pool(base_step=100), "silent", 1000.0))
 
 
 class CompletionRuleTests(unittest.TestCase):
@@ -185,7 +187,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_pool_stability_and_matchmaking as _mm_tests  # noqa: E402
 
 A, B, C = "user:aaa:dev:x", "user:bbb:dev:y", "user:ccc:dev:y"
-TAKE = ("_rescue_seat_fits", "_take_rescue_seat", "_pool_contains_same_actor", "_client_ip_for")
 
 
 def _hw(ip, backend="CUDA", tok_s=800.0, can_8bit=True, optim="adamw8bit"):
@@ -201,10 +202,9 @@ class TakeSeatTests(unittest.TestCase):
                  round_state={"current_round": 7}, CROSS_CHECK={"TARGET_BATCH_SIZE": 2},
                  user_id_from_key=user_id_from_key,
                  MODEL_CONFIG={"maxSeqLen": 2048}, ORCH=None,
-                 LEGACY_CLIENT_LR=1e-4,
-                 _clear_waiting=lambda c: None)
+                 LEGACY_CLIENT_LR=1e-4)
         ns["COMPAT"] = Compatibility(ns["client_hardware"], bf16="arch", model_version="v1.6")
-        self.ns = _load(TAKE, ns)
+        self.ns = _with_seats(ns)
         ns["client_hardware"][A] = _hw("1.1.1.1")
         ns["client_hardware"][C] = _hw("3.3.3.3")
         self.p1 = self._seat_pool("p1", opened_at=self.now - 60)
@@ -222,7 +222,7 @@ class TakeSeatTests(unittest.TestCase):
 
     def _take(self, key=C, existing_solo=None):
         sig = self.ns["COMPAT"].signature(key)
-        return self.ns["_take_rescue_seat"](key, sig, existing_solo)
+        return self.ns["RESCUE"].take(key, sig, existing_solo)
 
     def test_takes_open_seat(self):
         got = self._take()
@@ -341,16 +341,13 @@ class TakeSeatTests(unittest.TestCase):
 
 
 class MatchmakeHookTests(unittest.TestCase):
-    def _ns(self, with_helper=True):
+    def _ns(self):
         ns = _mm_tests.SafeMatchmakingFallbackTests(
             "test_cross_gen_bf16_waits_then_falls_back_to_fp32")._make_mm_ns()
         ns["round_state"]["current_round"] = 7
-        if with_helper:
-            ns.update(PUB=_Pub(), norm_opt=norm_opt, measured_tok_s=measured_tok_s, CROSS_CHECK={"TARGET_BATCH_SIZE": 2},
-                      MODEL_CONFIG={"maxSeqLen": 2048}, math=math, MODEL=ModelState(step=100),
-                      CROWDGPT_MAX_STALE_STEPS=64, LEGACY_CLIENT_LR=1e-4)
-            ns["MATCHMAKING"].update(RESCUE_ENABLED=True, RESCUE_DL_MARGIN_S=300)
-            _load(("_rescue_seat_fits", "_take_rescue_seat"), ns)
+        ns.update(PUB=_Pub(), CROSS_CHECK={"TARGET_BATCH_SIZE": 2}, MODEL=ModelState(step=100), SIZER=mock.Mock())
+        ns["MATCHMAKING"].update(RESCUE_ENABLED=True, RESCUE_DL_MARGIN_S=300)
+        _with_seats(ns)
         now = time.time()
         ns["client_hardware"][A] = _hw("1.1.1.1")
         ns["client_hardware"][C] = _hw("3.3.3.3")
@@ -380,12 +377,6 @@ class MatchmakeHookTests(unittest.TestCase):
         self.assertEqual(got["clients"], [C])
         self.assertEqual(ns["pools"]["p1"]["clients"], [A])
 
-    def test_matchmake_without_helper_unchanged(self):
-        ns = self._ns(with_helper=False)
-        got = ns["_matchmake"](C)
-        self.assertNotEqual(got["pool_id"], "p1")
-        self.assertEqual(ns["pools"]["p1"]["clients"], [A])
-
     def test_power_client_never_takes_a_seat(self):
         ns = self._ns()
         ns["POWER"].update(JOIN_ANY_POOL=False)
@@ -403,8 +394,8 @@ class CleanupTickTests(unittest.TestCase):
                  _persist_pool_verdicts=lambda pool, survivors: None,
                  POOL_TIMES=SimpleNamespace(ended=lambda pool, outcome, now=None: self.ended.append(outcome)))
         self.ended = []
-        self.ns = _load(("_pool_cleanup_tick", "_maybe_complete_pool", "_rescue_deadline",
-                         "_open_rescue_seat", "_after_member_left", "_pub_pool_result"), ns)
+        self.ns = _load(("_pool_cleanup_tick", "_maybe_complete_pool", "_after_member_left", "_pub_pool_result"),
+                        _with_seats(ns))
         self.now = time.time()
 
     def _add(self, clients, deltas, age=600, **over):
@@ -552,8 +543,7 @@ class ReleaseTaskTests(unittest.TestCase):
                  ORCH=None,
                  POOL_TIMES=SimpleNamespace(ended=lambda pool, outcome, now=None: self.ended.append(outcome)))
         self.ended = []
-        self.ns = _load(("_release_task", "_after_member_left", "_maybe_complete_pool",
-                         "_rescue_deadline", "_open_rescue_seat"), ns)
+        self.ns = _load(("_release_task", "_after_member_left", "_maybe_complete_pool"), _with_seats(ns))
         self.now = time.time()
         self.p1 = _pool(clients=["a", "b"], deltas={}, task_id="t1", activated_at=self.now - 600)
         ns["pools"]["p1"] = self.p1

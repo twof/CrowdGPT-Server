@@ -25,6 +25,7 @@ from crowdgpt_server.dataset.chunks import ChunkSchedule, find_local_chunks
 from crowdgpt_server.dataset.state import DatasetState
 from crowdgpt_server.pools.compat import Compatibility, norm_opt
 from crowdgpt_server.pools.store import PoolStore
+from pool_services import rescue_seats
 from server_source import SERVER_PY as SERVER
 SOURCE = SERVER.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE)
@@ -785,7 +786,6 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
             "CROSS_CHECK": {"TARGET_BATCH_SIZE": 2},
             "MATCHMAKING": {"RESCUE_DL_MARGIN_S": 300},
             "CROWDGPT_MAX_STALE_STEPS": 10,
-            "LEGACY_CLIENT_LR": 1e-4,
             "MODEL": ModelState(step=10),
             "pool_lock": threading.RLock(),
             "pools": pools,
@@ -798,11 +798,11 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
             "POOL_STORE": mock.Mock(),
             "_after_member_left": lambda pool, why, now: False,
             "COMPAT": Compatibility(client_hardware, bf16="strict", model_version="v1.7"),
-            "norm_opt": norm_opt,
-            "_pool_contains_same_actor": lambda pool, ck: False,
-            "measured_tok_s": lambda hw, ac=None: 4000.0,
+            "SIZER": None,
         }
-        _load(("_release_task", "_rescue_seat_fits"), ns)
+        for hw in client_hardware.values(): hw["tok_s"] = 4000.0
+        rescue = rescue_seats(ns)
+        _load(("_release_task",), ns)
 
         # 1. user:a releases the incompatible fla task after CohortKernelAbort
         status, to_complete = ns["_release_task"]("round_1_p_fla", "user:a", time.time())
@@ -816,12 +816,12 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
 
         # 2. Neither user:a (left) nor another torch peer (user:c) may rescue-rejoin the fla pool
         torch_sig = ("ROCM", 32, "bf16", "adamw8bit", "rdna4", "r9700", "gfx1201", True, False, "torch")
-        self.assertFalse(ns["_rescue_seat_fits"](pools["p_fla"], "user:a", torch_sig, time.time()))
-        self.assertFalse(ns["_rescue_seat_fits"](pools["p_fla"], "user:c", torch_sig, time.time()))
+        self.assertFalse(rescue.fits(pools["p_fla"], "user:a", torch_sig, time.time()))
+        self.assertFalse(rescue.fits(pools["p_fla"], "user:c", torch_sig, time.time()))
         # A fla peer (user:d) CAN rescue it
         client_hardware["user:d"] = dict(client_hardware["user:b"])
         fla_sig = ("ROCM", 32, "bf16", "adamw8bit", "rdna4", "r9700", "gfx1201", True, False, "fla")
-        self.assertTrue(ns["_rescue_seat_fits"](pools["p_fla"], "user:d", fla_sig, time.time()))
+        self.assertTrue(rescue.fits(pools["p_fla"], "user:d", fla_sig, time.time()))
 
 
 if __name__ == "__main__":

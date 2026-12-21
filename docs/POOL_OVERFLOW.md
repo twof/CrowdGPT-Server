@@ -62,7 +62,7 @@ check stays (`_env_int(..., floor=2)`).
    `POOL_OVERFLOW_MAX` extra clients; never overflow a pool that already has one.
 
 3. **Keep the existing guards.** `_pools_compatible(hw_sig, ...)` and
-   `_pool_contains_same_actor` still decide eligibility. Overflow must not become a
+   `has_same_actor` still decide eligibility. Overflow must not become a
    way to pack a pool with one actor's accounts — that is exactly what the objective
    gate exists to catch, and the actor check is what stops it at the door.
 
@@ -97,7 +97,7 @@ Grep for `POOL_SIZE` and for `== len(pool["clients"])` and decide each site:
    `overflow=1`, and the round proceeds.
 4. A fourth peer is refused even when starved (`OVERFLOW_MAX=1`).
 5. A starved peer on incompatible hardware is not rescued.
-6. `_pool_contains_same_actor` still blocks a second account from one actor.
+6. `has_same_actor` still blocks a second account from one actor.
 7. Weights sum to 1 for a 3-peer cohort.
 8. `POOL_SIZE=2` with no starved peer never produces a 3-peer cohort, and
    `POOL_SIZE=3` still works with overflow disabled.

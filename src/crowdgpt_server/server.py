@@ -217,13 +217,16 @@ from crowdgpt_server.model.norm import WeightNorm, flat_norm
 from crowdgpt_server.model.publication import PublicationState
 from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.model.stats import RunStats, no_lora, no_totals
+from crowdgpt_server.pools.actors import actor_ip, has_same_actor
 from crowdgpt_server.pools.compat import Compatibility, autocast_rank, backend_forces_fp32, norm_opt
 from crowdgpt_server.pools.gpu import force_fp32_arch, gpu_arch_class, gpu_card_class, infer_compute_cap, pool_hardware_breakdown
 from crowdgpt_server.pools.lag import PoolLag
-from crowdgpt_server.pools.sizing import DEFAULT_TARGET_WARMUP_STEPS, LEGACY_CLIENT_LR, MAX_TARGET_LR, MAX_TARGET_WARMUP_STEPS, TaskSizer, measured_tok_s
+from crowdgpt_server.pools.rescue import RescueSeats
+from crowdgpt_server.pools.sizing import DEFAULT_TARGET_WARMUP_STEPS, LEGACY_CLIENT_LR, MAX_TARGET_LR, MAX_TARGET_WARMUP_STEPS, TaskSizer
 from crowdgpt_server.pools.state import PoolState
 from crowdgpt_server.pools.store import PoolStore
 from crowdgpt_server.pools.times import PoolTimes
+from crowdgpt_server.pools.waiting import WaitingClients
 from crowdgpt_server.status import router as status_router
 from crowdgpt_server.status.dependencies import ServerInfo
 from crowdgpt_server.uploads import objects as object_router
@@ -1693,34 +1696,6 @@ def load_delta_from_disk(filepath):
             engram_indices = None; engram_values = None
     return metadata, delta, engram_indices, engram_values
 
-def _client_ip_for(client_key: str) -> str:
-    """Best-effort source IP for a client key.
-    Falls back to the `ip:` prefix when client_hardware has been GC'd."""
-    if client_key.startswith("ip:"):
-        return client_key[3:]
-    hw = client_hardware.get(client_key)
-    return (hw.get("client_ip") if hw else "") or ""
-
-
-def _pool_contains_same_actor(pool: dict, client_key: str) -> bool:
-    """True if adding client_key to this pool would let one actor
-    (same user UUID, OR same source IP) occupy two or more slots.
-
-    One actor filling a pool defeats the mandatory cross-check: they
-    can submit N colluding or identical deltas and pass verification.
-    Applies to both logged-in clients (same UUID across devices) and
-    anonymous clients (same IP across 'identities')."""
-    my_uid = user_id_from_key(client_key)
-    my_ip  = _client_ip_for(client_key)
-    for c in pool.get("clients", []):
-        if c == client_key:
-            continue
-        if my_uid and user_id_from_key(c) == my_uid:
-            return True
-        if my_ip and _client_ip_for(c) == my_ip:
-            return True
-    return False
-
 # ============ GLOBAL STATE ============
 db = {"tasks": {}, "pendingSubmissions": {}, "shardMeta": {}}
 active_clients: Dict[str, float] = {}
@@ -2310,27 +2285,7 @@ MATCHMAKING["STARVED_ADMIT_S"] = POOL_POLICY.resolve_starved_s(MATCHMAKING["STAR
 SIZER = TaskSizer(client_hardware, round_state=round_state, cross_check=CROSS_CHECK, matchmaking=MATCHMAKING,
                   max_seq_len=MODEL_CONFIG["maxSeqLen"], round_end_margin_s=ROUND_END_MARGIN_S)
 
-# Peers currently waiting for a task, with the moment they started waiting. The
-# server stamps this itself: a client cannot claim to have been starved, so the
-# rescue seat cannot be requested by asking nicely.
-_WAITERS: dict = {}
-
-
-def _mark_waiting(client_key: str, hw_sig) -> None:
-    _WAITERS.setdefault(client_key, {"since": time.time(), "hw": hw_sig})
-
-
-def _clear_waiting(client_key: str) -> None:
-    _WAITERS.pop(client_key, None)
-
-
-def _waited_s(client_key: str) -> float:
-    entry = _WAITERS.get(client_key)
-    if entry is None:
-        return 0.0
-    return max(0.0, time.time() - float(entry.get("since", time.time())))
-
-
+WAITING = WaitingClients()
 POOL_TIMES = PoolTimes(quiet_s=FL_CONFIG["IP_TIMEOUT_S"])
 
 
@@ -2341,7 +2296,7 @@ def _starved_peer_waiting(pool) -> bool:
     one more seat only while somebody is actually starved and could take it.
     """
     starved = float(MATCHMAKING["STARVED_ADMIT_S"])
-    for key, entry in list(_WAITERS.items()):
+    for key, entry in list(WAITING.entries.items()):
         if key in pool["clients"]:
             continue
         if time.time() - float(entry.get("since", time.time())) < starved:
@@ -2351,7 +2306,7 @@ def _starved_peer_waiting(pool) -> bool:
         hw = entry.get("hw")
         if hw is None or not COMPAT.compatible(hw, pool["hardware_sig"]):
             continue
-        if _pool_contains_same_actor(pool, key):
+        if has_same_actor(pool, key, client_hardware):
             continue
         return True
     return False
@@ -2485,6 +2440,7 @@ pools: Dict[str, dict] = {}
 client_pool_map: Dict[str, str] = {}
 ready_pools: List[dict] = []
 pool_lock = threading.RLock()
+POOLS = PoolState(by_id=pools, by_client=client_pool_map, ready=ready_pools, lock=pool_lock)
 
 # ============ AUTH ============
 USERS = UserStore(USERS_DB_FILE, sessions_per_account=_env_int("CROWDGPT_SESSIONS_PER_ACCOUNT", 50))  # 0 = no cap
@@ -2862,6 +2818,11 @@ CHUNKS = ChunkSchedule(DATASET, lock=shard_lock, cache_file=DATASET_CACHE_FILE, 
 LIVE_CLIENTS = LiveClients(active=active_clients, hardware=client_hardware, round_state=round_state, config=FL_CONFIG)
 
 # ============ MATCHMAKING (STRICT, FP32-FIRST, v2.3) ============
+RESCUE = RescueSeats(POOLS, client_hardware, waiting=WAITING, model=MODEL, compat=COMPAT, sizer=SIZER, store=POOL_STORE,
+                     publog=PUB, round_state=round_state, cross_check=CROSS_CHECK, matchmaking=MATCHMAKING,
+                     max_seq_len=MODEL_CONFIG["maxSeqLen"], max_stale_steps=CROWDGPT_MAX_STALE_STEPS,
+                     round_end_margin_s=ROUND_END_MARGIN_S)
+
 def _activate_pool(pool: dict):
     pool_id = pool["pool_id"]
     task_id = f"round_{round_state['current_round']}_{pool_id}"
@@ -3138,7 +3099,7 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
 
     If no candidates and no solo pool → create a new pool from hw_sig."""
     hw_sig = COMPAT.signature(client_key)
-    _mark_waiting(client_key, hw_sig)
+    WAITING.mark(client_key, hw_sig)
     my_cc = COMPAT.compute_cap(client_key)
     with pool_lock:
         pid = client_pool_map.get(client_key)
@@ -3159,7 +3120,7 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
                     # got the same dead task, and looped forever. Only hand out a live task.
                     _tm = db["tasks"].get(pool.get("task_id") or "")
                     if _tm and _tm.get("round") == round_state["current_round"]:
-                        _clear_waiting(client_key)
+                        WAITING.clear(client_key)
                         return pool
                     log.warning(f"🧹 Stale training pool {pool['pool_id']}: task "
                                 f"{pool.get('task_id')} is gone — dropping it and re-matching")
@@ -3175,9 +3136,8 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
                     client_pool_map.pop(client_key, None)
 
         # A half-done pool's empty seat first: its partner's work is already paid for.
-        _rescue = globals().get("_take_rescue_seat")
-        if callable(_rescue) and not power:
-            rescued = _rescue(client_key, hw_sig, existing_solo)
+        if not power:
+            rescued = RESCUE.take(client_key, hw_sig, existing_solo)
             if rescued is not None:
                 return rescued
 
@@ -3185,7 +3145,7 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
         candidates = []
         now_mm = time.time()
         fallback_s = float(MATCHMAKING.get("FALLBACK_WAIT_S", 90))
-        client_waited = _waited_s(client_key)
+        client_waited = WAITING.waited_s(client_key)
         my_can_fp32, my_8bit = COMPAT.opt_caps(client_key)
         for pool in pools.values():
             if pool is existing_solo: continue
@@ -3215,7 +3175,7 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
             #   - one account + multiple X-Client-Device headers
             #   - N accounts registered from one IP joining the same pool
             #   - one anonymous host on the same IP joining twice
-            if _pool_contains_same_actor(pool, client_key):
+            if has_same_actor(pool, client_key, client_hardware):
                 log.info(f"🚫 {client_key}: skipping pool {pool['pool_id']} (same actor already present)")
                 continue
             if power and not POWER["JOIN_ANY_POOL"] and n_pool + 1 < MATCHMAKING["POOL_SIZE"]: continue
@@ -3269,7 +3229,7 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
             if n > MATCHMAKING["POOL_SIZE"]:
                 best["overflow"] = int(best.get("overflow", 0)) + 1
                 log.info(f"🪑 {client_key}: rescue seat in pool {best['pool_id']} "
-                         f"({n} > {MATCHMAKING['POOL_SIZE']}, waited {_waited_s(client_key):.0f}s)")
+                         f"({n} > {MATCHMAKING['POOL_SIZE']}, waited {WAITING.waited_s(client_key):.0f}s)")
             pool_ac = (best["hardware_sig"][2] if len(best["hardware_sig"]) > 2 else "any")
             log.info(f"👥 {client_key} → pool {best['pool_id']} ({n}/{MATCHMAKING['POOL_SIZE']}, "
                      f"backend={hw_sig[0]}, client_ac={hw_sig[2]}, optim={hw_sig[3]}, "
@@ -3708,34 +3668,11 @@ def _maybe_complete_pool(pool: dict) -> bool:
         pool["status"] = "completing"; return True
     return False
 
-def _rescue_deadline(pool: dict, now: float) -> Optional[float]:
-    """When a rescue seat opened now would have to be done, or None if this pool can't have one."""
-    if not MATCHMAKING.get("RESCUE_ENABLED", False): return None
-    # The rescue seat is not saved, so a pool reloaded after a restart may already have had its
-    # one: those keep the old rule.
-    if pool.get("power") or pool.get("restored") or "rescue" in pool: return None
-    base = pool.get("base_step")
-    if base is None or MODEL.step - int(base) > CROWDGPT_MAX_STALE_STEPS // 2: return None
-    left = SIZER.round_time_left_s() - ROUND_END_MARGIN_S
-    if left < MATCHMAKING.get("RESCUE_MIN_LEFT_S", 15 * 60): return None
-    return min(now + MATCHMAKING["POOL_COMPLETE_S"], now + left)
-
-def _open_rescue_seat(pool: dict, reason: str, now: float) -> bool:
-    """Offer the pool's empty seat, with the same task, to another client (once per pool)."""
-    deadline = _rescue_deadline(pool, now)
-    if deadline is None: return False
-    pool["rescue"] = {"reason": reason, "opened_at": now, "deadline": deadline,
-                      "open": True, "by": None, "taken_at": None}
-    PUB.event("pool_rescue", pool=pool["pool_id"], state="opened", reason=reason)
-    log.info(f"🛟 Pool {pool['pool_id']}: rescue seat open ({reason}), "
-             f"{(deadline - now) / 60:.0f} min to deliver, {len(pool['deltas'])} delta(s) in")
-    return True
-
 def _after_member_left(pool: dict, reason: str, now: float) -> bool:
     """A training pool just lost members (they are already out of pool["clients"]).
     Opens the rescue seat when it can; True when the pool should be completed right away."""
     if (pool["clients"] and len(pool["clients"]) < MATCHMAKING["POOL_SIZE"]
-            and _open_rescue_seat(pool, reason, now)):
+            and RESCUE.open(pool, reason, now)):
         return False
     if (pool.get("rescue") or {}).get("open"):
         return False   # a taker can still come before the rescue deadline
@@ -3769,70 +3706,6 @@ def _release_task(task_id: str, client_key: str, now: float) -> Tuple[str, Optio
             POOL_STORE.removed(pid)
             return "released", None
         return "released", (pool if _after_member_left(pool, "released", now) else None)
-
-def _rescue_seat_fits(pool: dict, client_key: str, hw_sig: tuple, now: float) -> bool:
-    """True if client_key can take this pool's open rescue seat and still deliver in time."""
-    rescue = pool.get("rescue") or {}
-    if pool.get("status") != "training" or not rescue.get("open"): return False
-    if pool.get("round") != round_state["current_round"]: return False
-    if not pool["clients"]: return False
-    if client_key in pool.get("left", ()) or client_key in pool["clients"]: return False
-    if now >= rescue["deadline"]: return False
-    # The joiner gets the pool's own base, but the live weights move on while the seat waits and
-    # _stale_pool_scale damps the result for every step of that.
-    base = pool.get("base_step")
-    if base is None or MODEL.step - int(base) > CROWDGPT_MAX_STALE_STEPS // 2: return False
-    # The task is already fixed: the joiner has to train it exactly as the members did.  An
-    # fp32 pool accepts any precision, and the optimizer is checked against the target below.
-    if not COMPAT.compatible(hw_sig, pool["hardware_sig"],
-                             allow_fallback=(pool.get("target_autocast") == "fp32")):
-        return False
-    can_fp32, can_8bit = COMPAT.opt_caps(client_key)
-    target_opt = norm_opt(pool.get("target_optimizer"))
-    if (target_opt == "adamw8bit" and not can_8bit) or (target_opt == "adamw_fp32" and not can_fp32):
-        return False
-    if _pool_contains_same_actor(pool, client_key): return False
-    hw = client_hardware.get(client_key) or {}
-    if pool.get("target_deltanet_kernel") == "fla" and (hw.get("deltanet_kernel") or "").strip().lower() != "fla":
-        return False
-    # The pool's LR schedule was negotiated with its members (SIZER.target_lr, target_warmup_steps): an
-    # older client that can't follow it would train a different schedule than its partner.
-    if int(pool.get("target_warmup_steps") or 0) > 0 and not hw.get("supports_target_warmup"):
-        return False
-    _lr = pool.get("target_lr")
-    if _lr is not None and abs(float(_lr) - LEGACY_CLIENT_LR) > 1e-12 and not hw.get("supports_target_lr"):
-        return False
-    tok_s = measured_tok_s(hw, pool.get("target_autocast"))
-    if not tok_s: return False   # unmeasured: no way to tell whether it makes the deadline
-    bs = CROSS_CHECK["TARGET_BATCH_SIZE"] or max(1, int(hw.get("bs") or 1))
-    need_s = (int(pool.get("target_steps") or 0) * bs * MODEL_CONFIG["maxSeqLen"] / tok_s
-              + MATCHMAKING.get("RESCUE_DL_MARGIN_S", 300))
-    return need_s <= rescue["deadline"] - now
-
-def _take_rescue_seat(client_key: str, hw_sig: tuple, existing_solo: Optional[dict]) -> Optional[dict]:
-    """Give client_key the oldest open rescue seat it fits, or None.  Caller holds pool_lock."""
-    now = time.time()
-    seats = sorted((p for p in pools.values() if (p.get("rescue") or {}).get("open")),
-                   key=lambda p: p["rescue"]["opened_at"])
-    pool = next((p for p in seats if _rescue_seat_fits(p, client_key, hw_sig, now)), None)
-    if pool is None: return None
-    if existing_solo is not None and existing_solo is not pool:
-        try: existing_solo["clients"].remove(client_key)
-        except ValueError: pass
-        if not existing_solo["clients"]:
-            pools.pop(existing_solo["pool_id"], None)
-            POOL_STORE.removed(existing_solo["pool_id"])
-    pool["clients"].append(client_key)
-    pool["last_activity"] = now
-    client_pool_map[client_key] = pool["pool_id"]
-    pool["rescue"].update(open=False, by=client_key, taken_at=now)
-    POOL_STORE.joined(pool, client_key)
-    _clear_waiting(client_key)
-    PUB.event("pool_rescue", pool=pool["pool_id"], state="taken", reason=pool["rescue"]["reason"])
-    log.info(f"🛟 {client_key}: takes the rescue seat in pool {pool['pool_id']} "
-             f"({(pool['rescue']['deadline'] - now) / 60:.0f} min left, "
-             f"{len(pool['deltas'])} delta(s) in)")
-    return pool
 
 def _run_pool_cross_check(pool: dict) -> Optional[list]:
     """MANDATORY cross-check. Pools that can't be verified are DISCARDED."""
@@ -4272,7 +4145,7 @@ def _pool_cleanup_tick():
                     has_dup = False
                     for c in alive:
                         uid = user_id_from_key(c)
-                        ip  = _client_ip_for(c)
+                        ip  = actor_ip(client_hardware, c)
                         if uid and ("u", uid) in seen_ids: has_dup = True; break
                         if ip  and ("i", ip)  in seen_ids: has_dup = True; break
                         if uid: seen_ids.add(("u", uid))
@@ -4331,7 +4204,7 @@ def _pool_cleanup_tick():
                 n_deltas = len(pool["deltas"])
                 rescue = pool.get("rescue")
                 if (rescue is None and age > MATCHMAKING["POOL_COMPLETE_S"] and n_deltas == 1
-                        and _open_rescue_seat(pool, "deadline", now)):
+                        and RESCUE.open(pool, "deadline", now)):
                     continue   # the slow member keeps going: whoever delivers second first wins
                 if rescue is not None:
                     if now > rescue["deadline"]:
@@ -5317,8 +5190,7 @@ def _cleanup_tick():
     AUTH_LIMITS.prune(now)
     for key in list(active_clients.keys()):
         if now - active_clients[key] > FL_CONFIG["IP_TIMEOUT_S"]: del active_clients[key]
-    for key in list(_WAITERS.keys()):
-        if key not in active_clients: _WAITERS.pop(key, None)
+    WAITING.prune(active_clients)
     for k in list(client_hardware.keys()):
         hw_ls = client_hardware[k].get("last_seen", 0) if isinstance(client_hardware[k], dict) else 0
         if now - hw_ls > 24 * 3600: del client_hardware[k]
@@ -7699,7 +7571,7 @@ app.include_router(account_admin_router.router)
 app.include_router(geo_admin_router.router)
 app.state.client_versions = CLIENT_VERSIONS
 app.include_router(round_admin_router.router)
-app.state.pools = PoolState(by_id=pools, by_client=client_pool_map, ready=ready_pools, lock=pool_lock)
+app.state.pools = POOLS
 app.state.settings = Settings(cross_check=CROSS_CHECK, matchmaking=MATCHMAKING)
 app.include_router(pool_admin_router.router)
 app.state.model_files = ModelFiles(directory=CHECKPOINT_DIR, latest=LATEST_CHECKPOINT_FILE,

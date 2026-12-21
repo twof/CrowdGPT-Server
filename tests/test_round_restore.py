@@ -20,11 +20,12 @@ from crowdgpt_server.orchestrator import Orchestrator  # noqa: E402
 
 from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.pools.store import PoolStore
+from pool_services import rescue_seats
 from server_source import SERVER_PY
 TREE = ast.parse(SERVER_PY.read_text(encoding="utf-8"))
 FUNCS = ("_persist_round_state", "_persist_submission",
          "_restore_orchestrator_state", "_build_task_payload", "_maybe_complete_pool", "_pool_cleanup_tick",
-         "_task_alive_for", "_stale_pool_scale", "_after_member_left", "_open_rescue_seat", "_rescue_deadline")
+         "_task_alive_for", "_stale_pool_scale", "_after_member_left")
 A, B, C = "user:a:dev:1", "user:b:dev:1", "user:c:dev:1"
 
 
@@ -57,6 +58,7 @@ class Server:
             "_spawn_pool_completion": self.completed.append,
         }
         self.ns["POOL_STORE"] = PoolStore(self.orch.scheduling, self.ns["round_state"])
+        self.ns["RESCUE"] = rescue_seats(self.ns)
         found = {n.name for n in TREE.body if isinstance(n, ast.FunctionDef)}
         assert not set(FUNCS) - found, f"server.py does not define {set(FUNCS) - found}"
         body = [n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name in FUNCS]

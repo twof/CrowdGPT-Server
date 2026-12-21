@@ -23,6 +23,7 @@ from unittest import mock
 
 import numpy as np
 
+from crowdgpt_server.pools.waiting import WaitingClients
 from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.model.publication import PublicationState
 from server_source import SERVER_PY
@@ -108,7 +109,7 @@ class InflightDeltaCleanupProtectionTests(unittest.TestCase):
             "_inflight_agg_deltas": {},
             "round_state": {"is_aggregating": False},
             "AUTH_LIMITS": SimpleNamespace(prune=lambda now: None),
-            "active_clients": {}, "_WAITERS": {},
+            "active_clients": {}, "WAITING": WaitingClients(),
             "client_hardware": {}, "client_last_submit": {},
             "expire_bans": lambda now: None,
             "db": {"tasks": {}, "shardMeta": {}, "pendingSubmissions": {}},
