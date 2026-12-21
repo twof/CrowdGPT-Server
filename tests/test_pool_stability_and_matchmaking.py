@@ -3,21 +3,19 @@
 import ast
 import gc
 import logging
-import secrets
 import threading
 import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Dict, Optional
-from unittest import mock
 
-from crowdgpt_server import pool_policy as POOL_POLICY
 
 from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.model.publication import PublicationState
 from crowdgpt_server.pools.waiting import WaitingClients
-from crowdgpt_server.pools.compat import Compatibility, autocast_rank
+from crowdgpt_server.pools.compat import Compatibility
+from pool_services import matchmaker
 from server_source import SERVER_PY as SERVER
 SOURCE = SERVER.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE)
@@ -151,15 +149,7 @@ class TaskPayloadAndHfStalenessTests(unittest.TestCase):
 
 class SafeMatchmakingFallbackTests(unittest.TestCase):
     def _make_mm_ns(self, pool_bf16="arch", fallback_wait_s=90):
-        log = logging.getLogger("test_mm")
-        log.addHandler(logging.NullHandler())
-        activated = []
         ns = {
-            "Optional": Optional, "Dict": Dict, "time": time, "secrets": secrets, "log": log,
-            "autocast_rank": autocast_rank,
-            "POOL_POLICY": POOL_POLICY,
-            "ORCH": None,
-            "pool_lock": threading.Lock(),
             "pools": {},
             "client_pool_map": {},
             "client_hardware": {},
@@ -174,22 +164,8 @@ class SafeMatchmakingFallbackTests(unittest.TestCase):
                 "FALLBACK_WAIT_S": fallback_wait_s,
             },
             "POWER": {"JOIN_ANY_POOL": False},
-            "POOL_STORE": mock.Mock(),
-            "RESCUE": mock.Mock(take=lambda *a: None),
-            "_starved_peer_waiting": lambda p: False,
-            "_activated": activated,
         }
         ns["COMPAT"] = Compatibility(ns["client_hardware"], bf16=pool_bf16, model_version="v1.6")
-        _load(("_matchmake",), ns)
-
-        def same_actor(pool, ck, hardware):
-            my_ip = (ns["client_hardware"].get(ck) or {}).get("client_ip")
-            for c in pool["clients"]:
-                if c == ck:
-                    return True
-                if my_ip and (ns["client_hardware"].get(c) or {}).get("client_ip") == my_ip:
-                    return True
-            return False
 
         def activate(pool):
             pool["status"] = "training"
@@ -197,10 +173,9 @@ class SafeMatchmakingFallbackTests(unittest.TestCase):
             pool["target_optimizer"] = ns["COMPAT"].target_optimizer(pool)
             pool["task_id"] = f"t_{pool['pool_id']}"
             ns["db"]["tasks"][pool["task_id"]] = {"round": 1}
-            activated.append(pool)
 
-        ns["has_same_actor"] = same_actor
-        ns["_activate_pool"] = activate
+        ns["activate"] = activate
+        ns["MATCHMAKER"] = matchmaker(ns, activate)
         return ns
 
     def test_cross_gen_bf16_waits_then_falls_back_to_fp32(self):
@@ -216,8 +191,8 @@ class SafeMatchmakingFallbackTests(unittest.TestCase):
             "gpu": "RTX 3090", "compute_cap": "sm_86", "engram": True, "client_ip": "2.2.2.2",
         }
         # Immediately: strict matching keeps 4090 and 3090 separate
-        pa = ns["_matchmake"]("user:a")
-        pb = ns["_matchmake"]("user:b")
+        pa = ns["MATCHMAKER"].match("user:a")
+        pb = ns["MATCHMAKER"].match("user:b")
         self.assertNotEqual(pa["pool_id"], pb["pool_id"])
         self.assertEqual(pa["status"], "forming")
         self.assertEqual(pb["status"], "forming")
@@ -225,7 +200,7 @@ class SafeMatchmakingFallbackTests(unittest.TestCase):
         # After waiting > 90s: 3090 joins 4090 via safe fallback and pool activates in fp32
         pa["created_at"] = time.time() - 120
         ns["WAITING"].entries["user:b"]["since"] = time.time() - 120
-        joined = ns["_matchmake"]("user:b")
+        joined = ns["MATCHMAKER"].match("user:b")
         self.assertEqual(joined["pool_id"], pa["pool_id"])
         self.assertEqual(joined["status"], "training")
         self.assertEqual(joined["target_autocast"], "fp32")
@@ -243,9 +218,9 @@ class SafeMatchmakingFallbackTests(unittest.TestCase):
             "optim_can_fp32": True, "optim_can_8bit": False,
             "gpu": "RTX 4090", "compute_cap": "sm_89", "engram": True, "client_ip": "2.2.2.2",
         }
-        pa = ns["_matchmake"]("user:a")
+        pa = ns["MATCHMAKER"].match("user:a")
         pa["created_at"] = time.time() - 100
-        joined = ns["_matchmake"]("user:b")
+        joined = ns["MATCHMAKER"].match("user:b")
         self.assertEqual(joined["pool_id"], pa["pool_id"])
         self.assertEqual(joined["status"], "training")
         self.assertEqual(joined["target_optimizer"], "adamw_fp32")
@@ -263,9 +238,9 @@ class SafeMatchmakingFallbackTests(unittest.TestCase):
             "optim_can_fp32": True, "optim_can_8bit": True,
             "gpu": "RTX 3090", "compute_cap": "sm_86", "engram": True, "client_ip": "9.9.9.9",
         }
-        p0 = ns["_matchmake"]("user:a:gpu0")
+        p0 = ns["MATCHMAKER"].match("user:a:gpu0")
         p0["created_at"] = time.time() - 600
-        p1 = ns["_matchmake"]("user:a:gpu1")
+        p1 = ns["MATCHMAKER"].match("user:a:gpu1")
         self.assertNotEqual(p0["pool_id"], p1["pool_id"])
         self.assertEqual(p0["status"], "forming")
         self.assertEqual(p1["status"], "forming")
@@ -304,7 +279,7 @@ class SafeMatchmakingFallbackTests(unittest.TestCase):
             ns["client_pool_map"][p["clients"][0]] = p["pool_id"]
         # Joiner (4090) must prefer strict 4090 match over older 3090 fallback,
         # and among the two 4090 pools pick the older one (FIFO)!
-        joined = ns["_matchmake"]("user:joiner")
+        joined = ns["MATCHMAKER"].match("user:joiner")
         self.assertEqual(joined["pool_id"], p_old4090["pool_id"])
         self.assertEqual(joined["target_autocast"], "bf16")
 

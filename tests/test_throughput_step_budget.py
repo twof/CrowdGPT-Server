@@ -7,11 +7,10 @@ it can finish inside STEP_BUDGET_FRACTION x POOL_COMPLETE_S.  A member that repo
 none (first task on the device, old client) BINDS at the assumed UNMEASURED_TOK_S
 instead of being ignored, until a measured task replaces the assumption.
 
-These run the real `_activate_pool` from server.py (extracted with ast, side effects stubbed).
+These run the real `PoolActivator`, with side effects stubbed.
 """
 
 import ast
-import logging
 import math
 import threading
 import time
@@ -19,13 +18,12 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Dict, List, Optional, Tuple
-from unittest import mock
 
-from crowdgpt_server.dataset.state import DatasetState
 from crowdgpt_server.pools.sizing import TaskSizer, measured_tok_s
+from pool_services import activator
 from server_source import SERVER_PY as SERVER
 TREE = ast.parse(SERVER.read_text(encoding="utf-8"))
-NAMES = ("_parse_tokens_per_sec", "_activate_pool")
+NAMES = ("_parse_tokens_per_sec",)
 
 POOL_COMPLETE_S = 75 * 60
 FRACTION = 0.6
@@ -56,25 +54,23 @@ def _vram_steps(vram_gb, base=500):
 
 
 def _load(fraction=FRACTION, unmeasured=UNMEASURED, unmeasured_cpu=UNMEASURED_CPU):
-    log = logging.getLogger("test_throughput_step_budget")
-    log.addHandler(logging.NullHandler())
     ns = {
-        "math": math, "time": time, "log": log,
+        "math": math,
         "Optional": Optional, "Tuple": Tuple, "List": List, "Dict": Dict,
-        "shard_lock": threading.Lock(), "DATASET": DatasetState(info={"initialized": True}, position={"currentChunkIdx": 0}, current_shard={}),
-        "CHUNKS": SimpleNamespace(take=lambda: 0), "round_state": {"current_round": 7},
-        "_cohort_seed": lambda pid: 1234, "client_hardware": {},
+        "CHUNKS": SimpleNamespace(take=lambda: 0, lock=threading.Lock()), "round_state": {"current_round": 7},
+        "client_hardware": {},
         "CROSS_CHECK": {"TARGET_LOCAL_STEPS": 500, "TARGET_BATCH_SIZE": BS, "TARGET_ACCUM_STEPS": ACCUM},
         "MATCHMAKING": {"POOL_COMPLETE_S": POOL_COMPLETE_S, "STEP_BUDGET_FRACTION": fraction,
                         "UNMEASURED_TOK_S": unmeasured, "UNMEASURED_CPU_TOK_S": unmeasured_cpu},
         "HARDEN": {"MAX_TOKENS_PER_SEC": 1_000_000.0},
         "COMPAT": SimpleNamespace(target_autocast=lambda pool: "bf16", target_optimizer=lambda pool: "adamw_fp32",
                                   target_deltanet_kernel=lambda pool, ac=None: None),
-        "db": {"tasks": {}}, "POOL_STORE": mock.Mock(),
+        "db": {"tasks": {}},
         "PUB": _Pub(),
     }
     ns["SIZER"] = TaskSizer(ns["client_hardware"], round_state=ns["round_state"], cross_check=ns["CROSS_CHECK"],
                             matchmaking=ns["MATCHMAKING"], max_seq_len=SEQ, round_end_margin_s=300)
+    ns["ACTIVATOR"] = activator(ns)
     body = []
     for node in TREE.body:
         if isinstance(node, ast.FunctionDef) and node.name in NAMES:
@@ -104,7 +100,7 @@ class _Base(unittest.TestCase):
             ns["client_hardware"][key] = {"vram_gb": vram, "bs": BS, "tok_s": tok_s, "backend": backend}
             clients.append(key)
         pool = {"pool_id": "pool_t", "clients": clients}
-        ns["_activate_pool"](pool)
+        ns["ACTIVATOR"].activate(pool)
         return pool["target_steps"]
 
 
@@ -180,7 +176,7 @@ class ThroughputCapTest(_Base):
                          _vram_steps(21.9))
 
     def test_pacing_log_and_public_event_carry_the_decision(self):
-        with self.assertLogs("test_throughput_step_budget", level="INFO") as cm:
+        with self.assertLogs("crowdgpt_server.pools.activation", level="INFO") as cm:
             steps = self.activate((21.9, 450), (21.9, 450))
         pacing = next(line for line in cm.output if "pacing:" in line)
         self.assertIn("450 tok/s", pacing)
@@ -204,7 +200,7 @@ class NoThroughputTest(_Base):
         self.assertEqual(self.activate((24.0, None), (2.0, None)), _vram_steps(2.0))
 
     def test_log_and_event_mark_the_rate_assumed(self):
-        with self.assertLogs("test_throughput_step_budget", level="INFO") as cm:
+        with self.assertLogs("crowdgpt_server.pools.activation", level="INFO") as cm:
             steps = self.activate((9.07, None), (9.07, None))
         pacing = next(line for line in cm.output if "pacing:" in line)
         self.assertIn(f"slowest assumed {UNMEASURED:.0f} tok/s (unmeasured)", pacing)
@@ -293,7 +289,7 @@ class PerPrecisionThroughputTest(_Base):
             ns["client_hardware"][key] = entry
             clients.append(key)
         pool = {"pool_id": "pool_p", "clients": clients}
-        ns["_activate_pool"](pool)
+        ns["ACTIVATOR"].activate(pool)
         return pool.get("target_steps"), ns
 
     def test_bf16_pool_uses_bf16_rate_and_fp32_pool_uses_fp32_rate(self):
