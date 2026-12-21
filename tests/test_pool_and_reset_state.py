@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from crowdgpt_server.model.state import ModelState
+from crowdgpt_server.model.stats import RunStats, no_lora, no_totals
 from server_source import SERVER_PY as SERVER
 TREE = ast.parse(SERVER.read_text(encoding="utf-8"))
 
@@ -91,9 +92,9 @@ class ResetClearsMomentumTest(unittest.TestCase):
         round_tokens_file = Path(scratch.name) / "round_tokens.json"
         round_tokens_file.write_text("{}")
         round_tokens, round_weight = {"est": 1.0, "seen": 7}, {"applied": 0.6}
-        model = ModelState(step=9)
+        model, stats = ModelState(step=9), RunStats(totals={"totalTokens": 5}, lora={"total_submissions": 5})
         ns = _load(("_reset_weights_to_init",), {
-            "MODEL": model,
+            "MODEL": model, "RUN_STATS": stats, "no_totals": no_totals, "no_lora": no_lora,
             "build_init_weights": lambda: "init",
             "torch": SimpleNamespace(manual_seed=lambda seed: None, randn=lambda n: _Scalable()),
             "ENG_PARAMS": 4, "loss_ratchet_state": {}, "_save_loss_state": lambda: None,
@@ -104,6 +105,7 @@ class ResetClearsMomentumTest(unittest.TestCase):
         })
         ns["_reset_weights_to_init"]()
         self.assertEqual((model.step, model.weights), (0, "init"))
+        self.assertEqual((stats.totals["totalTokens"], stats.lora["total_submissions"]), (0, 0))
         self.assertIsNone(outer["grad"])
         self.assertEqual(outer["rounds"], 0)
         self.assertFalse(buffer.exists())

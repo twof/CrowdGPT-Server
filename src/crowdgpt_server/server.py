@@ -213,6 +213,7 @@ from crowdgpt_server.model import router as model_router
 from crowdgpt_server.model.dependencies import ModelFiles
 from crowdgpt_server.model.publication import PublicationState
 from crowdgpt_server.model.state import ModelState
+from crowdgpt_server.model.stats import RunStats, no_lora, no_totals
 from crowdgpt_server.proposals import router as proposals_router
 from crowdgpt_server.auth.dependencies import get_current_user
 from crowdgpt_server.auth.service import AuthLimits, ResetMail
@@ -1833,8 +1834,7 @@ SNAPSHOT_DIR = CHECKPOINT_DIR / "snapshots"
 SNAPSHOT_RING_MAX = max(1, int(os.getenv("CROWDGPT_SNAPSHOT_RING", "1")))
 _LAST_SAVED_STEP: Optional[int] = None
 _STREAM_STEP: Dict[str, int] = {}
-global_stats = {"totalTokens": 0, "totalSteps": 0, "lastLoss": 0.0, "lossHistory": []}
-lora_stats = {"total_submissions": 0, "rank_distribution": {}, "avg_effective_rank": 0, "last_update": None}
+RUN_STATS = RunStats()
 
 DATASET = DatasetState(info={
     "repoId": DATASET_CONFIG["repoId"], "totalChunks": 0, "validChunkIndices": [],
@@ -5111,7 +5111,7 @@ def _write_nutrition(rec: dict, rnd: int, eval_result: Optional[dict]) -> None:
             "round": int(rnd), "leader": rec.get("leader"),
             "codeVersions": list(rec.get("code_versions") or []),
             "tokens": {"verified": sum(int(s.tokens) for s in subs),
-                       "reported": int(global_stats.get("totalTokens", 0))},
+                       "reported": int(RUN_STATS.totals.get("totalTokens", 0))},
             "contributors": contributors,
             "trainedParameters": sorted({p for t in db["tasks"].values()
                                          for p in (t.get("trainedParams") or [])}),
@@ -5455,25 +5455,24 @@ def initialize_model():
         log.warning(f"⚠️ G0 init check failed: ‖W‖={wn:.2f}, expected ≈{exp:.2f} for mode={INIT_MODE}")
 
 def load_global_state():
-    global global_stats, lora_stats
     if not GLOBAL_STATE_FILE.exists():
         log.warning("⚠️ global_state.json not found. Starting fresh."); return
     try:
         with open(GLOBAL_STATE_FILE, 'r', encoding='utf-8') as f: state = json.load(f)
         MODEL.step = state.get("globalStep", 0)
         if "globalStats" in state:
-            global_stats.clear(); global_stats.update(state["globalStats"])
-            global_stats["lossHistory"] = global_stats.get("lossHistory", [])[-100:]
+            RUN_STATS.totals.clear(); RUN_STATS.totals.update(state["globalStats"])
+            RUN_STATS.totals["lossHistory"] = RUN_STATS.totals.get("lossHistory", [])[-100:]
         if "loraStats" in state:
-            lora_stats.clear(); lora_stats.update(state["loraStats"])
-        log.info(f"✅ Loaded state → step {MODEL.step}, tokens {global_stats.get('totalTokens', 0):,}")
+            RUN_STATS.lora.clear(); RUN_STATS.lora.update(state["loraStats"])
+        log.info(f"✅ Loaded state → step {MODEL.step}, tokens {RUN_STATS.totals.get('totalTokens', 0):,}")
     except Exception as e: log.error(f"❌ Failed to parse global_state.json: {e}")
 
 def save_global_state():
     try:
         state_data = {"globalStep": MODEL.step, "savedAt": datetime.now(timezone.utc).isoformat(),
             "modelSize": MODEL_SIZE, "engramParams": ENG_PARAMS, "modelConfig": MODEL_CONFIG,
-            "globalStats": global_stats, "loraStats": lora_stats}
+            "globalStats": RUN_STATS.totals, "loraStats": RUN_STATS.lora}
         temp_file = GLOBAL_STATE_FILE.with_suffix('.tmp')
         with open(temp_file, 'w', encoding='utf-8') as f: json.dump(state_data, f, indent=2)
         os.replace(temp_file, GLOBAL_STATE_FILE)
@@ -5951,11 +5950,11 @@ def sync_huggingface_state():
 
 # ============ STATUS ============
 def update_and_save_status(push_hf: bool = True):
-    loss_history = global_stats["lossHistory"]
+    loss_history = RUN_STATS.totals["lossHistory"]
     training_loss_change = (round(((loss_history[-1] - loss_history[0]) / loss_history[0]) * 100, 1)
         if len(loss_history) >= 2 and loss_history[0] > 0 else 0.0)
     active_gpus = _active_client_count()
-    total_tokens = global_stats["totalTokens"]
+    total_tokens = RUN_STATS.totals["totalTokens"]
     with USERS.lock:
         total_participants = len(USERS.db["users"])
         users_list = [{"uuid": u["uuid"], "username": u["username"],
@@ -5973,10 +5972,10 @@ def update_and_save_status(push_hf: bool = True):
             "readyPools": len(ready_pools)}
         mm_snapshot["poolBreakdown"] = _pool_hardware_breakdown(pools.values())
     status_data = {"totalParticipants": total_participants,
-        "totalContributions": lora_stats.get("total_submissions", 0),
+        "totalContributions": RUN_STATS.lora.get("total_submissions", 0),
         "activeGpus": active_gpus, "totalTokens": total_tokens,
         "trainingLossChange": training_loss_change, "globalStep": MODEL.step,
-        "lastLoss": global_stats["lastLoss"],
+        "lastLoss": RUN_STATS.totals["lastLoss"],
         "updatedAt": datetime.now(timezone.utc).isoformat(),
         "currentRound": round_state["current_round"],
         "hfRevision": PUBLISHED.revision, "hfRevisionStep": PUBLISHED.step,
@@ -7141,15 +7140,15 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                 client_last_submit[client_key] = time.time()
             if pool_for_completion is not None: _spawn_pool_completion(pool_for_completion)
             with stats_lock:
-                global_stats["totalTokens"] += delta_metadata["tokensProcessed"]
-                global_stats["totalSteps"] += local_steps
+                RUN_STATS.totals["totalTokens"] += delta_metadata["tokensProcessed"]
+                RUN_STATS.totals["totalSteps"] += local_steps
                 if loss_float is not None and loss_float > 0:
-                    global_stats["lastLoss"] = loss_float
-                    global_stats["lossHistory"].append(loss_float)
-                    global_stats["lossHistory"] = global_stats["lossHistory"][-100:]
-                lora_stats["total_submissions"] += 1
-                lora_stats["rank_distribution"][str(rank)] = lora_stats["rank_distribution"].get(str(rank), 0) + 1
-                lora_stats["last_update"] = datetime.now(timezone.utc).isoformat()
+                    RUN_STATS.totals["lastLoss"] = loss_float
+                    RUN_STATS.totals["lossHistory"].append(loss_float)
+                    RUN_STATS.totals["lossHistory"] = RUN_STATS.totals["lossHistory"][-100:]
+                RUN_STATS.lora["total_submissions"] += 1
+                RUN_STATS.lora["rank_distribution"][str(rank)] = RUN_STATS.lora["rank_distribution"].get(str(rank), 0) + 1
+                RUN_STATS.lora["last_update"] = datetime.now(timezone.utc).isoformat()
             auth_user = get_current_user(request, USERS)
             if auth_user:
                 with USERS.lock:
@@ -8754,6 +8753,7 @@ app.state.public_log = PUB
 app.state.model = MODEL
 app.state.published = PUBLISHED
 app.state.dataset = DATASET
+app.state.run_stats = RUN_STATS
 app.include_router(records_router.router)
 app.state.leaderboard_file = BASE_DIR / "leaderboard.json"
 app.include_router(leaderboards_router.router)
@@ -9940,7 +9940,6 @@ def admin_loss_ratchet(mode: str = ""):
 
 def _reset_weights_to_init():
     """Same initialisation as startup (initialize_model): mode-aware base init + N(0, 0.02) engram."""
-    global global_stats, lora_stats
     MODEL.weights = build_init_weights()
     torch.manual_seed(43)          # same stream as initialize_model: must match it
     MODEL.engram_weights = (torch.randn(ENG_PARAMS) * 0.02).float()
@@ -9952,8 +9951,7 @@ def _reset_weights_to_init():
     except OSError: pass
     _OUTER.update(grad=None, rounds=0)
     loss_ratchet_state.update({"lastAcceptedLoss": None, "lastAcceptedStep": None, "history": []}); _save_loss_state()
-    global_stats = {"totalTokens": 0, "totalSteps": 0, "lastLoss": 0.0, "lossHistory": []}
-    lora_stats = {"total_submissions": 0, "rank_distribution": {}, "avg_effective_rank": 0, "last_update": None}
+    RUN_STATS.totals, RUN_STATS.lora = no_totals(), no_lora()
     _WN_CACHE.update(step=None, t=0.0, v=0.0)
     # A reset must not resurrect the momentum from before the reset: the carried gradient
     # belongs to a weight trajectory that no longer exists.
@@ -10146,9 +10144,9 @@ async def health():
 
 @app.get("/api/stats")
 def get_stats(request: Request):
-    recent = global_stats["lossHistory"][-10:]
+    recent = RUN_STATS.totals["lossHistory"][-10:]
     avg_loss = sum(recent) / len(recent) if recent else 0.0
-    loss_history = global_stats["lossHistory"]
+    loss_history = RUN_STATS.totals["lossHistory"]
     training_loss_change = (round(((loss_history[-1] - loss_history[0]) / loss_history[0]) * 100, 1)
         if len(loss_history) >= 2 and loss_history[0] > 0 else 0.0)
     with USERS.lock: total_users = len(USERS.db["users"])
@@ -10156,7 +10154,7 @@ def get_stats(request: Request):
     auth_user = get_current_user(request, USERS)
     your_contribution = 0.0
     if auth_user:
-        total_tokens = global_stats["totalTokens"]
+        total_tokens = RUN_STATS.totals["totalTokens"]
         if total_tokens > 0: your_contribution = round((auth_user["stats"].get("totalTokens", 0) / total_tokens) * 100, 4)
     with pool_lock:
         mm = {"poolSize": MATCHMAKING["POOL_SIZE"], "activePools": len(pools),
@@ -10166,14 +10164,14 @@ def get_stats(request: Request):
         mm["poolBreakdown"] = _pool_hardware_breakdown(pools.values())
         mm["poolTimes"] = _pool_times_summary()
     return {"serverVersion": SERVER_VERSION, "modelVersion": MODEL_VERSION,
-        "totalParticipants": total_users, "totalContributions": lora_stats.get("total_submissions", 0),
-        "activeGpus": active_gpus, "totalTokens": global_stats["totalTokens"],
+        "totalParticipants": total_users, "totalContributions": RUN_STATS.lora.get("total_submissions", 0),
+        "activeGpus": active_gpus, "totalTokens": RUN_STATS.totals["totalTokens"],
         "trainingLossChange": training_loss_change, "yourContribution": your_contribution,
-        "activeNow": active_gpus, "totalSteps": global_stats["totalSteps"], "globalStep": MODEL.step,
-        "modelSize": MODEL_SIZE, "lastLoss": global_stats["lastLoss"], "avgLoss": avg_loss,
+        "activeNow": active_gpus, "totalSteps": RUN_STATS.totals["totalSteps"], "globalStep": MODEL.step,
+        "modelSize": MODEL_SIZE, "lastLoss": RUN_STATS.totals["lastLoss"], "avgLoss": avg_loss,
         "weightNorm": _weight_norm_for_stats(),
-        "loraStats": lora_stats, "totalUsers": total_users, "activeContributors": active_gpus,
-        "lossHistory": global_stats["lossHistory"][-20:],
+        "loraStats": RUN_STATS.lora, "totalUsers": total_users, "activeContributors": active_gpus,
+        "lossHistory": RUN_STATS.totals["lossHistory"][-20:],
         "datasetStats": {"totalChunks": DATASET.info["totalChunks"], "currentChunk": DATASET.position["currentChunkIdx"],
             "currentEpoch": DATASET.position["epoch"], "totalShardsProcessed": DATASET.stats["totalShardsProcessed"],
             "epochsCompleted": DATASET.stats["epochsCompleted"],
