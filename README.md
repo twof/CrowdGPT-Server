@@ -98,7 +98,7 @@ The open round, its training pools and the pools waiting to be applied are kept 
 | `src/crowdgpt_server/pools/` | `state.py` (`PoolState`: the live pools and who is in them), `gpu.py` (card classes from a GPU name), `compat.py` (who may share a pool, and what it trains with), `sizing.py` (step count, learning rate, warmup and deadline), `store.py` (saves pools so a restart can resume them), `lag.py` (how stale applied deltas are), `times.py` (waits, deliveries and how pools end) |
 | `src/crowdgpt_server/status/` | `/health`, `/api/stats` and `/api/model_info` |
 | `src/crowdgpt_server/uploads/` | `objects.py` (`PUT /fl/object`, when there is no external object storage) |
-| `src/crowdgpt_server/dataset/` | `DatasetState`: which chunks exist, and where training is in them |
+| `src/crowdgpt_server/dataset/` | `state.py` (`DatasetState`: which chunks exist, and where training is in them), `chunks.py` (finds the chunks and hands out the next one) |
 | `src/crowdgpt_server/client_version.py` | The minimum client version, and the 426 an outdated client gets |
 | `src/crowdgpt_server/bans.py`, `client_ip.py` | Banned accounts, clients and subnets; the client address behind a trusted proxy |
 | `src/crowdgpt_server/orchestrator/` | Persistent state, admission, scheduling and audit records |
