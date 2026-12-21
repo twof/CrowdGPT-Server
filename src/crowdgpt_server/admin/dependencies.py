@@ -48,9 +48,9 @@ class Coordinator:
     """The live training state admin routes act on. It still belongs to server.py, which passes it in."""
     round_state: Dict[str, Any]
     round_lock: Any                         # guards round_state (shard_lock in server.py)
-    pool_lock: Any
     persist_round_state: Callable[[], Any]
     purge_user_work: Callable[[str], int]   # drops a user's deltas and pool seats, returns the delta count
+    persist_pool_removed: Callable[[str], Any]   # tells the orchestrator a pool is gone
     refresh_status: Callable[[], Any]       # rewrites status.json and leaderboard.json, without a push
     power_config: Dict[str, Any]            # POWER: how power users are matched and weighted
 

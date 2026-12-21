@@ -31,7 +31,7 @@ class AccountAdminTest(unittest.TestCase):
         app = FastAPI()
         app.state.admin_secret, app.state.users, app.state.public_url = SECRET, self.users, "https://node.example.test"
         app.state.coordinator = Coordinator(
-            round_state={}, round_lock=threading.RLock(), pool_lock=threading.RLock(),
+            round_state={}, round_lock=threading.RLock(), persist_pool_removed=mock.Mock(),
             persist_round_state=mock.Mock(), purge_user_work=mock.Mock(), refresh_status=self.refresh,
             power_config={"SOLO_WEIGHT": 0.5, "SOLO_ENABLED": True, "JOIN_ANY_POOL": False})
         app.include_router(accounts.router)

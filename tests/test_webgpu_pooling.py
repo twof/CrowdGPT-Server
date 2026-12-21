@@ -3,15 +3,16 @@ import ast
 import re
 import unittest
 
+from crowdgpt_server.pools.gpu import gpu_arch_class, gpu_card_class
 from server_source import SERVER_PY as SERVER
 TREE = ast.parse(SERVER.read_text(encoding="utf-8"))
-NAMES = ("_infer_compute_cap", "_gpu_arch_class", "_gpu_card_class",
-         "_hw_signature", "_pools_compatible", "_backend_forces_fp32")
+NAMES = ("_infer_compute_cap", "_hw_signature", "_pools_compatible", "_backend_forces_fp32")
 
 
 def _load(pool_bf16="arch"):
     body = [n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name in NAMES]
-    ns = {"re": re, "POOL_BF16": pool_bf16, "client_hardware": {}}
+    ns = {"re": re, "POOL_BF16": pool_bf16, "client_hardware": {},
+          "gpu_arch_class": gpu_arch_class, "gpu_card_class": gpu_card_class}
     exec(compile(ast.Module(body=body, type_ignores=[]), str(SERVER), "exec"), ns)
     return ns
 

@@ -3,8 +3,9 @@ from pathlib import Path
 import unittest
 
 
+from crowdgpt_server.pools.gpu import gpu_arch_class, gpu_display_class
 from server_source import SERVER_PY
-FUNCTION_NAMES = ("_gpu_arch_class", "_gpu_display_class", "_pool_hardware_breakdown")
+FUNCTION_NAMES = ("_pool_hardware_breakdown",)
 
 
 def _load_functions():
@@ -17,7 +18,7 @@ def _load_functions():
     if missing:
         raise AssertionError(f"functions not found in server.py: {sorted(missing)}")
     module = ast.Module(body=[functions[name] for name in FUNCTION_NAMES], type_ignores=[])
-    namespace = {"client_hardware": {}}
+    namespace = {"client_hardware": {}, "gpu_display_class": gpu_display_class}
     exec(compile(module, str(SERVER_PY), "exec"), namespace)
     return namespace
 
@@ -74,7 +75,7 @@ class PoolHardwareBreakdownTest(unittest.TestCase):
             "": "",
         }
         for name, expected in cases.items():
-            self.assertEqual(self.ns["_gpu_display_class"](name), expected, name)
+            self.assertEqual(gpu_display_class(name), expected, name)
 
     def test_breakdown_buckets_amd_clients_by_own_family(self):
         self.ns["client_hardware"].update({
@@ -102,7 +103,7 @@ class PoolHardwareBreakdownTest(unittest.TestCase):
 
     def test_classifies_intel_arc_for_hardware_grouping(self):
         self.assertEqual(
-            self.ns["_gpu_arch_class"]("Intel(R) Arc(TM) A750 Graphics"),
+            gpu_arch_class("Intel(R) Arc(TM) A750 Graphics"),
             "intel_arc",
         )
 

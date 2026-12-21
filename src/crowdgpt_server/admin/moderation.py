@@ -11,6 +11,7 @@ from crowdgpt_server.bans import ban_subnet, banned_client_keys, banned_users, b
 from crowdgpt_server.client_ip import get_subnet
 from crowdgpt_server.dependencies import Pub
 from crowdgpt_server.geo.dependencies import Countries
+from crowdgpt_server.pools.dependencies import Pools
 
 log = logging.getLogger(__name__)
 
@@ -63,8 +64,8 @@ def admin_ban_ip(pub: Pub, ip: str = "", reason: str = "", hours: int = 24):
     return {"status": "banned", "ip": ip, "subnet": get_subnet(ip), "hours": hours}
 
 @router.post("/api/admin/clear_subnet_bans")
-def admin_clear_subnet_bans(coordinator: Coord, subnet: str = ""):
-    with coordinator.pool_lock:
+def admin_clear_subnet_bans(coordinator: Coord, pools: Pools, subnet: str = ""):
+    with pools.lock:
         if subnet:
             n = 1 if blacklisted_subnets.pop(subnet, None) else 0
             byzantine_flag_counts.pop(subnet, None)

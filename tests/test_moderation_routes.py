@@ -13,6 +13,7 @@ from crowdgpt_server.admin import moderation
 from crowdgpt_server.admin.dependencies import Coordinator
 from crowdgpt_server.auth.store import UserStore
 from crowdgpt_server.geo.store import CountryStore
+from crowdgpt_server.pools.state import PoolState
 from crowdgpt_server.public_log import PublicLog
 
 SECRET = "unit-test-admin-secret"
@@ -32,10 +33,10 @@ class ModerationTest(unittest.TestCase):
         self.purge, self.refresh = mock.Mock(return_value=3), mock.Mock()
         self.pub = PublicLog(tmp)
         app = FastAPI()
-        app.state.admin_secret = SECRET
+        app.state.admin_secret, app.state.pools = SECRET, PoolState()
         app.state.users, app.state.countries, app.state.public_log = self.users, countries, self.pub
         app.state.coordinator = Coordinator(
-            round_state={"current_round": 7, "is_aggregating": True}, round_lock=threading.RLock(), pool_lock=threading.RLock(),
+            round_state={"current_round": 7, "is_aggregating": True}, round_lock=threading.RLock(), persist_pool_removed=mock.Mock(),
             persist_round_state=mock.Mock(),
             purge_user_work=self.purge, refresh_status=self.refresh, power_config={})
         app.include_router(moderation.router)

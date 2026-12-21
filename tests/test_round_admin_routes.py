@@ -25,7 +25,7 @@ class RoundAdminTest(unittest.TestCase):
         app = FastAPI()
         app.state.admin_secret, app.state.client_versions, app.state.public_log = SECRET, self.versions, PublicLog(tmp)
         app.state.coordinator = Coordinator(
-            round_state=self.round_state, round_lock=threading.RLock(), pool_lock=threading.RLock(),
+            round_state=self.round_state, round_lock=threading.RLock(), persist_pool_removed=mock.Mock(),
             persist_round_state=self.persist, purge_user_work=mock.Mock(), refresh_status=mock.Mock(), power_config={})
         app.include_router(rounds.router)
         self.app = app

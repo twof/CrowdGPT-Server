@@ -197,12 +197,13 @@ from crowdgpt_server import bans
 from crowdgpt_server.bans import byzantine_flag_counts, expire as expire_bans, is_blacklisted, is_client_banned, is_user_banned
 from crowdgpt_server.client_version import ClientVersionGate
 from crowdgpt_server.client_ip import TRUSTED_PROXY_NETS, get_client_ip, get_subnet
-from crowdgpt_server.admin import accounts as account_admin_router, geo as geo_admin_router, moderation as moderation_router, rounds as round_admin_router
+from crowdgpt_server.admin import accounts as account_admin_router, geo as geo_admin_router, moderation as moderation_router, pools as pool_admin_router, rounds as round_admin_router
 from crowdgpt_server.admin.dependencies import Coordinator, require_admin
 from crowdgpt_server.auth import router as auth_router
 from crowdgpt_server.auth.dependencies import get_client_key, user_id_from_key
 from crowdgpt_server.public_records import router as records_router
 from crowdgpt_server.dataset.state import DatasetState
+from crowdgpt_server.dependencies import Settings
 from crowdgpt_server.geo import router as geo_router
 from crowdgpt_server.geo.dependencies import LiveClients
 from crowdgpt_server.geo.lookup import CountryLookup
@@ -214,6 +215,8 @@ from crowdgpt_server.model.dependencies import ModelFiles
 from crowdgpt_server.model.publication import PublicationState
 from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.model.stats import RunStats, no_lora, no_totals
+from crowdgpt_server.pools.gpu import force_fp32_arch, gpu_arch_class, gpu_card_class, gpu_display_class
+from crowdgpt_server.pools.state import PoolState
 from crowdgpt_server.proposals import router as proposals_router
 from crowdgpt_server.auth.dependencies import get_current_user
 from crowdgpt_server.auth.service import AuthLimits, ResetMail
@@ -2826,7 +2829,7 @@ def _pool_archs(pool: dict) -> set:
     for c in pool["clients"]:
         hw = client_hardware.get(c) or {}
         if (hw.get("backend") or "").upper() == "DIRECTML": continue   # display-only name; arch stays unknown (see _hw_signature)
-        a = _gpu_arch_class(hw.get("gpu") or "")
+        a = gpu_arch_class(hw.get("gpu") or "")
         if a and a != "unknown":
             out.add(a)
     return out
@@ -2837,7 +2840,7 @@ def _pool_cards(pool: dict) -> set:
     for c in pool["clients"]:
         hw = client_hardware.get(c) or {}
         if (hw.get("backend") or "").upper() == "DIRECTML": continue
-        card = _gpu_card_class(hw.get("gpu") or "")
+        card = gpu_card_class(hw.get("gpu") or "")
         if card and card != "unknown":
             out.add(card)
     return out
@@ -3470,93 +3473,6 @@ def _active_client_count() -> int:
     now = time.time()
     return sum(1 for ts in active_clients.values() if now - ts < FL_CONFIG["IP_TIMEOUT_S"])
 
-# ============ GPU CLASSIFICATION ============
-def _gpu_arch_class(gpu_name: str) -> str:
-    g = (gpu_name or "").lower().strip()
-    if not g: return "unknown"
-    if any(x in g for x in ("gb10","gb200","b100","b200","dgx spark","grace blackwell")): return "blackwell_dc"
-    if "rtx pro" in g and "blackwell" in g: return "blackwell_rtx"   # RTX PRO 4000-6000 Blackwell, sm_120
-    if any(x in g for x in ("5090","5080","5070","5060","5050","rtx 50")): return "blackwell_rtx"
-    if any(x in g for x in ("h100","h200","gh200","hopper")): return "hopper"
-    if any(x in g for x in ("4090","4080","4070","4060","4050","rtx 40","l4 ","l40","rtx 6000 ada")) or g.endswith(" l4"): return "ada"
-    if any(x in g for x in ("3090","3080","3070","3060","3050","rtx 30","a100","a6000","a5000","a4000","a10g","a10","a30","a40")): return "ampere"
-    if any(x in g for x in ("2080","2070","2060","rtx 20","t4","titan rtx","quadro rtx")): return "turing"
-    if any(x in g for x in ("1080","1070","1060","1050","titan x","titan v")): return "pascal"
-    if "v100" in g: return "volta"
-    if "arc" in g: return "intel_arc"
-    if any(x in g for x in ("radeon","mi250","mi300","mi210","mi100")): return "rocm"
-    return "unknown"
-
-def _gpu_card_class(gpu_name: str) -> str:
-    g = (gpu_name or "").lower().strip()
-    if not g: return "unknown"
-    if any(x in g for x in ("gb10","dgx spark","grace blackwell")): return "gb10"
-    if "rtx pro" in g:   # RTX PRO Blackwell: 6000, 5000, 4500, 4000, 2000
-        for x in ("6000", "5000", "4500", "4000", "2000"):
-            if f"rtx pro {x}" in g: return f"rtx pro {x}"
-    for x in ("5090","5080","5070","5060","5050","h100","h200","gh200",
-              "4090","4080","4070","4060","4050","3090","3080","3070","3060","3050",
-              "2080","2070","2060","1660","1650","1080","1070","1060","1050"):
-        if x in g: return x
-    if "l40" in g: return "l40"
-    if "l4 " in g or g.endswith(" l4"): return "l4"
-    for x in ("a100","a6000","a5000","a4000","a10g","a10","a30","a40"):
-        if x in g: return x
-    if "t4" in g: return "t4"
-    if "v100" in g: return "v100"
-    return _gpu_arch_class(gpu_name)
-
-def _gpu_display_class(gpu_name: str) -> str:
-    """Public-page family bucket for an AMD card name ('' when not an AMD
-    card we can place). Display only: matchmaking keeps using _gpu_arch_class,
-    so this never changes who pairs with whom (DirectML clients are exempted
-    from name-derived arch/cc entirely, see _hw_signature). The client already
-    sends the full marketing name (torch.cuda.get_device_name on ROCm, the
-    DirectML device name on Windows), so no client update is needed for these
-    labels to appear. gfxNNN names are accepted too in case a runtime reports
-    the ISA target instead of the marketing name."""
-    g = (gpu_name or "").lower().strip()
-    if not g: return ""
-    if any(x in g for x in ("mi300", "mi325", "mi350")): return "cdna3"
-    if any(x in g for x in ("mi250", "mi210", "mi200")): return "cdna2"
-    if "mi100" in g: return "cdna1"
-    if any(x in g for x in ("780m", "760m", "680m", "660m", "890m", "880m", "860m", "840m", "830m", "810m", "8060s", "8050s")):
-        return "amd_igpu"
-    rx = 0
-    i = g.find("rx")
-    if i >= 0:
-        digits = ""
-        for ch in g[i + 2:].lstrip(" .-"):
-            if not ch.isdigit(): break
-            digits += ch
-        if digits: rx = int(digits)
-    if 9000 <= rx <= 9999: return "rdna4"
-    if 7600 <= rx <= 7999: return "rdna3"
-    if 6300 <= rx <= 6999: return "rdna2"
-    if 5300 <= rx <= 5799: return "rdna1"
-    if 460 <= rx <= 599: return "polaris"
-    if "vega" in g or "radeon vii" in g:
-        return "vega" if any(x in g for x in ("64", "56", "vii", "frontier")) else "amd_igpu"
-    if "gfx" in g:
-        if "gfx90a" in g: return "cdna2"
-        j = g.find("gfx")
-        digits = ""
-        for ch in g[j + 3:]:
-            if not ch.isdigit(): break
-            digits += ch
-        gfx = int(digits) if digits else 0
-        if gfx in (902, 909, 1034, 1035, 1036, 1103, 1150, 1151, 1152, 1153): return "amd_igpu"   # APU iGPU targets (Vega/RDNA2/RDNA3)
-        if 1200 <= gfx <= 1299: return "rdna4"
-        if 1100 <= gfx <= 1199: return "rdna3"
-        if 1030 <= gfx <= 1039: return "rdna2"
-        if 1010 <= gfx <= 1019: return "rdna1"
-        if gfx in (942, 950): return "cdna3"
-        if gfx == 908: return "cdna1"
-        if gfx in (900, 901, 906): return "vega"
-        if 800 <= gfx <= 899: return "polaris"
-    if "radeon" in g and "graphics" in g: return "amd_igpu"
-    return ""
-
 def _pool_hardware_breakdown(pool_list) -> dict:
     """breakdown keyed 'backend-autocast-family' (the public network page and
     the client dashboard read this verbatim). The family slot is per client:
@@ -3575,7 +3491,7 @@ def _pool_hardware_breakdown(pool_list) -> dict:
         keys = []
         for c in clients:
             gpu = (hardware.get(c) or {}).get("gpu") or ""
-            key = f"{sig[0]}-{sig[2]}-{_gpu_display_class(gpu) or sig[4]}"
+            key = f"{sig[0]}-{sig[2]}-{gpu_display_class(gpu) or sig[4]}"
             keys.append(key)
             breakdown.setdefault(key, {
                 "forming": 0, "training": 0, "idle": 0, "completing": 0, "clients": 0
@@ -3589,10 +3505,6 @@ def _pool_hardware_breakdown(pool_list) -> dict:
         if status in ("forming", "training", "idle", "completing"):
             breakdown[keys[0]][status] += 1
     return breakdown
-
-def _force_fp32_arch(gpu_name: str) -> bool:
-    a = _gpu_arch_class(gpu_name)
-    return a in ("pascal", "turing", "volta", "hopper", "blackwell_dc", "unknown")
 
 def _backend_forces_fp32(backend: str) -> bool:
     """Backends whose pools always train in fp32 regardless of what the client asks for.
@@ -3619,12 +3531,12 @@ def _hw_signature(client_key: str) -> tuple:
     # DirectML clients now report their real card name for the public page's
     # family labels, but that name must not enter matchmaking: a DirectML
     # client used to arrive as arch/card "unknown" with no cc, and it must
-    # keep pooling exactly as before (see _gpu_display_class).
+    # keep pooling exactly as before (see gpu_display_class).
     if backend == "DIRECTML":
         arch = card = "unknown"
         cc = ""
     else:
-        arch, card = _gpu_arch_class(gpu), _gpu_card_class(gpu)
+        arch, card = gpu_arch_class(gpu), gpu_card_class(gpu)
     sig = (backend, bucket, autocast, optim, arch, card, cc, engram, compiled)
     if globals().get("MODEL_VERSION") == "v1.7":
         dn_kernel = (hw.get("deltanet_kernel") or "").strip().lower() or None
@@ -4022,13 +3934,6 @@ POWER = {
 POWER_POOL_ID = "power_solo"
 
 # A delta with no partner has no second opinion: it is discarded, never down-weighted.
-
-def _is_power_client(client_key: str) -> bool:
-    uid = user_id_from_key(client_key)
-    if not uid: return False
-    with USERS.lock:
-        u = USERS.db["users"].get(uid)
-        return bool(u and u.get("power"))
 
 def _power_solo_start(client_key: str, pool: dict) -> dict:
     """Called under pool_lock. A power user alone in a forming pool starts training right now."""
@@ -8763,8 +8668,9 @@ app.state.country_lookup = COUNTRY_LOOKUP
 app.state.live_clients = LiveClients(active=active_clients, hardware=client_hardware,
                                      round_state=round_state, config=FL_CONFIG)
 app.include_router(geo_router.router)
-app.state.coordinator = Coordinator(round_state=round_state, round_lock=shard_lock, pool_lock=pool_lock,
+app.state.coordinator = Coordinator(round_state=round_state, round_lock=shard_lock,
                                     persist_round_state=_persist_round_state, purge_user_work=_purge_user_work,
+                                    persist_pool_removed=_persist_pool_removed,
                                     refresh_status=lambda: update_and_save_status(push_hf=False), power_config=POWER)
 app.state.public_url = HARDEN["PUBLIC_URL"]
 app.include_router(moderation_router.router)
@@ -8772,6 +8678,9 @@ app.include_router(account_admin_router.router)
 app.include_router(geo_admin_router.router)
 app.state.client_versions = CLIENT_VERSIONS
 app.include_router(round_admin_router.router)
+app.state.pools = PoolState(by_id=pools, by_client=client_pool_map, ready=ready_pools, lock=pool_lock)
+app.state.settings = Settings(cross_check=CROSS_CHECK, matchmaking=MATCHMAKING)
+app.include_router(pool_admin_router.router)
 app.state.model_files = ModelFiles(directory=CHECKPOINT_DIR, latest=LATEST_CHECKPOINT_FILE,
                                    engram_latest=ENGRAM_CHECKPOINT_FILE, size=MODEL_SIZE, engram_size=ENG_PARAMS)
 app.include_router(model_router.router)
@@ -9076,18 +8985,18 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
         hw["optim"] = "adamw_fp32"
         hw["optim_can_fp32"] = True
         hw["optim_can_8bit"] = False
-    if _backend_forces_fp32(_backend) or _force_fp32_arch(hw.get("gpu") or ""):
+    if _backend_forces_fp32(_backend) or force_fp32_arch(hw.get("gpu") or ""):
         native_ac = hw["autocast"]
         hw["autocast"] = "fp32"
         # Only when it actually changes something: a client that is already fp32 (MPS, CPU, a
         # pre-degraded card) re-polls every few seconds, and logging "was=fp32" each time wrote
         # 11 693 of the log's 27 207 forcing-fp32 lines, burying the refusals that matter.
         if native_ac != "fp32":
-            log.info(f"⚙️ {client_key}: forcing fp32 (gpu='{hw['gpu'] or '?'}', arch={_gpu_arch_class(hw['gpu'])}, was={native_ac})")
+            log.info(f"⚙️ {client_key}: forcing fp32 (gpu='{hw['gpu'] or '?'}', arch={gpu_arch_class(hw['gpu'])}, was={native_ac})")
     log.info(f"📡 /fl/task from {client_key} ({client_ip}) "
              f"backend={hw['backend']} bs={hw['bs']} vram={hw['vram_gb']:.1f}GB "
              f"autocast={hw['autocast']} optim={hw['optim']} "
-             f"arch={_gpu_arch_class(hw['gpu'])} card={_gpu_card_class(hw['gpu'])}")
+             f"arch={gpu_arch_class(hw['gpu'])} card={gpu_card_class(hw['gpu'])}")
     if _free_disk_bytes() < HARDEN["MIN_FREE_DISK_TASK_BYTES"]:
         return Response(content=json.dumps({"status": "wait", "message": "Server storage full"}).encode(),
                         media_type="application/json", headers={"X-Status": "wait"})
@@ -9111,7 +9020,7 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
     if not _in_active_training and not DATASET.info.get("initialized") and not _ensure_dataset_initialized():
         return Response(content=json.dumps({"status": "wait", "message": "Waiting for dataset chunks"}).encode(),
                         media_type="application/json", headers={"X-Status": "wait"})
-    if _is_power_client(client_key):
+    if USERS.is_power(user_id_from_key(client_key)):
         with pool_lock:      # atomic: nobody can slip into the pool between creation and solo activation
             pool = _power_solo_start(client_key, _matchmake(client_key, power=True))
     else:
@@ -9725,90 +9634,6 @@ def _finalize_upload(request: Request, data: dict, upload_id: str, slot_wait_s: 
                     up2["status"] = "open"; up2["last_activity"] = time.time()
 
 # ============ ADMIN ROUTES ============
-@app.get("/api/admin/clients", dependencies=[Depends(require_admin)])
-def admin_list_clients():
-    now = time.time()
-    with pool_lock:
-        client_to_pool = {}
-        for pool in pools.values():
-            for c in pool["clients"]:
-                client_to_pool[c] = {"poolId": pool["pool_id"], "status": pool["status"],
-                    "poolSize": len(pool["clients"]), "chunk": pool["chunk_idx"],
-                    "ageS": int(now - pool["created_at"])}
-        clients = []
-        for ck, last_seen in sorted(active_clients.items(), key=lambda x: -x[1]):
-            age = now - last_seen
-            if age > FL_CONFIG["IP_TIMEOUT_S"]: continue
-            hw = client_hardware.get(ck, {})
-            clients.append({"clientKey": ck, "lastSeenS": int(age),
-                "hardware": {"backend": hw.get("backend", "?"), "bs": hw.get("bs", 0),
-                    "vram_gb": hw.get("vram_gb", 0.0), "gpu": hw.get("gpu", ""),
-                    "autocast": hw.get("autocast", "any"), "optim": hw.get("optim", "any"),
-                    "arch": _gpu_arch_class(hw.get("gpu") or ""),
-                    "card": _gpu_card_class(hw.get("gpu") or ""),
-                    "force_fp32": _force_fp32_arch(hw.get("gpu") or "")},
-                "power": _is_power_client(ck),
-                "pool": client_to_pool.get(ck)})
-    return {"now": datetime.now(timezone.utc).isoformat(), "activeClients": len(clients),
-        "formingPools": sum(1 for p in pools.values() if p["status"] == "forming"),
-        "trainingPools": sum(1 for p in pools.values() if p["status"] == "training"),
-        "clients": clients}
-
-@app.get("/api/chunk_state", dependencies=[Depends(require_admin)])
-def chunk_state():
-    with pool_lock:
-        pool_snapshot = [{"poolId": p["pool_id"], "status": p["status"], "clients": list(p["clients"]),
-            "chunkIdx": p["chunk_idx"], "deltas": len(p["deltas"]),
-            "ageS": int(time.time() - p["created_at"]),
-            "targetAutocast": p.get("target_autocast"),
-            "targetOptimizer": p.get("target_optimizer"),
-            "targetLr": p.get("target_lr"),
-            "targetWarmupSteps": p.get("target_warmup_steps")}
-            for p in pools.values()]
-        ready_count = len(ready_pools)
-    return {"epoch": DATASET.position["epoch"], "permutationPos": DATASET.position["permutationPos"],
-        "permutationLength": len(DATASET.position["permutation"]),
-        "currentChunkIdx": DATASET.position["currentChunkIdx"],
-        "consumedThroughPos": DATASET.position.get("consumed_through_pos", -1),
-        "currentShard": {"chunkIdx": DATASET.current_shard["chunkIdx"], "round": DATASET.current_shard.get("round"),
-            "consumed": DATASET.current_shard.get("consumed", False), "shardId": DATASET.current_shard["shardId"],
-            "assignedClients": list(DATASET.current_shard.get("assignedClients", []))},
-        "currentRound": round_state["current_round"], "globalStep": MODEL.step,
-        "totalChunks": DATASET.info["totalChunks"],
-        "validChunkRange": [min(DATASET.info["validChunkIndices"]), max(DATASET.info["validChunkIndices"])]
-                           if DATASET.info["validChunkIndices"] else None,
-        "force_end_at": round_state.get("force_end_at"),
-        "is_aggregating": round_state.get("is_aggregating", False),
-        "crossCheck": {"enabled": CROSS_CHECK["ENABLED"], "cohortSize": CROSS_CHECK["COHORT_SIZE"],
-            "maxOverflow": CROSS_CHECK["MAX_OVERFLOW"], "threshold": CROSS_CHECK["DISTANCE_THRESHOLD_RATIO"],
-            "targetOptimizer": CROSS_CHECK["TARGET_OPTIMIZER"], "targetLr": CROSS_CHECK["TARGET_LR"],
-            "targetWarmupSteps": CROSS_CHECK["TARGET_WARMUP_STEPS"]},
-        "matchmaking": {"poolSize": MATCHMAKING["POOL_SIZE"], "poolTimeoutS": MATCHMAKING["POOL_TIMEOUT_S"],
-            "bf16SoloDissolveS": MATCHMAKING["BF16_SOLO_DISSOLVE_S"],
-            "fp32SoloDissolveS": MATCHMAKING["FP32_SOLO_DISSOLVE_S"],
-            "activePools": pool_snapshot, "readyPoolCount": ready_count},
-        "byzantineFlagCounts": dict(byzantine_flag_counts),
-        "clientHardware": {k: v for k, v in client_hardware.items()
-                           if k in DATASET.current_shard.get("assignedClients", [])}}
-
-@app.post("/api/admin/dissolve_pool", dependencies=[Depends(require_admin)])
-def admin_dissolve_pool(pool_id: str = ""):
-    if not pool_id: raise HTTPException(400, "pool_id required")
-    with pool_lock:
-        pool = pools.pop(pool_id, None)
-        if not pool: raise HTTPException(404, "Pool not found")
-        freed = []
-        for c in pool.get("clients", []):
-            if client_pool_map.get(c) == pool_id:
-                client_pool_map.pop(c, None)
-                freed.append(c)
-        for p in pool.get("deltas", {}).values():
-            try: os.remove(p)
-            except Exception: pass
-        _persist_pool_removed(pool_id)
-    log.warning(f"🔧 Admin dissolved pool {pool_id} ({len(freed)} clients freed)")
-    return {"status": "dissolved", "pool_id": pool_id, "clients_freed": freed}
-
 @app.post("/api/admin/reload", dependencies=[Depends(require_admin)])
 def reload_checkpoint(step: int = -1):
     # Admin routes run in the threadpool, so a reload could otherwise swap the weights in the middle of a merge.
