@@ -12,6 +12,7 @@ from typing import Optional, Tuple
 
 from crowdgpt_server.auth.dependencies import user_id_from_key
 from crowdgpt_server.model.state import ModelState
+from crowdgpt_server.dataset.state import DatasetState
 from server_source import SERVER_PY as SERVER
 SOURCE = SERVER.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE)
@@ -632,7 +633,7 @@ class PoolDeadlineTests(unittest.TestCase):
                  MODEL_SIZE=1, ENG_PARAMS=1, MODEL_CONFIG={"maxSeqLen": 2048},
                  DATASET_CONFIG={"repoId": "r", "subChunkMB": 1, "tokensPerSample": 2049,
                                  "tokenBytes": 4},
-                 dataset_info={"totalChunks": 1}, data_position={"epoch": 0},
+                 DATASET=DatasetState(info={"totalChunks": 1}, position={"epoch": 0}),
                  CROSS_CHECK={"TARGET_LOCAL_STEPS": 10, "TARGET_BATCH_SIZE": 2,
                               "TARGET_ACCUM_STEPS": 1, "TARGET_AUTOCAST": "fp32",
                               "TARGET_OPTIMIZER": "adamw8bit"},

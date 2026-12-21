@@ -19,6 +19,7 @@ import unittest
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from crowdgpt_server.dataset.state import DatasetState
 from server_source import SERVER_PY as SERVER
 TREE = ast.parse(SERVER.read_text(encoding="utf-8"))
 NAMES = ("_parse_tokens_per_sec", "_measured_tok_s", "_effective_tok_s", "_throughput_step_cap", "_round_time_left_s", "_round_step_cap", "_activate_pool",
@@ -58,9 +59,9 @@ def _load(fraction=FRACTION, unmeasured=UNMEASURED, unmeasured_cpu=UNMEASURED_CP
     ns = {
         "math": math, "time": time, "log": log,
         "Optional": Optional, "Tuple": Tuple, "List": List, "Dict": Dict,
-        "shard_lock": threading.Lock(), "dataset_info": {"initialized": True},
+        "shard_lock": threading.Lock(), "DATASET": DatasetState(info={"initialized": True}, position={"currentChunkIdx": 0}, current_shard={}),
         "initialize_dataset": lambda: None, "_ensure_permutation": lambda: None,
-        "data_position": {"currentChunkIdx": 0}, "_advance_chunk_pointer": lambda: None,
+        "_advance_chunk_pointer": lambda: None,
         "save_dataset_state": lambda: None, "round_state": {"current_round": 7},
         "_cohort_seed": lambda pid: 1234, "client_hardware": {},
         "CROSS_CHECK": {"TARGET_LOCAL_STEPS": 500, "TARGET_BATCH_SIZE": BS, "TARGET_ACCUM_STEPS": ACCUM},
@@ -73,7 +74,7 @@ def _load(fraction=FRACTION, unmeasured=UNMEASURED, unmeasured_cpu=UNMEASURED_CP
         # constants _pool_target_warmup_steps/_pool_target_lr read (shipped values in server.py)
         "LEGACY_CLIENT_LR": 1e-4, "MAX_TARGET_LR": 1e-2, "MAX_TARGET_WARMUP_STEPS": 32,
         "_pool_target_warmup_steps": lambda pool: 0, "_pool_target_lr": lambda pool: 3e-4,
-        "db": {"tasks": {}}, "current_data_shard": {}, "_persist_pool_activated": lambda pool: None,
+        "db": {"tasks": {}}, "_persist_pool_activated": lambda pool: None,
         "PUB": _Pub(),
     }
     body = []
