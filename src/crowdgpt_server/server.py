@@ -216,7 +216,9 @@ from crowdgpt_server.model.publication import PublicationState
 from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.model.stats import RunStats, no_lora, no_totals
 from crowdgpt_server.pools.gpu import force_fp32_arch, gpu_arch_class, gpu_card_class, gpu_display_class
+from crowdgpt_server.pools.lag import PoolLag
 from crowdgpt_server.pools.state import PoolState
+from crowdgpt_server.pools.times import PoolTimes
 from crowdgpt_server.proposals import router as proposals_router
 from crowdgpt_server.auth.dependencies import get_current_user
 from crowdgpt_server.auth.service import AuthLimits, ResetMail
@@ -528,71 +530,7 @@ _load_round_tokens()
 # fleet gets 403 "base_weights_changed".
 CROWDGPT_MAX_STALE_STEPS = 64
 
-# Pool lag: how many updates the model has taken since a pool's members downloaded their base
-# weights, counted when that pool's delta is applied.  It is the number _stale_pool_scale damps
-# by, and asynchronous Local-SGD is sensitive to it (arXiv:2401.09135;
-# research/V2_STALENESS_CORRECTIONS.md in the client repo), so this measures it.  "outer" is the
-# same lag in DiLoCo outer steps: the sum of the dt of the updates in between.  Memory only, so
-# a restart starts the window over.
-POOL_LAG_WINDOW = 200
-_POOL_LAG = {"recent": [], "dt": {}}
-
-
-def _record_update_dt(step, dt):
-    """Remember the outer-step fraction applied by the update that started at `step`."""
-    hist = _POOL_LAG["dt"]
-    step = int(step)
-    # >= step: a reverted update re-uses its step number.
-    for s in [s for s in hist if s >= step or s < step - 4 * CROWDGPT_MAX_STALE_STEPS]:
-        del hist[s]
-    hist[step] = float(dt)
-
-
-def _pool_lag(base_step, step_before):
-    """(updates, outer steps) between a pool's base weights and the update that applies it.
-    Outer steps is None when the dt history does not reach back to base_step (after a restart)."""
-    try:
-        base, now = int(base_step), int(step_before)
-    except (TypeError, ValueError):
-        return None, None
-    if base > now:
-        return None, None
-    hist = _POOL_LAG["dt"]
-    steps = range(base, now)
-    outer = sum(hist[s] for s in steps) if all(s in hist for s in steps) else None
-    return now - base, outer
-
-
-def _note_pool_lags(ready_pool_list, applied_ids, step_before, step_fraction, now=None):
-    """Record the lag of each pool the update starting at `step_before` applied, then that
-    update's dt.  Returns [(updates, outer), ...] for the log and the public event."""
-    now = time.time() if now is None else now
-    out = []
-    for pr in ready_pool_list:
-        if pr.get("pool_id") not in applied_ids: continue
-        lag, outer = _pool_lag(pr.get("base_step"), step_before)
-        if lag is None: continue
-        act = pr.get("activated_at")
-        _POOL_LAG["recent"].append({"updates": lag, "outer": outer,
-                                    "ageS": (now - float(act)) if act is not None else None})
-        out.append((lag, outer))
-    del _POOL_LAG["recent"][:-POOL_LAG_WINDOW]
-    _record_update_dt(step_before, step_fraction)
-    return out
-
-
-def _pool_lag_summary():
-    """p50/p90/max of the last POOL_LAG_WINDOW pool lags, for /api/stats."""
-    recent = list(_POOL_LAG["recent"])
-    def dist(vals, nd):
-        vals = sorted(v for v in vals if v is not None)
-        if not vals: return None
-        pick = lambda q: vals[min(len(vals) - 1, int(q * len(vals)))]
-        return {"p50": round(pick(0.5), nd), "p90": round(pick(0.9), nd), "max": round(vals[-1], nd)}
-    return {"pools": len(recent), "maxAllowed": CROWDGPT_MAX_STALE_STEPS,
-            "updates": dist([r["updates"] for r in recent], 0),
-            "outerSteps": dist([r["outer"] for r in recent], 3),
-            "ageMinutes": dist([r["ageS"] / 60.0 for r in recent if r["ageS"] is not None], 1)}
+POOL_LAG = PoolLag(CROWDGPT_MAX_STALE_STEPS)
 
 # In online mode handle_checkpoints() would otherwise write 4 GB per update.
 AGG_CHECKPOINT_EVERY = 10
@@ -2481,114 +2419,7 @@ def _waited_s(client_key: str) -> float:
     return max(0.0, time.time() - float(entry.get("since", time.time())))
 
 
-# Where volunteer time goes, for /api/stats: how long a client asks for work before it gets a task,
-# how long each pool member takes from activation to its delta (download, training and upload), how
-# far apart a pool's deltas land, how long completion takes, and how pools end. In memory only, over
-# the last POOL_TIMES_HOURS. A wait starts when /fl/task first hears from a client without a task,
-# so "server aggregating" and "round closing" answers count too. It has its own stamp instead of
-# _WAITERS: the member whose join activates a pool gets its task without passing _clear_waiting,
-# so its _WAITERS entry stays.
-POOL_TIMES_HOURS = 24
-POOL_TIMES_MAX = 5000
-_POOL_TIMES = {"waits": [], "members": [], "pools": [], "missing": []}
-_POOL_TIMES_LOCK = threading.Lock()
-_TASK_WAIT_SINCE: dict = {}     # client -> [first ask, last ask] while it has no task
-
-
-def _times_append(kind: str, rec: tuple) -> None:
-    with _POOL_TIMES_LOCK:
-        rows = _POOL_TIMES[kind]
-        rows.append(rec)
-        if len(rows) > POOL_TIMES_MAX:
-            del rows[:len(rows) - POOL_TIMES_MAX]
-
-
-def _note_task_ask(client_key: str, now: Optional[float] = None) -> None:
-    """/fl/task heard from a client. Its wait starts at the first ask; one that went quiet for
-    longer than IP_TIMEOUT_S left, and starts a new wait when it comes back."""
-    now = time.time() if now is None else float(now)
-    quiet = float(FL_CONFIG["IP_TIMEOUT_S"])
-    st = _TASK_WAIT_SINCE.get(client_key)
-    if st is None or now - st[1] > quiet:
-        _TASK_WAIT_SINCE[client_key] = [now, now]
-    else:
-        st[1] = now
-    if len(_TASK_WAIT_SINCE) > POOL_TIMES_MAX:
-        for key, (_first, last) in list(_TASK_WAIT_SINCE.items()):
-            if now - last > quiet:
-                _TASK_WAIT_SINCE.pop(key, None)
-
-
-def _note_task_issued(client_key: str, pool: dict, now: Optional[float] = None) -> None:
-    """A client is being handed its pool's task: record how long it asked for work first.
-    Fetching the same task again (after a failed download) is not a new wait."""
-    now = time.time() if now is None else float(now)
-    st = _TASK_WAIT_SINCE.pop(client_key, None)
-    issued = pool.setdefault("issued_to", [])
-    if client_key in issued:
-        return
-    issued.append(client_key)
-    if st is not None:
-        _times_append("waits", (now, max(0.0, now - float(st[0]))))
-
-
-def _note_pool_end(pool: dict, outcome: str, now: Optional[float] = None,
-                   missing: Optional[str] = None) -> None:
-    """A pool is leaving the table. outcome: complete / partial / discarded / failed (after a
-    completion), released (training timed out with no delta), dropped (round ended first),
-    dissolved (a solo forming pool that never found a partner), abandoned (every member left
-    before a delta came in).
-    Each member handed the task that never delivered is counted once with why: silent (stopped
-    polling) or released (gave the task back) when it left, else `missing` when given (round
-    ended), else deadline (still a member when the pool closed)."""
-    now = time.time() if now is None else float(now)
-    try:
-        act = pool.get("activated_at")
-        submitted = pool.get("submitted_at") or {}
-        left_why = pool.get("left_why") or {}
-        for c in pool.get("issued_to") or ():
-            if c not in submitted:
-                _times_append("missing", (now, left_why.get(c) or missing or "deadline"))
-        subs = sorted(float(t) for t in submitted.values())
-        if act is not None:
-            for t in subs:
-                _times_append("members", (now, max(0.0, t - float(act))))
-        spread = subs[-1] - subs[0] if len(subs) > 1 else None
-        comp = pool.get("completing_at")
-        _times_append("pools", (now, outcome, spread, max(0.0, now - float(comp)) if comp is not None else None))
-    except Exception as e:
-        log.warning(f"⚠️ pool times not recorded for {pool.get('pool_id')}: {e}")
-
-
-def _pool_times_summary(now: Optional[float] = None) -> dict:
-    now = time.time() if now is None else float(now)
-    cut = now - POOL_TIMES_HOURS * 3600
-    with _POOL_TIMES_LOCK:
-        waits = [sec for t, sec in _POOL_TIMES["waits"] if t >= cut]
-        members = [sec for t, sec in _POOL_TIMES["members"] if t >= cut]
-        recs = [r for r in _POOL_TIMES["pools"] if r[0] >= cut]
-        missing = [why for t, why in _POOL_TIMES["missing"] if t >= cut]
-
-    def minutes(vals):
-        vals = sorted(v / 60.0 for v in vals if v is not None)
-        if not vals:
-            return None
-        def q(f): return round(vals[min(len(vals) - 1, int(f * len(vals)))], 1)
-        return {"p50": q(0.5), "p90": q(0.9), "max": round(vals[-1], 1)}
-
-    outcomes, missed = {}, {}
-    for r in recs:
-        outcomes[r[1]] = outcomes.get(r[1], 0) + 1
-    for why in missing:
-        missed[why] = missed.get(why, 0) + 1
-    tw, tm = sum(waits), sum(members)
-    return {"hours": POOL_TIMES_HOURS, "tasks": len(waits), "deltas": len(members), "pools": len(recs),
-            "waitForTaskMinutes": minutes(waits), "activationToDeltaMinutes": minutes(members),
-            "deltaSpreadMinutes": minutes([r[2] for r in recs]),
-            "completionMinutes": minutes([r[3] for r in recs]), "outcomes": outcomes,
-            "missingDeltas": missed,
-            # share of member time spent asking for work rather than holding a task
-            "waitShare": round(tw / (tw + tm), 3) if tw + tm > 0 else None}
+POOL_TIMES = PoolTimes(quiet_s=FL_CONFIG["IP_TIMEOUT_S"])
 
 
 def _starved_peer_waiting(pool) -> bool:
@@ -4742,7 +4573,7 @@ def _release_task(task_id: str, client_key: str, now: float) -> Tuple[str, Optio
         log.info(f"↩️ {client_key}: handed task {task_id} back, leaving pool {pid} "
                  f"({len(pool['deltas'])} delta(s) in, {len(pool['clients'])} member(s) left)")
         if not pool["clients"] and not pool["deltas"]:
-            _note_pool_end(pool, "abandoned", now)
+            POOL_TIMES.ended(pool, "abandoned", now)
             pools.pop(pid, None)
             _persist_pool_removed(pid)
             return "released", None
@@ -5212,7 +5043,7 @@ def _complete_pool_sync(pool: dict):
 
 def _complete_pool_async(pool: dict):
     _complete_pool_sync(pool)
-    _note_pool_end(pool, pool.get("outcome") or "failed")
+    POOL_TIMES.ended(pool, pool.get("outcome") or "failed")
 def _spawn_pool_completion(pool: dict):
     threading.Thread(target=_complete_pool_async, args=(pool,), daemon=True).start()
 
@@ -5273,7 +5104,7 @@ def _pool_cleanup_tick():
                 if age > solo_timeout:
                     log.info(f"🧹 Dissolving solo forming pool {pid} "
                              f"(ac={pool_ac}, age={age:.0f}s > {solo_timeout}s)")
-                    _note_pool_end(pool, "dissolved", now)
+                    POOL_TIMES.ended(pool, "dissolved", now)
                     for c in pool["clients"]:
                         if client_pool_map.get(c) == pid: client_pool_map.pop(c, None)
                     pools.pop(pid, None)
@@ -5299,7 +5130,7 @@ def _pool_cleanup_tick():
                         if client_pool_map.get(c) == pid: client_pool_map.pop(c, None)
                     if "rescue" in pool and not pool["clients"] and not pool["deltas"]:
                         log.info(f"🧹 Pool {pid}: every member gone and no delta — dropping it and its rescue seat")
-                        _note_pool_end(pool, "abandoned", now)
+                        POOL_TIMES.ended(pool, "abandoned", now)
                         pools.pop(pid, None)
                         _persist_pool_removed(pid)
                         continue
@@ -5320,7 +5151,7 @@ def _pool_cleanup_tick():
                         else:
                             log.warning(f"🧹 Rescue of pool {pid} expired with no delta — "
                                         f"releasing {len(pool['clients'])} client(s)")
-                            _note_pool_end(pool, "released", now)
+                            POOL_TIMES.ended(pool, "released", now)
                             for c in pool["clients"]:
                                 if client_pool_map.get(c) == pid: client_pool_map.pop(c, None)
                             pools.pop(pid, None)
@@ -5330,7 +5161,7 @@ def _pool_cleanup_tick():
                     if n_deltas >= 1 and _maybe_complete_pool(pool): to_spawn.append(pool)
                     else:
                         log.warning(f"🧹 Timed-out training pool {pid} (age={age:.0f}s, deltas={n_deltas}) — releasing {len(pool['clients'])} client(s)")
-                        _note_pool_end(pool, "released", now)
+                        POOL_TIMES.ended(pool, "released", now)
                         for c in pool["clients"]:
                             if client_pool_map.get(c) == pid: client_pool_map.pop(c, None)
                         pools.pop(pid, None)
@@ -6414,7 +6245,7 @@ def round_watchdog():
                             pool = pools[pid]
                             should_drop = (pool["status"] == "forming" or (pool["status"] == "training" and len(pool["deltas"]) == 0))
                             if should_drop:
-                                if pool["status"] == "training": _note_pool_end(pool, "dropped", missing="roundEnded")
+                                if pool["status"] == "training": POOL_TIMES.ended(pool, "dropped", missing="roundEnded")
                                 for p in pool.get("deltas", {}).values():
                                     try: os.remove(p)
                                     except Exception: pass
@@ -6424,7 +6255,7 @@ def round_watchdog():
                     for p in to_force:
                         log.info(f"⏱️ Force-completing pool {p['pool_id']} ({len(p['deltas'])}/{len(p['clients'])} deltas)")
                         _complete_pool_sync(p)
-                        _note_pool_end(p, p.get("outcome") or "failed", missing="roundEnded")
+                        POOL_TIMES.ended(p, p.get("outcome") or "failed", missing="roundEnded")
                     with pool_lock:
                         ready = list(ready_pools); ready_pools.clear()
                         if ready:
@@ -8586,7 +8417,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
                 anchored = False
             with stats_lock: MODEL.step += 1
             try:
-                lags = _note_pool_lags(ready_pool_list, {v[0] for v in validated},
+                lags = POOL_LAG.note(ready_pool_list, {v[0] for v in validated},
                                        step_before, step_fraction)
             except Exception as e:
                 log.warning(f"⚠️ pool lag not recorded: {e}")
@@ -8939,7 +8770,7 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
     client_key = get_client_key(request)
     _capture_client_key(client_key, request)
     active_clients[client_key] = time.time()
-    _note_task_ask(client_key)
+    POOL_TIMES.asked(client_key)
     _cli_bs, _cli_bs_decl = _parse_client_batch_sizes(request.headers, globals().get("MODEL_VERSION", "v1.6"))
     client_hardware[client_key] = {
         "backend":  (request.headers.get("X-Client-Backend")    or "").upper(),
@@ -9034,7 +8865,7 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
             media_type="application/json",
             headers={"X-Status": "wait", "X-Pool-Id": pool["pool_id"], "X-Pool-Fill": str(len(pool["clients"]))})
     task_id = pool["task_id"]
-    _note_task_issued(client_key, pool)
+    POOL_TIMES.issued(client_key, pool)
     _issue_ticket(client_key, task_id)
     metadata = _build_task_payload(pool, client_key)
     with shard_lock:
@@ -9987,7 +9818,7 @@ def get_stats(request: Request):
             "trainingPools": sum(1 for p in pools.values() if p["status"] == "training"),
             "readyPools": len(ready_pools)}
         mm["poolBreakdown"] = _pool_hardware_breakdown(pools.values())
-        mm["poolTimes"] = _pool_times_summary()
+        mm["poolTimes"] = POOL_TIMES.summary()
     return {"serverVersion": SERVER_VERSION, "modelVersion": MODEL_VERSION,
         "totalParticipants": total_users, "totalContributions": RUN_STATS.lora.get("total_submissions", 0),
         "activeGpus": active_gpus, "totalTokens": RUN_STATS.totals["totalTokens"],
@@ -10012,7 +9843,7 @@ def get_stats(request: Request):
             "targetWarmupSteps": CROSS_CHECK["TARGET_WARMUP_STEPS"],
             "banThreshold": CROSS_CHECK["BAN_THRESHOLD"]},
         "matchmaking": mm, "byzantineFlagCounts": dict(byzantine_flag_counts),
-        "poolLag": _pool_lag_summary(),
+        "poolLag": POOL_LAG.summary(),
         "huggingface": {"repoId": HF_REPO_ID, "enabled": HF_ENABLED,
             "uploadIntervalHours": HF_UPLOAD_INTERVAL_HOURS,
             "revision": PUBLISHED.revision, "revisionStep": PUBLISHED.step,

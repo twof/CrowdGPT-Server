@@ -854,7 +854,7 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
             "round_state": {"current_round": 1},
             "db": {"tasks": {"round_1_p_fla": {"poolId": "p_fla", "round": 1}}},
             "ORCH": None,
-            "_note_pool_end": lambda *a, **kw: None,
+            "POOL_TIMES": SimpleNamespace(ended=lambda *a, **kw: None),
             "_persist_pool_removed": lambda *a, **kw: None,
             "_after_member_left": lambda pool, why, now: False,
             "_client_opt_caps": lambda ck: (True, True),
