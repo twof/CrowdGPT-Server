@@ -1,7 +1,7 @@
 """Session tokens: stored as hashes, revocable, and capped per account.
 
 users.json used to keep every bearer token in clear, none ever went away, and a client had no
-way to end its own session. Existing sessions keep working: load_users_db() converts them.
+way to end its own session. Existing sessions keep working: UserStore.load() converts them.
 """
 import hashlib
 import json
@@ -13,6 +13,7 @@ from unittest import mock
 try:  # the CI job is standard-library only
     import torch  # noqa: F401
     from crowdgpt_server import server
+    from crowdgpt_server.auth import service
     from starlette.requests import Request
 except ImportError as _missing:  # pragma: no cover
     raise unittest.SkipTest(f"needs torch and server: {_missing}")
@@ -30,50 +31,47 @@ def _sha(token):
 
 class SessionTokens(unittest.TestCase):
     def setUp(self):
-        self.db = {"users": {}, "tokens": {}}
         tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
-        for p in (mock.patch.object(server, "users_db", self.db),
-                  mock.patch.object(server, "USERS_DB_FILE", Path(tmp.name) / "users.json"),
-                  mock.patch.object(server, "save_users_db", lambda: None)):
-            p.start(); self.addCleanup(p.stop)
-        reg = server._register_user({"username": "tester_one", "email": "t1@example.com", "password": "correct horse"})
+        p = mock.patch.multiple(server.USERS, path=Path(tmp.name) / "users.json", db={"users": {}, "tokens": {}})
+        p.start(); self.addCleanup(p.stop)
+        reg = service.register_user(server.USERS, {"username": "tester_one", "email": "t1@example.com", "password": "correct horse"})
         self.uid, self.first = reg["uuid"], reg["token"]
 
     def _login(self):
-        return server._login_user({"username": "tester_one", "password": "correct horse"})["token"]
+        return service.login_user(server.USERS, {"username": "tester_one", "password": "correct horse"})["token"]
 
     def _owner(self, token):
         return server.get_client_key(_bearer(token))
 
     def test_tokens_are_stored_as_hashes(self):
-        self.assertNotIn(self.first, server.users_db["tokens"])
-        self.assertEqual(server.users_db["tokens"].get(_sha(self.first)), self.uid)
+        self.assertNotIn(self.first, server.USERS.db["tokens"])
+        self.assertEqual(server.USERS.db["tokens"].get(_sha(self.first)), self.uid)
         self.assertEqual(self._owner(self.first), f"user:{self.uid}")
-        self.assertEqual(server.get_current_user(_bearer(self.first))["uuid"], self.uid)
+        self.assertEqual(server.get_current_user(_bearer(self.first), server.USERS)["uuid"], self.uid)
 
     def test_sessions_saved_in_clear_by_an_older_server_still_work(self):
         raw = "legacy-session-token-saved-before-the-upgrade-123"
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "users.json"
-            path.write_text(json.dumps({"users": dict(self.db["users"]), "tokens": {raw: self.uid}}))
-            with mock.patch.object(server, "USERS_DB_FILE", path):
-                server.load_users_db()
-        self.assertNotIn(raw, server.users_db["tokens"])
+            path.write_text(json.dumps({"users": dict(server.USERS.db["users"]), "tokens": {raw: self.uid}}))
+            with mock.patch.object(server.USERS, "path", path):
+                server.USERS.load()
+        self.assertNotIn(raw, server.USERS.db["tokens"])
         self.assertEqual(self._owner(raw), f"user:{self.uid}")
 
     def test_logout_ends_only_the_session_that_asks(self):
         second = self._login()
-        self.assertEqual(server._end_sessions(self.first, False), {"status": "ok", "ended": 1})
+        self.assertEqual(service.end_sessions(server.USERS, self.first, False), {"status": "ok", "ended": 1})
         self.assertTrue(self._owner(self.first).startswith("ip:"))      # back to anonymous
         self.assertEqual(self._owner(second), f"user:{self.uid}")
         with self.assertRaises(server.HTTPException) as cm:             # the token is gone now
-            server._end_sessions(self.first, False)
+            service.end_sessions(server.USERS, self.first, False)
         self.assertEqual(cm.exception.status_code, 401)
 
     def test_logout_others_keeps_only_the_session_that_asks(self):
-        other = server._register_user({"username": "tester_two", "email": "t2@example.com", "password": "battery staple"})
+        other = service.register_user(server.USERS, {"username": "tester_two", "email": "t2@example.com", "password": "battery staple"})
         older = [self._login(), self._login()]
-        self.assertEqual(server._end_sessions(self.first, True), {"status": "ok", "ended": 2})
+        self.assertEqual(service.end_sessions(server.USERS, self.first, True), {"status": "ok", "ended": 2})
         self.assertEqual(self._owner(self.first), f"user:{self.uid}")
         self.assertTrue(all(self._owner(t).startswith("ip:") for t in older))
         self.assertEqual(self._owner(other["token"]), f"user:{other['uuid']}")
@@ -88,17 +86,17 @@ class SessionTokens(unittest.TestCase):
         self.assertEqual(client.post("/auth/logout", headers=auth, json={}).status_code, 401)
 
     def test_an_account_keeps_only_its_newest_sessions(self):
-        cap = server.SESSIONS_PER_ACCOUNT
+        cap = server.USERS.sessions_per_account
         tokens = [self.first] + [self._login() for _ in range(cap + 3)]
-        mine = [k for k, owner in server.users_db["tokens"].items() if owner == self.uid]
+        mine = [k for k, owner in server.USERS.db["tokens"].items() if owner == self.uid]
         self.assertEqual(len(mine), cap)
         self.assertTrue(self._owner(tokens[0]).startswith("ip:"))       # the oldest went first
         self.assertEqual(self._owner(tokens[-1]), f"user:{self.uid}")
         self.assertEqual(self._owner(tokens[-cap]), f"user:{self.uid}")
 
     def test_the_cap_never_touches_other_accounts(self):
-        other = server._register_user({"username": "tester_two", "email": "t2@example.com", "password": "battery staple"})
-        for _ in range(server.SESSIONS_PER_ACCOUNT + 2): self._login()
+        other = service.register_user(server.USERS, {"username": "tester_two", "email": "t2@example.com", "password": "battery staple"})
+        for _ in range(server.USERS.sessions_per_account + 2): self._login()
         self.assertEqual(self._owner(other["token"]), f"user:{other['uuid']}")
 
 

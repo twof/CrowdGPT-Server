@@ -149,7 +149,6 @@ from fastapi.responses import StreamingResponse, JSONResponse, FileResponse, HTM
 import anyio
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
-import ipaddress
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
@@ -194,7 +193,13 @@ from crowdgpt_server.solo_check import (DEFAULT_FLOOR, accept_unmeasured, check_
                         check_round_paradigms, gate_state, select_by_objective,
                         summarise, verdict_by_replay)
 from crowdgpt_server.public_log import PUB, PublicLog   # public event log + loss history
-from crowdgpt_server.password_recovery import RESET_PATH, RESET_SECONDS, ResetMailer, mailbox, recovery_page
+from crowdgpt_server.bans import banned_client_keys, banned_users, expire as expire_bans, is_client_banned, is_user_banned
+from crowdgpt_server.client_ip import TRUSTED_PROXY_NETS, get_client_ip, peer_in_trusted
+from crowdgpt_server.auth import router as auth_router
+from crowdgpt_server.auth.dependencies import get_current_user
+from crowdgpt_server.auth.service import AuthLimits, ResetMail
+from crowdgpt_server.auth.store import UserStore, generate_token, trust_score, write_json_atomic
+from crowdgpt_server.password_recovery import RESET_PATH, RESET_SECONDS, ResetMailer
 
 def _normalize_model_version(raw: Optional[str]) -> str:
     """Normalize CROWDGPT_MODEL_VERSION ('v1.6' default, or 'v1.7')."""
@@ -1805,8 +1810,6 @@ active_clients: Dict[str, float] = {}
 blacklisted_subnets: Dict[str, float] = {}
 byzantine_flag_counts: Dict[str, int] = {}
 client_hardware: Dict[str, dict] = {}
-banned_users: Dict[str, dict] = {}
-banned_client_keys: Dict[str, float] = {}
 
 global_weights: Optional[torch.Tensor] = None
 global_engram_weights: Optional[torch.Tensor] = None
@@ -2252,19 +2255,9 @@ STALE_DAMP_HALF_STEPS = _env_float("CROWDGPT_STALE_DAMP_HALF_STEPS", 32.0)
 FL_CONFIG["MAX_DELTA_APPLY_NORM"] = _env_float("CROWDGPT_MAX_DELTA_APPLY_NORM",
                                                FL_CONFIG["MAX_DELTA_APPLY_NORM"])
 FL_CONFIG["SERVER_LR"] = _env_float("CROWDGPT_SERVER_LR", FL_CONFIG["SERVER_LR"])
-def _parse_cidrs(raw):
-    nets = []
-    for part in (raw or "").split(","):
-        part = part.strip()
-        if not part: continue
-        try: nets.append(ipaddress.ip_network(part, strict=False))
-        except Exception: pass
-    return nets
-
 HARDEN = {
     "MIN_TRAIN_TIME_S": _env_int("CROWDGPT_MIN_TRAIN_TIME_S", 900),
     "MIN_SUBMIT_INTERVAL_S": _env_int("CROWDGPT_MIN_SUBMIT_INTERVAL_S", 0),
-    "TRUSTED_PROXY_NETS": _parse_cidrs(os.getenv("CROWDGPT_TRUSTED_PROXIES", "")),
     "MAX_SUBMISSIONS_PER_CLIENT_ROUND": _env_int("CROWDGPT_MAX_SUBMISSIONS_PER_CLIENT_ROUND", 0),
     "MAX_SUBMISSIONS_PER_SUBNET_ROUND": _env_int("CROWDGPT_MAX_SUBMISSIONS_PER_SUBNET_ROUND", 500),
     "MAX_LOCAL_STEPS": _env_int("CROWDGPT_MAX_LOCAL_STEPS", 200_000),
@@ -2774,17 +2767,11 @@ ready_pools: List[dict] = []
 pool_lock = threading.RLock()
 
 # ============ AUTH ============
-users_db = {"users": {}, "tokens": {}}
-users_lock = threading.Lock()
-PUB.resolver = lambda uid: (users_db["users"].get(uid) or {}).get("username")
+USERS = UserStore(USERS_DB_FILE, sessions_per_account=_env_int("CROWDGPT_SESSIONS_PER_ACCOUNT", 50))  # 0 = no cap
+PUB.resolver = lambda uid: (USERS.db["users"].get(uid) or {}).get("username")
 stats_lock = threading.Lock()
 
-# ── Per-IP auth rate limiting ──
-_register_attempts: Dict[str, list] = {}
-_login_attempts: Dict[str, list] = {}
-_reset_requests: Dict[str, list] = {}
-_reset_attempts: Dict[str, list] = {}
-_auth_rate_lock = threading.Lock()
+AUTH_LIMITS = AuthLimits()
 
 _reset_env = {
     "CROWDGPT_PUBLIC_URL": CROWDGPT_PUBLIC_URL,
@@ -2795,40 +2782,10 @@ _reset_env = {
     "CROWDGPT_SMTP_PASSWORD": CROWDGPT_SMTP_PASSWORD,
 }
 try:
-    _reset_mailer = ResetMailer.from_env(_reset_env)
+    RESET_MAIL = ResetMail(ResetMailer.from_env(_reset_env))
 except ValueError:
-    _reset_mailer = None
+    RESET_MAIL = None
     log.warning("Password recovery disabled: check CROWDGPT_PUBLIC_URL and CROWDGPT_SMTP_* settings")
-# Mail delivery must neither occupy the coordinator's request workers nor queue without bound.
-_reset_mail_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="crowd-reset-mail")
-_reset_mail_slots = threading.BoundedSemaphore(4)
-
-def _rate_limit_auth(ip: str, bucket: dict, max_per_window: int, window_s: int) -> bool:
-    """Sliding-window per-IP limiter. Returns True if the request is allowed."""
-    now = time.time()
-    with _auth_rate_lock:
-        arr = [t for t in bucket.get(ip, []) if now - t < window_s]
-        if len(arr) >= max_per_window:
-            bucket[ip] = arr
-            return False
-        arr.append(now)
-        bucket[ip] = arr
-        return True
-
-BAD_WORDS = ["fuck", "shit", "ass", "bitch", "dick", "cock", "pussy", "cunt", "bastard", "damn", "piss", "crap", "twat",
-    "nigger", "nigga", "faggot", "fag", "retard", "tranny", "whore", "slut", "rape", "pedo", "nazi", "hitler",
-    "porn", "xxx", "hentai", "admin", "administrator", "root", "system", "moderator", "mod", "staff", "official"]
-
-def load_users_db():
-    """Raises on an unreadable users.json: starting with an empty DB would overwrite every account on the next save."""
-    global users_db
-    if USERS_DB_FILE.exists():
-        with open(USERS_DB_FILE, 'r', encoding='utf-8') as f: users_db = json.load(f)
-        log.info(f"👥 Loaded {len(users_db['users'])} users from disk")
-        converted = _hash_stored_sessions(users_db)
-        if converted:
-            save_users_db()
-            log.info(f"🔒 Stored {converted} sessions as hashes")
 
 DAILY_KEEP_DAYS = 35
 
@@ -2836,7 +2793,7 @@ def _utc_day(ts: Optional[float] = None) -> str:
     return datetime.fromtimestamp(ts if ts is not None else time.time(), tz=timezone.utc).strftime("%Y-%m-%d")
 
 def _credit_daily(stats: dict, tokens: int, steps: int):
-    """Per-user per-UTC-day counters kept in users.json (stats["daily"]); call with users_lock held."""
+    """Per-user per-UTC-day counters kept in users.json (stats["daily"]); call with USERS.lock held."""
     d = stats.setdefault("daily", {})
     row = d.setdefault(_utc_day(), {"tokens": 0, "steps": 0, "submissions": 0})
     row["tokens"] = row.get("tokens", 0) + int(tokens); row["steps"] = row.get("steps", 0) + int(steps)
@@ -2844,105 +2801,6 @@ def _credit_daily(stats: dict, tokens: int, steps: int):
     if len(d) > DAILY_KEEP_DAYS:
         for k in sorted(d)[:len(d) - DAILY_KEEP_DAYS]: d.pop(k, None)
 
-def _write_json_atomic(path: Path, obj) -> None:
-    """Write to a temp file, fsync, then rename, so a crash mid-write never leaves a truncated file."""
-    tmp = path.with_suffix(path.suffix + '.tmp')
-    with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump(obj, f, indent=2); f.flush(); os.fsync(f.fileno())
-    os.replace(tmp, path)
-
-def save_users_db():
-    try: _write_json_atomic(USERS_DB_FILE, users_db)
-    except Exception as e: log.error(f"❌ save_users_db: {e}")
-
-# New hashes use OWASP's figure for PBKDF2-HMAC-SHA256. Accounts saved before the count was stored
-# used 100k and are rehashed at the current count on their next successful login.
-PBKDF2_ITERATIONS = 600000
-LEGACY_PBKDF2_ITERATIONS = 100000
-PASSWORD_MIN_LEN = 8
-_UNKNOWN_USER_SALT = secrets.token_hex(16)
-
-def hash_password(password: str, salt: str, iterations: int = LEGACY_PBKDF2_ITERATIONS) -> str:
-    return hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), salt.encode('utf-8'), iterations).hex()
-def generate_token() -> str: return secrets.token_urlsafe(32)
-
-# users.json keeps a SHA-256 of each session token, never the token itself, so a copy of the file
-# (a backup, a support dump) can't be used to sign in. Tokens are 256-bit random, so a plain hash is
-# enough. Old-style entries are converted by load_users_db().
-_SESSION_KEY = re.compile(r"[0-9a-f]{64}")
-SESSIONS_PER_ACCOUNT = _env_int("CROWDGPT_SESSIONS_PER_ACCOUNT", 50)   # 0 = no cap
-
-def _session_key(token: str) -> str:
-    return hashlib.sha256(token.encode("utf-8")).hexdigest()
-
-def _session_owner(token: str) -> Optional[str]:
-    return users_db["tokens"].get(_session_key(token)) if token else None
-
-def _add_session(token: str, user_uuid: str) -> None:
-    """Store a new session and drop the account's oldest ones past the cap. users_lock held.
-    users_db["tokens"] keeps insertion order (json keeps it too), so the first keys are the oldest."""
-    tokens = users_db["tokens"]
-    tokens[_session_key(token)] = user_uuid
-    if SESSIONS_PER_ACCOUNT > 0:
-        mine = [k for k, owner in tokens.items() if owner == user_uuid]
-        for k in mine[:max(0, len(mine) - SESSIONS_PER_ACCOUNT)]:
-            del tokens[k]
-
-def _hash_stored_sessions(db: dict) -> int:
-    """Replace tokens saved in clear by an older server with their hash. Returns how many changed."""
-    tokens = db.get("tokens") or {}
-    legacy = sum(1 for k in tokens if not _SESSION_KEY.fullmatch(k))
-    if legacy:
-        db["tokens"] = {(k if _SESSION_KEY.fullmatch(k) else _session_key(k)): owner for k, owner in tokens.items()}
-    return legacy
-def contains_bad_word(text: str) -> bool:
-    if not text: return False
-    lower = text.lower()
-    normalized = lower.translate(str.maketrans("013@$", "oieas"))
-    for word in BAD_WORDS:
-        if word in lower or word in normalized: return True
-    return any(c in text for c in ['\n', '\r', '\t'])
-
-def _is_user_banned(user_uuid: str) -> bool:
-    b = banned_users.get(user_uuid)
-    if not b: return False
-    exp = b.get("until", 0)
-    if exp and time.time() > exp:
-        banned_users.pop(user_uuid, None); return False
-    return True
-def _is_client_banned(client_key: str) -> bool:
-    if client_key not in banned_client_keys: return False
-    exp = banned_client_keys[client_key]
-    if exp and time.time() > exp:
-        banned_client_keys.pop(client_key, None); return False
-    return True
-
-def _session_token(request: Request) -> str:
-    auth_header = request.headers.get("authorization") or ""
-    return auth_header[7:].strip() if auth_header.startswith("Bearer ") else ""
-
-def get_current_user(request: Request) -> Optional[dict]:
-    token = _session_token(request)
-    if not token: return None
-    with users_lock:
-        user_uuid = _session_owner(token)
-        if not user_uuid: return None
-        if _is_user_banned(user_uuid): return None
-        return users_db["users"].get(user_uuid)
-
-def compute_trust_score(stats: dict) -> float:
-    contributions = stats.get("contributions", 0)
-    flags = stats.get("byzantine_flags", 0)
-    base = min(1.0, 0.5 + (contributions / 200.0))
-    penalty = min(0.5, flags * 0.1)
-    return round(max(0.0, base - penalty), 2)
-
-def compute_global_rank(user_uuid: str) -> int:
-    with users_lock:
-        sorted_users = sorted(users_db["users"].values(), key=lambda u: u["stats"].get("totalTokens", 0), reverse=True)
-        for i, u in enumerate(sorted_users):
-            if u["uuid"] == user_uuid: return i + 1
-    return 0
 def _infer_compute_cap(gpu_name: str, backend: str) -> str:
     """Fallback cc inference from GPU name when the client doesn't send
     X-Client-Compute-Cap. Client header (when present) is authoritative."""
@@ -3113,12 +2971,6 @@ def _pool_target_lr(pool: dict) -> float:
     return configured
 
 # ============ CLIENT IDENTITY ============
-def _peer_in_trusted(request: Request) -> bool:
-    peer = request.client.host if request.client else ""
-    try: a = ipaddress.ip_address(peer)
-    except Exception: return False
-    return any(a in n for n in HARDEN["TRUSTED_PROXY_NETS"])
-
 # ════════════════════════════════════════════════════════════════════
 # DROP-IN: country detection from Cloudflare CF-IPCountry
 # ════════════════════════════════════════════════════════════════════
@@ -3254,7 +3106,7 @@ def get_client_country(request: Request) -> Optional[str]:
     if raw:
         cc = raw.strip().upper()
         if len(cc) == 2 and cc != "XX":
-            if _peer_in_trusted(request):
+            if peer_in_trusted(request):
                 return cc
     return _lookup_country_by_ip(get_client_ip(request))
 
@@ -3311,20 +3163,6 @@ def stamp_client_country(request: Request) -> Optional[str]:
     except Exception:
         return None
 
-def get_client_ip(request: Request) -> str:
-    # Forwarding headers are only believed from a trusted proxy; anyone else could forge them.
-    nets = HARDEN["TRUSTED_PROXY_NETS"]
-    if _peer_in_trusted(request):
-        cf = request.headers.get("cf-connecting-ip")
-        if cf: return cf.strip()
-        fwd = request.headers.get("x-forwarded-for")
-        if fwd:
-            for hop in reversed([h.strip() for h in fwd.split(",") if h.strip()]):
-                try:
-                    if not any(ipaddress.ip_address(hop) in n for n in nets): return hop
-                except Exception: continue
-    return request.client.host if request.client else "unknown"
-
 # ============ v2.4: MULTI-DEVICE ============
 # A single account can run training on multiple devices. Each device sends a
 # stable X-Client-Device header (persisted client-side as device_id.json). The
@@ -3353,9 +3191,9 @@ def get_client_key(request: Request) -> str:
     auth_header = request.headers.get("authorization")
     if auth_header and auth_header.startswith("Bearer "):
         token = auth_header[7:].strip()
-        # Runs on the event loop (country middleware); one dict read is atomic, and taking users_lock
+        # Runs on the event loop (country middleware); one dict read is atomic, and taking USERS.lock
         # here would stall every request behind a users.json rewrite.
-        user_uuid = _session_owner(token)
+        user_uuid = USERS.session_owner(token)
         if user_uuid:
             dev = _sanitize_device_id(request.headers.get("X-Client-Device"))
             return f"user:{user_uuid}:dev:{dev}" if dev else f"user:{user_uuid}"
@@ -3364,9 +3202,9 @@ def get_client_key(request: Request) -> str:
 
 def _banned_reason(request: Request) -> Optional[str]:
     ck = get_client_key(request)
-    if _is_client_banned(ck): return f"client banned ({ck})"
+    if is_client_banned(ck): return f"client banned ({ck})"
     uid = _user_id_from_key(ck)
-    if uid and _is_user_banned(uid): return f"account suspended ({uid})"
+    if uid and is_user_banned(uid): return f"account suspended ({uid})"
     if is_blacklisted(get_client_ip(request)): return "subnet temporarily blacklisted"
     return None
 
@@ -3633,14 +3471,14 @@ def ban_subnet(ip: str, reason: str, hours: int = 24):
 def _flag_byzantine(client_key: str, client_ip: str, reason: str):
     PUB.event("flag", user=PUB.who(client_key), reason=reason)
     log.warning(f"🚩 BYZANTINE FLAG: {client_key} ({client_ip}) — {reason}")
-    with users_lock:
+    with USERS.lock:
         uid = _user_id_from_key(client_key)
-        if uid and uid in users_db["users"]:
-            u = users_db["users"][uid]
+        if uid and uid in USERS.db["users"]:
+            u = USERS.db["users"][uid]
             u["stats"]["byzantine_flags"] = u["stats"].get("byzantine_flags", 0) + 1
             u["stats"]["last_flag"] = datetime.now(timezone.utc).isoformat()
             u["stats"]["last_flag_reason"] = reason
-            save_users_db()
+            USERS.save()
     if client_ip and client_ip != "unknown":
         subnet = get_subnet(client_ip)
         byzantine_flag_counts[subnet] = byzantine_flag_counts.get(subnet, 0) + 1
@@ -3695,7 +3533,7 @@ def _flag_byzantine_from_delta(path: str, reason: str):
 # ============ DATASET STATE ============
 def save_dataset_state():
     try:
-        _write_json_atomic(DATASET_CACHE_FILE, {"datasetInfo": dataset_info, "dataPosition": data_position,
+        write_json_atomic(DATASET_CACHE_FILE, {"datasetInfo": dataset_info, "dataPosition": data_position,
                                                 "datasetStats": dataset_stats})
     except Exception as e: log.error(f"❌ save_dataset_state: {e}")
 
@@ -4461,8 +4299,8 @@ POWER_POOL_ID = "power_solo"
 def _is_power_client(client_key: str) -> bool:
     uid = _user_id_from_key(client_key)
     if not uid: return False
-    with users_lock:
-        u = users_db["users"].get(uid)
+    with USERS.lock:
+        u = USERS.db["users"].get(uid)
         return bool(u and u.get("power"))
 
 def _power_solo_start(client_key: str, pool: dict) -> dict:
@@ -4488,11 +4326,11 @@ def _run_power_solo_check(pool: dict) -> Optional[list]:
         survivors.append((ck, path))
         uid = _user_id_from_key(ck)
         if uid:
-            with users_lock:
-                u = users_db["users"].get(uid)
+            with USERS.lock:
+                u = USERS.db["users"].get(uid)
                 if u:
                     u["stats"]["contributions"] = u["stats"].get("contributions", 0) + 1
-                    save_users_db()
+                    USERS.save()
     if not survivors: return None
     log.info(f"⚡ Pool {pool_id}: power solo delta accepted (no cohort cross-check)")
     return [(p, 1.0) for _, p in survivors]
@@ -5423,11 +5261,11 @@ def _run_pool_cross_check(pool: dict) -> Optional[list]:
             nk = md.get("nodeKey", "")
             uid = _user_id_from_key(nk)
             if uid:
-                with users_lock:
-                    u = users_db["users"].get(uid)
+                with USERS.lock:
+                    u = USERS.db["users"].get(uid)
                     if u:
                         u["stats"]["contributions"] = u["stats"].get("contributions", 0) + 1
-                        save_users_db()
+                        USERS.save()
                 log.info(f"✅ trust credited to {nk} (pool {pool_id})")
         except Exception as e: log.error(f"credit failed for {kp}: {e}")
 
@@ -6402,15 +6240,15 @@ def update_and_save_status(push_hf: bool = True):
         if len(loss_history) >= 2 and loss_history[0] > 0 else 0.0)
     active_gpus = _active_client_count()
     total_tokens = global_stats["totalTokens"]
-    with users_lock:
-        total_participants = len(users_db["users"])
+    with USERS.lock:
+        total_participants = len(USERS.db["users"])
         users_list = [{"uuid": u["uuid"], "username": u["username"],
             "contributions": u["stats"].get("contributions", 0),
             "totalTokens": u["stats"].get("totalTokens", 0),
             "totalSteps": u["stats"].get("totalSteps", 0),
-            "trustScore": compute_trust_score(u["stats"]),
+            "trustScore": trust_score(u["stats"]),
             "byzantineFlags": u["stats"].get("byzantine_flags", 0),
-            "power": bool(u.get("power", False))} for u in users_db["users"].values()]
+            "power": bool(u.get("power", False))} for u in USERS.db["users"].values()]
     leaderboard_sorted = sorted(users_list, key=lambda x: x["totalTokens"], reverse=True)
     with pool_lock:
         mm_snapshot = {"poolSize": MATCHMAKING["POOL_SIZE"], "activePools": len(pools),
@@ -6514,8 +6352,8 @@ def emergency_save():
             try: _mm.flush()
             except Exception: pass
         save_global_state(); save_model_weights(); save_engram_weights()
-        with users_lock:
-            save_users_db()
+        with USERS.lock:
+            USERS.save()
         save_dataset_state()
     except Exception as e: log.error(f"emergency_save: {e}")
     try: update_and_save_status(push_hf=False)
@@ -6835,12 +6673,7 @@ def cleanup_loop():
 def _cleanup_tick():
     now = time.time(); now_ms = int(now * 1000)
     # prune auth rate-limit buckets so memory stays bounded
-    with _auth_rate_lock:
-        for bucket in (_register_attempts, _login_attempts, _reset_requests, _reset_attempts):
-            for k in list(bucket.keys()):
-                bucket[k] = [t for t in bucket[k] if now - t < 3600]
-                if not bucket[k]:
-                    del bucket[k]
+    AUTH_LIMITS.prune(now)
     for key in list(active_clients.keys()):
         if now - active_clients[key] > FL_CONFIG["IP_TIMEOUT_S"]: del active_clients[key]
     for key in list(_WAITERS.keys()):
@@ -6852,10 +6685,7 @@ def _cleanup_tick():
         if now - client_last_submit[k] > 24 * 3600: del client_last_submit[k]
     for sn in list(blacklisted_subnets.keys()):
         if now > blacklisted_subnets[sn]: del blacklisted_subnets[sn]
-    for k in list(banned_client_keys.keys()):
-        if banned_client_keys[k] and banned_client_keys[k] < now: del banned_client_keys[k]
-    for k, ban in list(banned_users.items()):
-        if ban.get("until") and ban["until"] < now: banned_users.pop(k, None)
+    expire_bans(now)
     task_timeout_ms = 72 * 60 * 60 * 1000
     expired_tasks = [tid for tid, meta in list(db["tasks"].items()) if now_ms - meta.get("createdAt", now_ms) > task_timeout_ms]
     _tbt = globals().get("tickets_by_task")
@@ -7578,7 +7408,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                 pool["deltas"][client_key] = final_delta_path
                 pool.setdefault("submitted_at", {})[client_key] = time.time()
                 _persist_submission(pool, client_key, final_delta_path, delta_metadata,
-                                    user_uuid=((get_current_user(request) or {}).get("uuid")))
+                                    user_uuid=((get_current_user(request, USERS) or {}).get("uuid")))
                 submitted_path = final_delta_path
                 final_delta_path = None
                 client_pool_map.pop(client_key, None)
@@ -7607,15 +7437,15 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                 lora_stats["total_submissions"] += 1
                 lora_stats["rank_distribution"][str(rank)] = lora_stats["rank_distribution"].get(str(rank), 0) + 1
                 lora_stats["last_update"] = datetime.now(timezone.utc).isoformat()
-            auth_user = get_current_user(request)
+            auth_user = get_current_user(request, USERS)
             if auth_user:
-                with users_lock:
-                    ur = users_db["users"].get(auth_user["uuid"])
+                with USERS.lock:
+                    ur = USERS.db["users"].get(auth_user["uuid"])
                     if ur:
                         ur["stats"]["totalTokens"] = ur["stats"].get("totalTokens", 0) + delta_metadata["tokensProcessed"]
                         ur["stats"]["totalSteps"] = ur["stats"].get("totalSteps", 0) + local_steps
                         _credit_daily(ur["stats"], delta_metadata["tokensProcessed"], local_steps)
-                        save_users_db()
+                        USERS.save()
             with _commit_lock:
                 # The crash-recovery record only; the display files (status.json,
                 # leaderboard.json, public log) are debounced by the status writer, so a
@@ -7786,12 +7616,12 @@ def _stream_f32_file(path, n_params: int, fmt: str, piece: int = 10_000_000):
 def _log_hardening_summary():
     log.info("🛡️ Hardening: proxies=%s | quota client/subnet=%s/%s | krum f=%s ram=%dMB | "
              "slots=%s | loss=%s | cross-check=%s" % (
-        [str(n) for n in HARDEN["TRUSTED_PROXY_NETS"]] or "NONE (headers ignored)",
+        [str(n) for n in TRUSTED_PROXY_NETS] or "NONE (headers ignored)",
         HARDEN["MAX_SUBMISSIONS_PER_CLIENT_ROUND"], HARDEN["MAX_SUBMISSIONS_PER_SUBNET_ROUND"],
         HARDEN["KRUM_F"], HARDEN["KRUM_RAM_BYTES"] // (1024 * 1024),
         HARDEN["MAX_CONCURRENT_UPLOADS"], HARDEN["LOSS_CHECK_MODE"],
         "ON" if CROSS_CHECK["ENABLED"] else "OFF"))
-    if not HARDEN["TRUSTED_PROXY_NETS"]: log.warning("⚠️ CROWDGPT_TRUSTED_PROXIES is empty: forwarding headers are ignored and every client is identified by its socket address.")
+    if not TRUSTED_PROXY_NETS: log.warning("⚠️ CROWDGPT_TRUSTED_PROXIES is empty: forwarding headers are ignored and every client is identified by its socket address.")
 def _log_cross_check_summary():
     if not CROSS_CHECK["ENABLED"]: log.info(f"🔍 Cross-check: DISABLED"); return
     log.info(f"🔍 Cross-check: ENABLED — pool={MATCHMAKING['POOL_SIZE']} (MANDATORY)")
@@ -9209,6 +9039,11 @@ limiter = Limiter(key_func=get_remote_address)
 app = FastAPI(title="CrowdGPT Continuous FL Coordinator", version=SERVER_VERSION)
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+# Services the routers reach with Depends (see auth/dependencies.py).
+app.state.users = USERS
+app.state.reset_mail = RESET_MAIL
+app.state.auth_limits = AUTH_LIMITS
+app.include_router(auth_router.router)
 @app.middleware("http")
 async def _measure_control_plane(request: Request, call_next):
     """Count control-plane bytes; bulk object PUTs are deliberately excluded."""
@@ -9349,8 +9184,8 @@ def admin_geo_debug(request: Request, secret: str = ""):
         "backend": _GEOIP_BACKEND or "disabled",
         "self": {
             "peer_ip":          peer,
-            "is_trusted":       _peer_in_trusted(request),
-            "trusted_nets":     [str(n) for n in HARDEN["TRUSTED_PROXY_NETS"]],
+            "is_trusted":       peer_in_trusted(request),
+            "trusted_nets":     [str(n) for n in TRUSTED_PROXY_NETS],
             "cf_ipcountry":     request.headers.get("cf-ipcountry"),
             "cf_connecting":    request.headers.get("cf-connecting-ip"),
             "resolved_ip":      get_client_ip(request),
@@ -9824,7 +9659,7 @@ def _init_upload(request: Request, data: dict, client_ip: str, client_key: str):
             "detail": "bf16 engram deltas are refused: update client.py (engramCodec=q4)",
             "requires": {"engramCodec": "q4"}})
     _check_upload_admission(total_bytes)
-    auth_user = get_current_user(request)
+    auth_user = get_current_user(request, USERS)
     upload_id = uuid.uuid4().hex
     up_dir = UPLOAD_DIR / upload_id
     up_dir.mkdir(parents=True, exist_ok=True)
@@ -9979,7 +9814,7 @@ def _upload_owner(up: Optional[dict]):
 def _caller_owns_upload(request: Request, owner_uuid: Optional[str], owner_key: Optional[str]) -> bool:
     """Same precedence as _finalize_upload: user_uuid wins over client_key; no owner recorded -> open."""
     if owner_uuid is not None:
-        cu = get_current_user(request)
+        cu = get_current_user(request, USERS)
         return bool(cu) and cu.get("uuid") == owner_uuid
     if owner_key:
         return get_client_key(request) == owner_key
@@ -9987,7 +9822,7 @@ def _caller_owns_upload(request: Request, owner_uuid: Optional[str], owner_key: 
 
 def _assert_upload_owner(up: dict, request: Request) -> None:
     if up.get("user_uuid") is not None:
-        cur_user = get_current_user(request)
+        cur_user = get_current_user(request, USERS)
         if not cur_user or cur_user["uuid"] != up["user_uuid"]: raise HTTPException(403, "Owner mismatch")
     elif up.get("client_key") and get_client_key(request) != up["client_key"]:
         raise HTTPException(403, "Owner mismatch")
@@ -10250,255 +10085,6 @@ def _finalize_upload(request: Request, data: dict, upload_id: str, slot_wait_s: 
                     del _active_uploads[upload_id]
                 else:
                     up2["status"] = "open"; up2["last_activity"] = time.time()
-
-# ============ AUTH ROUTES ============
-@app.post("/auth/register")
-async def register(request: Request):
-    client_ip = get_client_ip(request)
-    if not _rate_limit_auth(client_ip, _register_attempts, 3, 3600):
-        log.warning(f"🚫 Rate-limited registration from {client_ip}")
-        raise HTTPException(429, "Too many registrations from this IP; try again later")
-    try: data = await request.json()
-    except ClientDisconnect: raise HTTPException(499, "Client disconnected")
-    except Exception: raise HTTPException(400, "Invalid JSON")
-    # Password hashing and the users.json rewrite are slow; keep them off the event loop.
-    return await run_in_threadpool(_register_user, data)
-
-def _register_user(data: dict):
-    username = data.get("username", "").strip(); email = data.get("email", "").strip()
-    password = data.get("password", "")
-    if not username or not (3 <= len(username) <= 20): raise HTTPException(400, "Username 3-20 chars")
-    if not username.replace("_", "").replace("-", "").isalnum(): raise HTTPException(400, "Invalid chars")
-    if contains_bad_word(username): raise HTTPException(400, "Prohibited words")
-    if not email or "@" not in email: raise HTTPException(400, "Invalid email")
-    if not password or len(password) < PASSWORD_MIN_LEN: raise HTTPException(400, "Password too short")
-    salt = secrets.token_hex(16); password_hash = hash_password(password, salt, PBKDF2_ITERATIONS)
-    with users_lock:
-        for u in users_db["users"].values():
-            if u["username_lower"] == username.lower():
-                if _is_user_banned(u["uuid"]): raise HTTPException(403, "Username belongs to a suspended account")
-                raise HTTPException(400, "Username taken")
-            if u.get("email", "").lower() == email.lower(): raise HTTPException(400, "Email registered")
-        user_uuid = str(uuid.uuid4()); token = generate_token()
-        users_db["users"][user_uuid] = {
-            "uuid": user_uuid, "username": username, "username_lower": username.lower(),
-            "email": email, "password_hash": password_hash, "salt": salt,
-            "pbkdf2_iterations": PBKDF2_ITERATIONS,
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            "stats": {"contributions": 0, "totalTokens": 0, "totalSteps": 0, "byzantine_flags": 0}}
-        _add_session(token, user_uuid)
-        save_users_db()
-        log.info(f"✅ Registered {username}")
-    return {"token": token, "uuid": user_uuid, "username": username}
-
-@app.post("/auth/login")
-async def auth_login(request: Request):
-    client_ip = get_client_ip(request)
-    if not _rate_limit_auth(client_ip, _login_attempts, 20, 600):
-        log.warning(f"🚫 Rate-limited login from {client_ip}")
-        raise HTTPException(429, "Too many login attempts; try again later")
-    try: data = await request.json()
-    except ClientDisconnect: raise HTTPException(499, "Client disconnected")
-    except Exception: raise HTTPException(400, "Invalid JSON")
-    return await run_in_threadpool(_login_user, data)
-
-def _login_user(data: dict):
-    username = data.get("username", "").strip(); password = data.get("password", "")
-    with users_lock:
-        user = next((u for u in users_db["users"].values() if u["username_lower"] == username.lower()), None)
-        if user:
-            user_uuid = user["uuid"]
-            salt, password_hash = user["salt"], user["password_hash"]
-            iterations = user.get("pbkdf2_iterations", LEGACY_PBKDF2_ITERATIONS)
-    if not user:
-        # Same work as a real check, so the reply time doesn't tell which names exist.
-        hash_password(password, _UNKNOWN_USER_SALT, PBKDF2_ITERATIONS)
-        raise HTTPException(401, "Invalid credentials")
-    if not secrets.compare_digest(hash_password(password, salt, iterations), password_hash):
-        raise HTTPException(401, "Invalid credentials")
-    upgraded = hash_password(password, salt, PBKDF2_ITERATIONS) if iterations < PBKDF2_ITERATIONS else None
-    with users_lock:
-        # A reset may have changed the credentials while PBKDF2 ran outside the lock.
-        user = users_db["users"].get(user_uuid)
-        if not user or (user["salt"], user["password_hash"]) != (salt, password_hash):
-            raise HTTPException(401, "Invalid credentials")
-        # Checked after the password, so only the owner learns the account is suspended.
-        if _is_user_banned(user_uuid): raise HTTPException(403, "Account suspended")
-        if upgraded:
-            user["password_hash"], user["pbkdf2_iterations"] = upgraded, PBKDF2_ITERATIONS
-        token = generate_token(); _add_session(token, user_uuid); save_users_db()
-        log.info(f"✅ Login {username}")
-    return {"token": token, "uuid": user_uuid, "username": user["username"]}
-
-
-def _save_recovery_change(user_uuid, user, *, tokens=None):
-    """Commit the updated credentials and sessions together, with users_lock held."""
-    global users_db
-    updated = {**users_db, "users": {**users_db["users"], user_uuid: user}}
-    if tokens is not None:
-        updated["tokens"] = tokens
-    _write_json_atomic(USERS_DB_FILE, updated)
-    users_db = updated
-
-
-def _live_reset(user):
-    reset = user.get("password_reset")
-    return reset if reset and reset["expires_at"] > time.time() else None
-
-
-def _deliver_reset_link(mailer, email):
-    with users_lock:
-        matches = [(uid, user) for uid, user in users_db["users"].items()
-                   if str(user.get("email", "")).lower() == email]
-        if len(matches) != 1:
-            return
-        uid, user = matches[0]
-        if _is_user_banned(uid) or _live_reset(user):
-            return
-        recipient = mailbox(user.get("email"))
-        if recipient is None:
-            return
-        token = generate_token()
-        reset = {"digest": hashlib.sha256(token.encode("ascii")).hexdigest(),
-                 "expires_at": time.time() + RESET_SECONDS}
-        _save_recovery_change(uid, {**user, "password_reset": reset})
-    try:
-        mailer.send(recipient, token)
-    except (OSError, ValueError) as exc:
-        # SMTP exceptions may contain the destination address. Log only the error type.
-        log.warning("Password reset mail failed (%s)", type(exc).__name__)
-        with users_lock:
-            current = users_db["users"].get(uid)
-            if current and current.get("password_reset") == reset:
-                updated = dict(current)
-                del updated["password_reset"]
-                _save_recovery_change(uid, updated)
-
-
-def _finish_reset_mail(future):
-    _reset_mail_slots.release()
-    if not future.cancelled() and (error := future.exception()) is not None:
-        log.error("Password reset job failed (%s)", type(error).__name__)
-
-
-async def _read_recovery_json(request: Request):
-    content_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
-    if content_type != "application/json":
-        raise HTTPException(415, "Expected application/json")
-    body = bytearray()
-    try:
-        async for chunk in request.stream():
-            if len(body) + len(chunk) > 4096:
-                raise HTTPException(413, "Request body too large")
-            body.extend(chunk)
-    except ClientDisconnect:
-        raise HTTPException(499, "Client disconnected") from None
-    try:
-        data = json.loads(body)
-    except (ValueError, RecursionError):
-        raise HTTPException(400, "Invalid JSON") from None
-    if not isinstance(data, dict):
-        raise HTTPException(400, "Expected a JSON object")
-    return data
-
-
-@app.get(RESET_PATH, response_class=HTMLResponse)
-def auth_recovery_page():
-    return recovery_page(True, mail_enabled=_reset_mailer is not None, min_length=PASSWORD_MIN_LEN)
-
-
-@app.post("/auth/forgot-password", status_code=202)
-async def auth_forgot_password(request: Request):
-    if _reset_mailer is None:
-        raise HTTPException(503, "Password recovery is unavailable")
-    if not _rate_limit_auth(get_client_ip(request), _reset_requests, 5, 3600):
-        raise HTTPException(429, "Too many recovery requests; try again later")
-    data = await _read_recovery_json(request)
-    email = data.get("email")
-    if not isinstance(email, str) or mailbox(email.strip()) is None:
-        raise HTTPException(400, "Invalid email address")
-    # Queue the same work before any account lookup, so mail and disk I/O do not affect the response.
-    if not _reset_mail_slots.acquire(blocking=False):
-        raise HTTPException(503, "Password recovery is busy; try again shortly")
-    try:
-        future = _reset_mail_executor.submit(_deliver_reset_link, _reset_mailer, email.strip().lower())
-    except RuntimeError:
-        _reset_mail_slots.release()
-        raise HTTPException(503, "Password recovery is unavailable") from None
-    future.add_done_callback(_finish_reset_mail)
-    return {"status": "accepted"}
-
-
-def _confirm_password_reset(token, password):
-    digest = hashlib.sha256(token.encode("ascii")).hexdigest()
-    now = time.time()
-    with users_lock:
-        uid = next((uid for uid, user in users_db["users"].items()
-                    if (reset := user.get("password_reset")) and reset["expires_at"] > now
-                    and secrets.compare_digest(reset["digest"], digest)), None)
-        if uid is None or _is_user_banned(uid):
-            raise HTTPException(400, "Invalid or expired reset link")
-    salt = secrets.token_hex(16)
-    try:
-        password_hash = hash_password(password, salt, PBKDF2_ITERATIONS)
-    except UnicodeEncodeError:
-        raise HTTPException(400, "Invalid password") from None
-    with users_lock:
-        user = users_db["users"].get(uid)
-        reset = _live_reset(user) if user else None
-        if not reset or not secrets.compare_digest(reset["digest"], digest) or _is_user_banned(uid):
-            raise HTTPException(400, "Invalid or expired reset link")
-        updated = {**user, "salt": salt, "password_hash": password_hash, "pbkdf2_iterations": PBKDF2_ITERATIONS}
-        del updated["password_reset"]
-        tokens = {value: owner for value, owner in users_db["tokens"].items() if owner != uid}
-        try:
-            _save_recovery_change(uid, updated, tokens=tokens)
-        except OSError:
-            log.error("Could not save password reset")
-            raise HTTPException(503, "Could not save new password; try again") from None
-    return {"status": "reset"}
-
-
-@app.post(RESET_PATH)
-async def auth_reset_password(request: Request):
-    if not _rate_limit_auth(get_client_ip(request), _reset_attempts, 10, 900):
-        raise HTTPException(429, "Too many recovery attempts; try again later")
-    data = await _read_recovery_json(request)
-    token, password = data.get("token"), data.get("password")
-    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
-        raise HTTPException(400, "Invalid or expired reset link")
-    if not isinstance(password, str) or not PASSWORD_MIN_LEN <= len(password) <= 128:
-        raise HTTPException(400, f"Password must be {PASSWORD_MIN_LEN}-128 characters")
-    return await run_in_threadpool(_confirm_password_reset, token, password)
-
-@app.get("/auth/me")
-def auth_me(request: Request):
-    user = get_current_user(request)
-    if not user: raise HTTPException(401, "Invalid or expired token")
-    return {"uuid": user["uuid"], "username": user["username"], "email": user.get("email"),
-            "stats": user["stats"], "trustScore": compute_trust_score(user["stats"]),
-            "globalRank": compute_global_rank(user["uuid"])}
-
-@app.post("/auth/logout")
-async def auth_logout(request: Request):
-    """End this session, or with {"others": true} every other session of the account (the console
-    sends both)."""
-    data = await _read_recovery_json(request)
-    return await run_in_threadpool(_end_sessions, _session_token(request), data.get("others") is True)
-
-def _end_sessions(token: str, others: bool):
-    with users_lock:
-        key = _session_key(token) if token else ""
-        uid = users_db["tokens"].get(key)
-        if not uid or uid not in users_db["users"]: raise HTTPException(401, "Invalid or expired token")
-        tokens = {k: owner for k, owner in users_db["tokens"].items()
-                  if (k == key or owner != uid if others else k != key)}
-        ended = len(users_db["tokens"]) - len(tokens)
-        try: _save_recovery_change(uid, users_db["users"][uid], tokens=tokens)
-        except OSError:
-            log.error("Could not end sessions")
-            raise HTTPException(503, "Could not log out; try again") from None
-    return {"status": "ok", "ended": ended}
 
 # ============ ADMIN ROUTES ============
 @app.get("/audit")
@@ -10798,17 +10384,17 @@ def admin_clear_byzantine(request: Request = None, secret: str = "", client_key:
     if client_key:
         uid = _user_id_from_key(client_key)
         if uid:
-            with users_lock:
-                if uid in users_db["users"]:
-                    users_db["users"][uid]["stats"]["byzantine_flags"] = 0
-                    save_users_db()
+            with USERS.lock:
+                if uid in USERS.db["users"]:
+                    USERS.db["users"][uid]["stats"]["byzantine_flags"] = 0
+                    USERS.save()
             try: update_and_save_status(push_hf=False)
             except Exception as e: log.error(f"status refresh after clear: {e}")
             return {"status": "cleared", "client": client_key}
     else:
-        with users_lock:
-            for u in users_db["users"].values(): u["stats"]["byzantine_flags"] = 0
-            save_users_db()
+        with USERS.lock:
+            for u in USERS.db["users"].values(): u["stats"]["byzantine_flags"] = 0
+            USERS.save()
         byzantine_flag_counts.clear()
         try: update_and_save_status(push_hf=False)
         except Exception as e: log.error(f"status refresh after clear: {e}")
@@ -10821,20 +10407,20 @@ def admin_set_user_stats(request: Request = None, secret: str = "", user_id: str
     total_tokens: Optional[int] = None, total_steps: Optional[int] = None):
     if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
     if not user_id: raise HTTPException(400, "user_id required")
-    with users_lock:
-        u = users_db["users"].get(user_id)
+    with USERS.lock:
+        u = USERS.db["users"].get(user_id)
         if not u: raise HTTPException(404, "User not found")
         s = u.setdefault("stats", {})
         if contributions is not None: s["contributions"] = max(0, int(contributions))
         if byzantine_flags is not None: s["byzantine_flags"] = max(0, int(byzantine_flags))
         if total_tokens is not None: s["totalTokens"] = max(0, int(total_tokens))
         if total_steps is not None: s["totalSteps"] = max(0, int(total_steps))
-        save_users_db()
+        USERS.save()
     try: update_and_save_status(push_hf=False)
     except Exception as e: log.error(f"status refresh after set_user_stats: {e}")
     return {"user_id": user_id, "username": u["username"],
         "stats": {k: s.get(k, 0) for k in ("contributions","byzantine_flags","totalTokens","totalSteps")},
-        "trustScore": compute_trust_score(s)}
+        "trustScore": trust_score(s)}
 
 @app.api_route("/api/admin/password_reset", methods=["GET", "POST"])
 def admin_password_reset(request: Request = None, secret: str = "", email: str = "", username: str = ""):
@@ -10845,19 +10431,19 @@ def admin_password_reset(request: Request = None, secret: str = "", email: str =
     want_email = email.strip().lower()
     if not want_user and not want_email:
         raise HTTPException(400, "username or email required")
-    with users_lock:
-        matches = [(uid, user) for uid, user in users_db["users"].items()
+    with USERS.lock:
+        matches = [(uid, user) for uid, user in USERS.db["users"].items()
                    if (want_user and str(user.get("username", "")).lower() == want_user)
                    or (want_email and str(user.get("email", "")).lower() == want_email)]
         if not matches: raise HTTPException(404, "Account not found")
         if len(matches) > 1: raise HTTPException(409, "More than one account matches")
         uid, user = matches[0]
-        if _is_user_banned(uid): raise HTTPException(403, "Account suspended")
+        if is_user_banned(uid): raise HTTPException(403, "Account suspended")
         token = generate_token()
         reset = {"digest": hashlib.sha256(token.encode("ascii")).hexdigest(),
                  "expires_at": time.time() + RESET_SECONDS}
         try:
-            _save_recovery_change(uid, {**user, "password_reset": reset})
+            USERS.replace_user(uid, {**user, "password_reset": reset})
         except OSError:
             log.error("Could not save admin password reset link")
             raise HTTPException(503, "Could not save the reset link; try again") from None
@@ -10960,7 +10546,7 @@ def admin_reset_run(request: Request = None, secret: str = "", dataset: int = 1,
         update_and_save_status(push_hf=False)
     log.warning(f"🔁 admin reset_run: {cleared} push={bool(push)}")
     return {"ok": True, "cleared": cleared, "globalStep": global_step, "pushedToHuggingFace": bool(push),
-            "usersPreserved": len(users_db.get("users", {}))}
+            "usersPreserved": len(USERS.db.get("users", {}))}
 
 @app.post("/api/admin/force_round_end")
 def admin_force_round_end(request: Request = None, secret: str = "", minutes: float = 0):
@@ -11102,9 +10688,9 @@ def _pool_verified_tokens(pool_result: dict) -> int:
     return min(per_peer, fallback_cap) if per_peer > 0 else 0
 
 def _find_user_uuid(user_id: str = "", username: str = "") -> Optional[str]:
-    if user_id and user_id in users_db["users"]: return user_id
+    if user_id and user_id in USERS.db["users"]: return user_id
     if username:
-        for u in users_db["users"].values():
+        for u in USERS.db["users"].values():
             if u.get("username_lower") == username.lower(): return u["uuid"]
     return None
 
@@ -11115,16 +10701,16 @@ def admin_power_user(request: Request = None, secret: str = "", user_id: str = "
     Identify the account by user_id (uuid) or username."""
     if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
     if not user_id and not username: raise HTTPException(400, "user_id or username required")
-    with users_lock:
+    with USERS.lock:
         uid = _find_user_uuid(user_id, username)
         if not uid: raise HTTPException(404, "User not found")
-        u = users_db["users"][uid]
+        u = USERS.db["users"][uid]
         if enabled:
             u["power"] = True; u["power_since"] = datetime.now(timezone.utc).isoformat()
             if note: u["power_note"] = note[:200]
         else:
             u.pop("power", None); u.pop("power_since", None); u.pop("power_note", None)
-        save_users_db()
+        USERS.save()
         name = u["username"]
     log.warning(f"⚡ Admin {'granted' if enabled else 'removed'} power user: {name} ({uid})")
     try: update_and_save_status(push_hf=False)       # refresh leaderboard.json so the shield shows up
@@ -11134,9 +10720,9 @@ def admin_power_user(request: Request = None, secret: str = "", user_id: str = "
 @app.get("/api/admin/power_users")
 def admin_list_power_users(request: Request = None, secret: str = ""):
     if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
-    with users_lock:
+    with USERS.lock:
         out = [{"user_id": u["uuid"], "username": u["username"], "since": u.get("power_since"),
-                "note": u.get("power_note", "")} for u in users_db["users"].values() if u.get("power")]
+                "note": u.get("power_note", "")} for u in USERS.db["users"].values() if u.get("power")]
     return {"count": len(out), "soloWeight": POWER["SOLO_WEIGHT"], "soloEnabled": POWER["SOLO_ENABLED"], "joinAnyPool": POWER["JOIN_ANY_POOL"], "powerUsers": out}
 
 @app.post("/api/admin/ban_user")
@@ -11146,8 +10732,8 @@ def admin_ban_user(request: Request = None, secret: str = "", user_id: str = "",
     if not user_id: raise HTTPException(400, "user_id required")
     until = time.time() + hours * 3600 if hours > 0 else 0.0
     purged = 0
-    with users_lock:
-        user = users_db["users"].get(user_id)
+    with USERS.lock:
+        user = USERS.db["users"].get(user_id)
         if not user: raise HTTPException(404, "User not found")
         # Tasks never record the requester's IP; the country tracker keeps the last one seen.
         with user_countries_lock:
@@ -11156,12 +10742,12 @@ def admin_ban_user(request: Request = None, secret: str = "", user_id: str = "",
         banned_users[user_id] = {"username": user["username"], "reason": reason,
             "bannedAt": time.time(), "until": until, "ips": list(ips)}
         banned_client_keys[f"user:{user_id}"] = until
-        for token, owner in list(users_db["tokens"].items()):
+        for token, owner in list(USERS.db["tokens"].items()):
             if owner == user_id:
-                del users_db["tokens"][token]
+                del USERS.db["tokens"][token]
         if ban_ip:
             for ip in ips: ban_subnet(ip, f"user {user['username']} banned", hours or 24)
-        save_users_db()
+        USERS.save()
     if purge_pending:
         with shard_lock:
             kept = []
@@ -11200,7 +10786,7 @@ def admin_ban_user(request: Request = None, secret: str = "", user_id: str = "",
 def admin_unban_user(request: Request = None, secret: str = "", user_id: str = ""):
     if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
     if not user_id: raise HTTPException(400, "user_id required")
-    with users_lock:
+    with USERS.lock:
         had = banned_users.pop(user_id, None)
         banned_client_keys.pop(f"user:{user_id}", None)
     if had: PUB.event("admin_unban", user=PUB.who(user_id))
@@ -11270,9 +10856,9 @@ def get_stats(request: Request):
     loss_history = global_stats["lossHistory"]
     training_loss_change = (round(((loss_history[-1] - loss_history[0]) / loss_history[0]) * 100, 1)
         if len(loss_history) >= 2 and loss_history[0] > 0 else 0.0)
-    with users_lock: total_users = len(users_db["users"])
+    with USERS.lock: total_users = len(USERS.db["users"])
     active_gpus = _active_client_count()
-    auth_user = get_current_user(request)
+    auth_user = get_current_user(request, USERS)
     your_contribution = 0.0
     if auth_user:
         total_tokens = global_stats["totalTokens"]
@@ -11341,7 +10927,7 @@ def list_proposals(limit: int = 100):
 async def create_proposal(request: Request):
     if ORCH is None: raise HTTPException(404, "Orchestrator state disabled")
     body = await request.json()
-    actor = (get_current_user(request) or {}).get("uuid") or get_client_key(request)
+    actor = (get_current_user(request, USERS) or {}).get("uuid") or get_client_key(request)
     try:
         return ORCH.proposals.create(body.get("title", ""), body.get("body", ""), actor)
     except ValueError as exc:
@@ -11350,7 +10936,7 @@ async def create_proposal(request: Request):
 @app.post("/api/proposals/{proposal_id}/vote")
 def vote_proposal(proposal_id: str, request: Request):
     if ORCH is None: raise HTTPException(404, "Orchestrator state disabled")
-    actor = (get_current_user(request) or {}).get("uuid") or get_client_key(request)
+    actor = (get_current_user(request, USERS) or {}).get("uuid") or get_client_key(request)
     try:
         return ORCH.proposals.vote_with_ledger(proposal_id, actor)
     except KeyError:
@@ -11367,15 +10953,15 @@ def get_verified_leaderboard(limit: int = 100):
 
 @app.get("/api/leaderboard/reported")
 def get_reported_leaderboard():
-    with users_lock:
+    with USERS.lock:
         entries = [{"uuid": u["uuid"], "username": u["username"],
                     "contributions": u["stats"].get("contributions", 0),
                     "totalTokens": u["stats"].get("totalTokens", 0),
                     "totalSteps": u["stats"].get("totalSteps", 0),
-                    "trustScore": compute_trust_score(u["stats"]),
+                    "trustScore": trust_score(u["stats"]),
                     "byzantineFlags": u["stats"].get("byzantine_flags", 0),
                     "power": bool(u.get("power", False))}
-                   for u in users_db["users"].values()]
+                   for u in USERS.db["users"].values()]
     entries.sort(key=lambda x: x["totalTokens"], reverse=True)
     if ORCH is None:
         return {"source": "reported", "entries": entries}
@@ -11388,14 +10974,14 @@ def get_leaderboard():
         try:
             with open(lb_file, 'r', encoding='utf-8') as f: return json.load(f)
         except Exception: pass
-    with users_lock:
+    with USERS.lock:
         users_list = [{"uuid": u["uuid"], "username": u["username"],
             "contributions": u["stats"].get("contributions", 0),
             "totalTokens": u["stats"].get("totalTokens", 0),
             "totalSteps": u["stats"].get("totalSteps", 0),
-            "trustScore": compute_trust_score(u["stats"]),
+            "trustScore": trust_score(u["stats"]),
             "byzantineFlags": u["stats"].get("byzantine_flags", 0),
-            "power": bool(u.get("power", False))} for u in users_db["users"].values()]
+            "power": bool(u.get("power", False))} for u in USERS.db["users"].values()]
     return sorted(users_list, key=lambda x: x["totalTokens"], reverse=True)
 
 @app.get("/api/leaderboard/daily")
@@ -11409,8 +10995,8 @@ def get_daily_leaderboard(date: str = "", days: int = 1, limit: int = 100):
     days = max(1, min(int(days), 30)); limit = max(1, min(int(limit), 1000))
     keys = [(end - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(days)]
     rows = []
-    with users_lock:
-        for u in users_db["users"].values():
+    with USERS.lock:
+        for u in USERS.db["users"].values():
             d = (u.get("stats") or {}).get("daily") or {}
             t = st = sub = 0
             for k in keys:
@@ -11418,7 +11004,7 @@ def get_daily_leaderboard(date: str = "", days: int = 1, limit: int = 100):
                 if r: t += r.get("tokens", 0); st += r.get("steps", 0); sub += r.get("submissions", 0)
             if t > 0:
                 rows.append({"uuid": u["uuid"], "username": u["username"], "tokens": t, "steps": st,
-                             "submissions": sub, "trustScore": compute_trust_score(u["stats"]),
+                             "submissions": sub, "trustScore": trust_score(u["stats"]),
                              "byzantineFlags": u["stats"].get("byzantine_flags", 0), "power": bool(u.get("power", False))})
     rows.sort(key=lambda r: r["tokens"], reverse=True)
     total = sum(r["tokens"] for r in rows)
@@ -11545,7 +11131,7 @@ async def startup():
     # Set here because the limiter only exists inside the running event loop.
     anyio.to_thread.current_default_thread_limiter().total_tokens = int(os.environ.get("CROWDGPT_REQUEST_THREADS", "24"))
     log.info(f"🔧 Request thread pool: {anyio.to_thread.current_default_thread_limiter().total_tokens}")
-    load_dataset_state(); load_users_db(); load_global_state(); _load_loss_state()
+    load_dataset_state(); USERS.load(); load_global_state(); _load_loss_state()
     initialize_model()
     weights_ok = load_model_weights()
     engram_ok = load_engram_weights()
@@ -11628,7 +11214,7 @@ async def startup():
     log.info(f"🔄 Initialized round {round_state['current_round']}")
     _log_hardening_summary()
     _log_cross_check_summary()
-    PUB.event("server_start", step=global_step, round=round_state["current_round"], users=len(users_db["users"]),
+    PUB.event("server_start", step=global_step, round=round_state["current_round"], users=len(USERS.db["users"]),
               requeuedPools=requeued)
     log.info("=" * 60)
     if requeued:

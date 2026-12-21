@@ -9,15 +9,14 @@ Run:  python3 -m unittest discover -s tests -v
 """
 import ast
 import gc
-import hashlib
 import json
 import logging
 import os
-import re
 import tempfile
 import threading
 import time
 import unittest
+from types import SimpleNamespace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -79,37 +78,6 @@ class ExitHookTest(unittest.TestCase):
         self.assertEqual(calls, [("unregister", save), "save"])
 
 
-class UsersDbTest(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.path = Path(self.tmp.name) / "users.json"
-        self.ns = _load(
-            ("_write_json_atomic", "save_users_db", "load_users_db", "_hash_stored_sessions", "_session_key"),
-            {"json": json, "os": os, "Path": Path, "log": logging.getLogger("test"), "hashlib": hashlib,
-             "_SESSION_KEY": re.compile(r"[0-9a-f]{64}"),
-             "USERS_DB_FILE": self.path, "users_db": {"users": {}, "tokens": {}}},
-        )
-
-    def tearDown(self):
-        self.tmp.cleanup()
-
-    def test_save_then_load_round_trips_without_temp_file(self):
-        self.ns["users_db"] = {"users": {"u1": {"name": "a"}}, "tokens": {}}
-        self.ns["save_users_db"]()
-        self.assertFalse(self.path.with_suffix(".json.tmp").exists())
-        self.ns["users_db"] = {}
-        self.ns["load_users_db"]()
-        self.assertEqual(self.ns["users_db"]["users"], {"u1": {"name": "a"}})
-
-    def test_unreadable_file_raises_instead_of_starting_empty(self):
-        self.path.write_text('{"users": {"u1"', encoding="utf-8")
-        self.ns["users_db"] = {"users": {"keep": {}}, "tokens": {}}
-        with self.assertRaises(json.JSONDecodeError):
-            self.ns["load_users_db"]()
-        self.assertEqual(self.ns["users_db"]["users"], {"keep": {}})
-        self.assertEqual(self.path.read_text(encoding="utf-8"), '{"users": {"u1"')
-
-
 class _VanishingFile:
     def stat(self):
         raise FileNotFoundError("removed by aggregation")
@@ -125,14 +93,14 @@ class _DeltaDir:
 
 class CleanupTest(unittest.TestCase):
     def _ns(self):
+        self.expired = []
         noop = lambda *a, **k: None  # noqa: E731
         return _load(("cleanup_loop", "_cleanup_tick"), {
             "time": time, "_trim_heap": noop, "gc": type("G", (), {"collect": staticmethod(noop)}),
-            "log": logging.getLogger("test"), "_auth_rate_lock": threading.Lock(),
-            "_register_attempts": {}, "_login_attempts": {}, "_reset_requests": {}, "_reset_attempts": {},
+            "log": logging.getLogger("test"), "AUTH_LIMITS": SimpleNamespace(prune=lambda now: None),
             "active_clients": {}, "_WAITERS": {},
             "client_hardware": {}, "client_last_submit": {}, "blacklisted_subnets": {},
-            "banned_client_keys": {}, "banned_users": {"old": {"until": 1.0}, "live": {"until": None}},
+            "expire_bans": lambda now: self.expired.append(now),
             "db": {"tasks": {}, "shardMeta": {}, "pendingSubmissions": {}},
             "FL_CONFIG": {"IP_TIMEOUT_S": 60, "SHARD_TIMEOUT_S": 60, "CLEANUP_INTERVAL_S": 0},
             "DELTA_TEMP_DIR": _DeltaDir(), "_cleanup_expired_uploads": noop,
@@ -144,7 +112,7 @@ class CleanupTest(unittest.TestCase):
     def test_tick_survives_delta_file_vanishing_and_expires_bans(self):
         ns = self._ns()
         ns["_cleanup_tick"]()
-        self.assertEqual(set(ns["banned_users"]), {"live"})
+        self.assertEqual(len(self.expired), 1)
 
     def test_loop_keeps_running_after_a_failed_tick(self):
         ns = self._ns()

@@ -1,30 +1,38 @@
 """Slow work and threading locks must stay off the event loop, or one upload stalls every client."""
 
 import ast
-import hashlib
-import secrets
 import threading
 import unittest
+from unittest import mock
 from pathlib import Path
+from types import SimpleNamespace
 
-from server_source import SERVER_PY as SERVER
+from fastapi import HTTPException
+
+from crowdgpt_server.auth import service
+from crowdgpt_server.auth.store import hash_password
+
+from server_source import PACKAGE_DIR, SERVER_PY as SERVER
 TREE = ast.parse(SERVER.read_text(encoding="utf-8"))
-THREAD_LOCKS = {"pool_lock", "uploads_lock", "users_lock", "shard_lock", "stats_lock"}
+# Modules with route handlers. Each one is held to the same rules as server.py.
+HANDLER_TREES = [TREE, ast.parse((PACKAGE_DIR / "auth" / "router.py").read_text(encoding="utf-8"))]
+THREAD_LOCKS = {"pool_lock", "uploads_lock", "USERS.lock", "users.lock", "shard_lock", "stats_lock"}
 # submit_chunk only updates byte counters under uploads_lock, and no holder of that lock does large IO.
 # startup runs once before the server accepts requests.
 ALLOWED = {"submit_chunk": {"uploads_lock"}, "startup": THREAD_LOCKS}
 
 
 def _function(name):
-    for node in TREE.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
-            return node
-    raise AssertionError(f"{name} not found in server.py")
+    for tree in HANDLER_TREES:
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
+                return node
+    raise AssertionError(f"{name} not found in server.py or a router")
 
 
 def _locks_taken(node):
-    return {item.context_expr.id for w in ast.walk(node) if isinstance(w, ast.With)
-            for item in w.items if isinstance(item.context_expr, ast.Name)} & THREAD_LOCKS
+    return {ast.unparse(item.context_expr) for w in ast.walk(node) if isinstance(w, ast.With)
+            for item in w.items} & THREAD_LOCKS
 
 
 def _calls(node, name):
@@ -42,15 +50,9 @@ def _load(names, ns):
     return ns
 
 
-class _HTTPException(Exception):
-    def __init__(self, status_code, detail=None):
-        super().__init__(status_code, detail)
-        self.status_code = status_code
-
-
 class AsyncHandlerTest(unittest.TestCase):
     def test_no_threading_lock_inside_async_handlers(self):
-        for node in TREE.body:
+        for node in (n for tree in HANDLER_TREES for n in tree.body):
             if isinstance(node, ast.AsyncFunctionDef):
                 self.assertEqual(_locks_taken(node) - ALLOWED.get(node.name, set()), set(), node.name)
 
@@ -109,26 +111,22 @@ class LoginTest(unittest.TestCase):
     def setUp(self):
         salt = "ab" * 8
         self.saves = []
-        self.ns = _load(("hash_password", "_login_user"), {
-            "hashlib": hashlib, "secrets": secrets, "HTTPException": _HTTPException,
-            "LEGACY_PBKDF2_ITERATIONS": 100000, "PBKDF2_ITERATIONS": 600000, "_UNKNOWN_USER_SALT": "cd" * 8,
-            "users_lock": threading.Lock(), "_is_user_banned": lambda uid: False,
-            "generate_token": lambda: "tok", "save_users_db": lambda: self.saves.append(1),
-            "_add_session": lambda token, uid: self.ns["users_db"]["tokens"].__setitem__(token, uid),
-            "log": type("L", (), {"info": staticmethod(lambda *a: None)})})
-        self.ns["users_db"] = {"tokens": {}, "users": {"u1": {
-            "uuid": "u1", "username": "Ann", "username_lower": "ann", "salt": salt,
-            "password_hash": self.ns["hash_password"]("pw123456", salt)}}}
+        self.users = SimpleNamespace(lock=threading.Lock(), save=lambda: self.saves.append(1), db={
+            "tokens": {}, "users": {"u1": {
+                "uuid": "u1", "username": "Ann", "username_lower": "ann", "salt": salt,
+                "password_hash": hash_password("pw123456", salt)}}})
+        self.users.add_session = lambda token, uid: self.users.db["tokens"].__setitem__(token, uid)
+        p = mock.patch.object(service, "generate_token", lambda: "tok"); p.start(); self.addCleanup(p.stop)
 
     def test_good_password_issues_token(self):
-        out = self.ns["_login_user"]({"username": "ann", "password": "pw123456"})
+        out = service.login_user(self.users, {"username": "ann", "password": "pw123456"})
         self.assertEqual(out["token"], "tok")
-        self.assertEqual(self.ns["users_db"]["tokens"], {"tok": "u1"})
+        self.assertEqual(self.users.db["tokens"], {"tok": "u1"})
         self.assertEqual(self.saves, [1])
 
     def test_bad_password_rejected_without_save(self):
-        with self.assertRaises(_HTTPException) as cm:
-            self.ns["_login_user"]({"username": "ann", "password": "wrong"})
+        with self.assertRaises(HTTPException) as cm:
+            service.login_user(self.users, {"username": "ann", "password": "wrong"})
         self.assertEqual(cm.exception.status_code, 401)
         self.assertEqual(self.saves, [])
 
