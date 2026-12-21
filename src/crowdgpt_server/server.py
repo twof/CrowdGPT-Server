@@ -195,8 +195,9 @@ from crowdgpt_server.solo_check import (DEFAULT_FLOOR, accept_unmeasured, check_
 from crowdgpt_server.public_log import PUB, PublicLog   # public event log + loss history
 from crowdgpt_server import bans
 from crowdgpt_server.bans import byzantine_flag_counts, expire as expire_bans, is_blacklisted, is_client_banned, is_user_banned
+from crowdgpt_server.client_version import ClientVersionGate
 from crowdgpt_server.client_ip import TRUSTED_PROXY_NETS, get_client_ip, get_subnet
-from crowdgpt_server.admin import accounts as account_admin_router, geo as geo_admin_router, moderation as moderation_router
+from crowdgpt_server.admin import accounts as account_admin_router, geo as geo_admin_router, moderation as moderation_router, rounds as round_admin_router
 from crowdgpt_server.admin.dependencies import Coordinator, require_admin
 from crowdgpt_server.auth import router as auth_router
 from crowdgpt_server.auth.dependencies import get_client_key, user_id_from_key
@@ -2959,9 +2960,9 @@ def _banned_reason(request: Request) -> Optional[str]:
     return None
 
 # ============ MINIMUM CLIENT VERSION ============
-MIN_CLIENT_VERSION_FILE = CHECKPOINT_DIR / "min_client_version.json"
-_min_client_version = ""
-_block_unversioned = os.getenv("CROWDGPT_BLOCK_UNVERSIONED", "1") == "1"
+CLIENT_VERSIONS = ClientVersionGate(CHECKPOINT_DIR / "min_client_version.json",
+                                    os.getenv("CROWDGPT_MIN_CLIENT_VERSION", "") or "",
+                                    block_unversioned=os.getenv("CROWDGPT_BLOCK_UNVERSIONED", "1") == "1")
 # Deltas must carry the 4.13 projection once the anchor has passed. The version header alone
 # is not enough: a build that omits it, or a task whose createdAt the client ignored, still
 # uploads a `plain` delta and the pool silently pairs it with an `embproj1` one. The server
@@ -2974,43 +2975,6 @@ def _projection_required() -> bool:
         return datetime.now(timezone.utc) >= anchor
     except Exception:
         return False
-
-def _vtuple(v) -> tuple:
-    try: return tuple(int(x) for x in str(v).strip().split("-")[0].split(".")[:4])
-    except Exception: return ()
-def _load_min_client_version() -> str:
-    file_v = ""
-    try:
-        if MIN_CLIENT_VERSION_FILE.exists():
-            file_v = str(json.loads(MIN_CLIENT_VERSION_FILE.read_text()).get("min", "")).strip()
-    except Exception:
-        file_v = ""
-    env_v = str(os.getenv("CROWDGPT_MIN_CLIENT_VERSION", "") or "").strip()
-    fv = _vtuple(file_v) if file_v else ()
-    ev = _vtuple(env_v) if env_v else ()
-    if ev and (not fv or ev >= fv):
-        return env_v
-    return file_v if fv else ""
-def _set_min_client_version(v: str) -> None:
-    global _min_client_version
-    _min_client_version = v
-    tmp = MIN_CLIENT_VERSION_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"min": v, "set_at": time.time()})); os.replace(tmp, MIN_CLIENT_VERSION_FILE)
-_min_client_version = _load_min_client_version()
-
-def _version_gate(request: Request):
-    if not _min_client_version: return None
-    hdr = request.headers.get("X-Client-Version")
-    if hdr is None:
-        if not _block_unversioned: return None
-        cv = (0,)
-    else:
-        cv = _vtuple(hdr)
-        if not cv: cv = (0,)
-    if cv >= _vtuple(_min_client_version): return None
-    return Response(content=json.dumps({"status": "update_required", "minVersion": _min_client_version,
-                                        "message": f"Client {hdr or 'unknown'} is too old; update to {_min_client_version}+"}).encode(),
-                    status_code=426, media_type="application/json", headers={"X-Status": "update"})
 
 # ============ DELTA CODEC GATE ============
 # Peers that advertised `X-Client-Delta-Codec: sparse` and then uploaded a DENSE delta.
@@ -8811,12 +8775,15 @@ app.state.country_lookup = COUNTRY_LOOKUP
 app.state.live_clients = LiveClients(active=active_clients, hardware=client_hardware,
                                      round_state=round_state, config=FL_CONFIG)
 app.include_router(geo_router.router)
-app.state.coordinator = Coordinator(round_state=round_state, pool_lock=pool_lock, purge_user_work=_purge_user_work,
+app.state.coordinator = Coordinator(round_state=round_state, round_lock=shard_lock, pool_lock=pool_lock,
+                                    persist_round_state=_persist_round_state, purge_user_work=_purge_user_work,
                                     refresh_status=lambda: update_and_save_status(push_hf=False), power_config=POWER)
 app.state.public_url = HARDEN["PUBLIC_URL"]
 app.include_router(moderation_router.router)
 app.include_router(account_admin_router.router)
 app.include_router(geo_admin_router.router)
+app.state.client_versions = CLIENT_VERSIONS
+app.include_router(round_admin_router.router)
 app.state.model_files = ModelFiles(directory=CHECKPOINT_DIR, latest=LATEST_CHECKPOINT_FILE,
                                    engram_latest=ENGRAM_CHECKPOINT_FILE, size=MODEL_SIZE, engram_size=ENG_PARAMS)
 app.include_router(model_router.router)
@@ -8999,7 +8966,7 @@ def get_round_status(request: Request):
                      "taskGB": round(_TASK_FLOW["streams"] * (MODEL_SIZE + ENG_PARAMS) * 2 / 1e9, 1),
                      "hfLag": max(0, int(MODEL.step) - int(hf_revision_global_step)) if current_hf_revision else None,
                      "hfStaleSteps": HF_STALE_STEPS},
-        "minClientVersion": _min_client_version or None,
+        "minClientVersion": CLIENT_VERSIONS.minimum or None,
         "cohortSize": MATCHMAKING["POOL_SIZE"], "maxCohortSize": MATCHMAKING["POOL_SIZE"],
         "matchmaking": mm, "controlPlane": dict(CONTROL_PLANE),
         "refusals": refusals, "denseDeltaPolicy": DENSE_DELTA_POLICY, "denseDeltas": dense_senders,
@@ -9063,7 +9030,7 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
                         media_type="application/json", headers={"X-Status": "wait"})
     _reason = _banned_reason(request)
     if _reason: raise HTTPException(status_code=403, detail=_reason)
-    _gate = _version_gate(request)
+    _gate = CLIENT_VERSIONS.check(request)
     if _gate is not None: return _gate
     _codec_gate = _delta_codec_gate(request)
     if _codec_gate is not None: return _codec_gate
@@ -9235,7 +9202,7 @@ async def object_put(request: Request, key: str, exp: int, sha256: str, sig: str
 async def submit_delta(request: Request):
     _reason = _banned_reason(request)
     if _reason: raise HTTPException(status_code=403, detail=_reason)
-    _gate = _version_gate(request)
+    _gate = CLIENT_VERSIONS.check(request)
     if _gate is not None: return _gate
     if round_state.get("is_aggregating", False):
         raise HTTPException(status_code=503, detail="Server aggregating", headers={"Retry-After": "120"})
@@ -9281,7 +9248,7 @@ async def submit_delta(request: Request):
 async def submit_init(request: Request):
     _reason = _banned_reason(request)
     if _reason: raise HTTPException(status_code=403, detail=_reason)
-    _gate = _version_gate(request)
+    _gate = CLIENT_VERSIONS.check(request)
     if _gate is not None: return _gate
     if round_state.get("is_aggregating", False):
         raise HTTPException(status_code=503, detail="Server aggregating", headers={"Retry-After": "120"})
@@ -10073,46 +10040,6 @@ def admin_reset_run(dataset: int = 1, pools_and_round: int = 1, push: int = 0):
     return {"ok": True, "cleared": cleared, "globalStep": MODEL.step, "pushedToHuggingFace": bool(push),
             "usersPreserved": len(USERS.db.get("users", {}))}
 
-@app.post("/api/admin/force_round_end", dependencies=[Depends(require_admin)])
-def admin_force_round_end(minutes: float = 0):
-    if minutes < 0 or minutes > 24 * 60: raise HTTPException(400, "minutes must be 0..1440")
-    with shard_lock:
-        if round_state.get("is_aggregating"): raise HTTPException(409, "Round is already ending — wait for the next round")
-        round_state["force_end_at"] = time.time() + minutes * 60
-        _persist_round_state()
-        ends_at, current = round_state["force_end_at"], round_state["current_round"]
-    PUB.event("admin", action="force_round_end", minutes=minutes)
-    log.warning(f"⏱️ Admin scheduled end of round {current} in {minutes:.1f} min")
-    return {"status": "scheduled", "round": current, "minutes": minutes,
-        "endsAt": datetime.fromtimestamp(ends_at, tz=timezone.utc).isoformat()}
-
-@app.delete("/api/admin/force_round_end", dependencies=[Depends(require_admin)])
-def admin_cancel_force_round_end():
-    with shard_lock: old = round_state.pop("force_end_at", None)
-    _persist_round_state()
-    return {"status": "cancelled" if old is not None else "no_pending_force_end",
-        "cancelledAt": datetime.fromtimestamp(old, tz=timezone.utc).isoformat() if old else None}
-
-@app.post("/api/admin/force_update", dependencies=[Depends(require_admin)])
-def admin_force_update(min_version: str = "", end_round: bool = True):
-    if min_version and not _vtuple(min_version): raise HTTPException(400, "min_version must look like 1.9")
-    _set_min_client_version(min_version)
-    ended = "skipped"
-    if end_round:
-        with shard_lock:
-            if round_state.get("is_aggregating"): ended = "already_ending"
-            else:
-                round_state["force_end_at"] = time.time()
-                ended = "scheduled_now"
-    PUB.event("admin", action="force_update", min_version=min_version or "", round_end=ended)
-    log.warning(f"⬆️ Admin force_update: min_version={min_version or '(none)'} round_end={ended}")
-    return {"status": "ok", "minClientVersion": min_version or None, "roundEnd": ended,
-            "blockUnversioned": _block_unversioned}
-
-@app.get("/api/admin/force_update", dependencies=[Depends(require_admin)])
-def admin_force_update_status():
-    return {"minClientVersion": _min_client_version or None, "blockUnversioned": _block_unversioned}
-
 def _delta_metadata(path: str) -> Optional[dict]:
     try:
         with open(path, "rb") as f:
@@ -10451,7 +10378,7 @@ async def startup():
     log.info(f"📦 Dataset: {dataset_info['totalChunks']} chunks")
     log.info(f"🎚️ Delta codec: ask={CLIENT_CODEC} frac={CLIENT_SPARSE_FRAC}, "
              f"dense={DENSE_DELTA_POLICY}, engram={CLIENT_ENGRAM_CODEC} ({ENGRAM_CODEC_POLICY}), "
-             f"min_client={_min_client_version or 'none'}")
+             f"min_client={CLIENT_VERSIONS.minimum or 'none'}")
     if CLIENT_CODEC == "sparse" and DENSE_DELTA_POLICY == "deprecated":
         log.warning(f"⚠️ Dense deltas are ACCEPTED (deprecated): one costs "
                     f"{MODEL_SIZE * 2 / 2**30:.2f} GB on disk, twice transiently. A peer's "

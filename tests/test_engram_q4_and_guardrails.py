@@ -8,8 +8,6 @@ Covers:
 2. Rolling-upgrade guardrails:
    - `_engram_codec_gate` under `prefer` vs `reject`, `X-Client-Engram: 0`,
      and header-liar fast refusal.
-   - `_load_min_client_version` with `CROWDGPT_MIN_CLIENT_VERSION` + file
-     precedence and `_version_gate` semver ordering (`4.9 < 4.24`).
    - `CROWDGPT_SPARSE_FRAC` and `CROWDGPT_DENSE_DELTA_POLICY` env wiring.
 3. End-to-end streaming decode in `process_decompressed_payload` for both q4
    and legacy bf16 (absent `engramCodec`), init mismatch, unknown codec,
@@ -188,16 +186,13 @@ class EngramQ4CodecTests(unittest.TestCase):
 
 
 class EngramGuardrailAndVersionGateTests(unittest.TestCase):
-    def _make_gate_ns(self, tmpdir: Path, engram_codec="q4", policy="prefer", min_ver=""):
+    def _make_gate_ns(self, tmpdir: Path, engram_codec="q4", policy="prefer"):
         log = logging.getLogger("test_guardrails")
         log.addHandler(logging.NullHandler())
         ns = {
             "os": os, "json": json, "time": time, "threading": threading,
             "Dict": Dict, "Optional": Optional, "Path": Path,
             "Request": object, "Response": _DummyResponse, "log": log,
-            "MIN_CLIENT_VERSION_FILE": tmpdir / "min_client_version.json",
-            "_min_client_version": min_ver,
-            "_block_unversioned": True,
             "CLIENT_ENGRAM_CODEC": engram_codec,
             "ENGRAM_CODEC_POLICY": policy,
             "_ENGRAM_LIARS": {},
@@ -206,8 +201,7 @@ class EngramGuardrailAndVersionGateTests(unittest.TestCase):
             "get_client_key": lambda req: req.headers.get("X-Test-Key", "peer1"),
         }
         return _load_server_funcs(
-            ("_vtuple", "_load_min_client_version", "_version_gate",
-             "_mark_engram_liar", "_engram_liar_age", "_engram_codec_gate"),
+            ("_mark_engram_liar", "_engram_liar_age", "_engram_codec_gate"),
             ns,
         )
 
@@ -247,31 +241,6 @@ class EngramGuardrailAndVersionGateTests(unittest.TestCase):
             self.assertEqual(resp.status_code, 426)
             self.assertEqual(json.loads(resp.content.decode())["reason"], "engram_codec_header_lies")
 
-    def test_min_client_version_env_and_semver_ordering(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            tpath = Path(tmp)
-            ns = self._make_gate_ns(tpath)
-            # Env only
-            with mock.patch.dict(os.environ, {"CROWDGPT_MIN_CLIENT_VERSION": "4.24"}):
-                self.assertEqual(ns["_load_min_client_version"](), "4.24")
-            # File older than env -> env wins at startup
-            (tpath / "min_client_version.json").write_text(json.dumps({"min": "4.13"}))
-            with mock.patch.dict(os.environ, {"CROWDGPT_MIN_CLIENT_VERSION": "4.24"}):
-                self.assertEqual(ns["_load_min_client_version"](), "4.24")
-            # File newer than env -> file wins
-            (tpath / "min_client_version.json").write_text(json.dumps({"min": "4.25"}))
-            with mock.patch.dict(os.environ, {"CROWDGPT_MIN_CLIENT_VERSION": "4.24"}):
-                self.assertEqual(ns["_load_min_client_version"](), "4.25")
-            # Semver gate: 4.9 < 4.24 must be 426 (not string-compared!)
-            ns["_min_client_version"] = "4.24"
-            r_49 = ns["_version_gate"](SimpleNamespace(headers={"X-Client-Version": "4.9"}))
-            self.assertIsNotNone(r_49)
-            self.assertEqual(r_49.status_code, 426)
-            r_423 = ns["_version_gate"](SimpleNamespace(headers={"X-Client-Version": "4.23"}))
-            self.assertEqual(r_423.status_code, 426)
-            self.assertIsNone(ns["_version_gate"](SimpleNamespace(headers={"X-Client-Version": "4.24"})))
-            self.assertIsNone(ns["_version_gate"](SimpleNamespace(headers={"X-Client-Version": "4.25"})))
-
     def test_server_source_wires_env_knobs_and_gates(self):
         self.assertIn('os.getenv("CROWDGPT_SPARSE_FRAC"', SOURCE)
         self.assertIn('os.getenv("CROWDGPT_DENSE_DELTA_POLICY"', SOURCE)
@@ -281,7 +250,7 @@ class EngramGuardrailAndVersionGateTests(unittest.TestCase):
         self.assertIn('"targetEngramCodec": CLIENT_ENGRAM_CODEC', SOURCE)
         self.assertIn('"engramCodec": CLIENT_ENGRAM_CODEC', SOURCE)
         self.assertIn('"engramCodecPolicy": ENGRAM_CODEC_POLICY', SOURCE)
-        self.assertIn('"minClientVersion": _min_client_version or None', SOURCE)
+        self.assertIn('"minClientVersion": CLIENT_VERSIONS.minimum or None', SOURCE)
         self.assertIn('_engram_gate = _engram_codec_gate(request)', SOURCE)
 
 
