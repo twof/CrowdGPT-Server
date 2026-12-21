@@ -65,7 +65,7 @@ parsing a delta holds a worker for minutes, and a heartbeat queues behind it.
 | lane | what | size |
 |---|---|---|
 | control plane | `/fl/task`, `/fl/heartbeat`, `/fl/round_status`, `/api/*` | anyio pool, `CROWDGPT_REQUEST_THREADS` (24) |
-| upload | decompress → parse → store a delta (`_run_upload`) | `ThreadPoolExecutor`, `MAX_CONCURRENT_UPLOADS` |
+| upload | decompress → parse → store a delta (`uploads/lane.py`) | `ThreadPoolExecutor`, `MAX_CONCURRENT_UPLOADS` |
 | bulk | weight-stream chunk encoding (`_run_bulk`) | `ThreadPoolExecutor`, 8 |
 
 Two more, both on the submit path with 100 peers:
