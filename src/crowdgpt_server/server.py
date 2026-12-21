@@ -125,7 +125,7 @@ import os, sys, io, json, zlib, gzip, time, struct, secrets, threading, requests
 import math, random, hashlib, uuid, shutil, tempfile, gc, atexit, re
 import asyncio, functools
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Dict, List, Tuple
 
@@ -145,7 +145,7 @@ try:
 except Exception: pass
 from fastapi import Depends, FastAPI, Request, Response, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse, JSONResponse, FileResponse, HTMLResponse
+from fastapi.responses import StreamingResponse, JSONResponse, FileResponse
 import anyio
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
@@ -207,12 +207,14 @@ from crowdgpt_server.geo.lookup import CountryLookup
 from crowdgpt_server.geo.service import stamp_client_country
 from crowdgpt_server.geo.store import CountryStore
 from crowdgpt_server.leaderboards import router as leaderboards_router
+from crowdgpt_server.model import router as model_router
+from crowdgpt_server.model.dependencies import ModelFiles
 from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.proposals import router as proposals_router
 from crowdgpt_server.auth.dependencies import get_current_user
 from crowdgpt_server.auth.service import AuthLimits, ResetMail
-from crowdgpt_server.auth.store import UserStore, generate_token, trust_score, write_json_atomic
-from crowdgpt_server.password_recovery import RESET_PATH, RESET_SECONDS, ResetMailer
+from crowdgpt_server.auth.store import UserStore, trust_score, write_json_atomic
+from crowdgpt_server.password_recovery import ResetMailer
 
 def _normalize_model_version(raw: Optional[str]) -> str:
     """Normalize CROWDGPT_MODEL_VERSION ('v1.6' default, or 'v1.7')."""
@@ -1246,13 +1248,6 @@ def _mem_guard(min_gb: float, context: str) -> bool:
     return True
 
 # ============ QUANTIZATION ============
-def float32_to_bf16_array(a): return torch.from_numpy(a.astype(np.float32)).to(torch.bfloat16).view(torch.uint16).numpy()
-def float32_to_fp16_array(a): return np.clip(np.ascontiguousarray(a, dtype=np.float32), -65504.0, 65504.0).astype(np.float16).view(np.uint16)
-def float32_to_fp8_array(a): return torch.from_numpy(a.astype(np.float32)).to(torch.float8_e4m3fn).view(torch.uint8).numpy()
-def compress_weights_bf16(w): return float32_to_bf16_array(w).tobytes()
-def compress_weights_fp16(w): return float32_to_fp16_array(w).tobytes()
-def compress_weights_fp8(w): return float32_to_fp8_array(w).tobytes()
-
 def _bytes_per_param(fmt: str) -> int:
     if fmt in ("bf16", "fp16"): return 2
     if fmt == "fp8": return 1
@@ -7372,15 +7367,6 @@ def _guarded_process(path: str, client_ip: str, client_key: str, request: Reques
         raise HTTPException(status_code=503, detail="Server busy", headers={"Retry-After": "120"})
     try: return process_compressed_payload(path, client_ip, client_key, request, init_meta)
     finally: upload_slots.release()
-def _stream_f32_file(path, n_params: int, fmt: str, piece: int = 10_000_000):
-    enc = float32_to_fp8_array if fmt == "fp8" else float32_to_fp16_array if fmt == "fp16" else float32_to_bf16_array
-    with open(path, "rb") as f:
-        left = n_params
-        while left > 0:
-            a = np.fromfile(f, dtype=np.float32, count=min(piece, left))
-            if a.size == 0: break
-            left -= a.size
-            yield enc(a).tobytes()
 def _log_hardening_summary():
     log.info("🛡️ Hardening: proxies=%s | quota client/subnet=%s/%s | krum f=%s ram=%dMB | "
              "slots=%s | loss=%s | cross-check=%s" % (
@@ -8831,6 +8817,9 @@ app.state.public_url = HARDEN["PUBLIC_URL"]
 app.include_router(moderation_router.router)
 app.include_router(account_admin_router.router)
 app.include_router(geo_admin_router.router)
+app.state.model_files = ModelFiles(directory=CHECKPOINT_DIR, latest=LATEST_CHECKPOINT_FILE,
+                                   engram_latest=ENGRAM_CHECKPOINT_FILE, size=MODEL_SIZE, engram_size=ENG_PARAMS)
+app.include_router(model_router.router)
 @app.middleware("http")
 async def _measure_control_plane(request: Request, call_next):
     """Count control-plane bytes; bulk object PUTs are deliberately excluded."""
@@ -9781,15 +9770,6 @@ def _finalize_upload(request: Request, data: dict, upload_id: str, slot_wait_s: 
                     up2["status"] = "open"; up2["last_activity"] = time.time()
 
 # ============ ADMIN ROUTES ============
-@app.get("/api/checkpoints", dependencies=[Depends(require_admin)])
-def list_checkpoints():
-    checkpoints = []
-    for f in CHECKPOINT_DIR.iterdir():
-        if f.name.startswith("model_step_") and f.suffix == ".bin":
-            try: checkpoints.append({"step": int(f.stem.split("_")[2]), "size": f.stat().st_size, "mtime": f.stat().st_mtime})
-            except Exception: continue
-    return {"current_step": MODEL.step, "checkpoints": sorted(checkpoints, key=lambda x: x["step"], reverse=True)}
-
 @app.get("/api/admin/clients", dependencies=[Depends(require_admin)])
 def admin_list_clients():
     now = time.time()
@@ -10305,20 +10285,6 @@ def get_stats(request: Request):
 @app.get("/api/admin/disk", dependencies=[Depends(require_admin)])
 async def admin_disk():
     return await run_in_threadpool(_disk_report)
-
-@app.get("/api/checkpoint")
-def get_checkpoint(request: Request, format: str = "bf16"):
-    if not LATEST_CHECKPOINT_FILE.exists(): raise HTTPException(404, "No checkpoint")
-    return StreamingResponse(_stream_f32_file(LATEST_CHECKPOINT_FILE, MODEL_SIZE, format),
-        media_type="application/octet-stream",
-        headers={"X-Global-Step": str(MODEL.step), "X-Model-Size": str(MODEL_SIZE)})
-
-@app.get("/api/engram_checkpoint")
-def get_engram_checkpoint(request: Request, format: str = "bf16"):
-    if not ENGRAM_CHECKPOINT_FILE.exists(): raise HTTPException(404, "No engram checkpoint")
-    return StreamingResponse(_stream_f32_file(ENGRAM_CHECKPOINT_FILE, ENG_PARAMS, format),
-        media_type="application/octet-stream",
-        headers={"X-Global-Step": str(MODEL.step), "X-Engram-Size": str(ENG_PARAMS)})
 
 @app.get("/api/model_info")
 def get_model_info():
