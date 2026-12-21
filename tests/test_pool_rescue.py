@@ -15,6 +15,7 @@ from crowdgpt_server.auth.dependencies import user_id_from_key
 from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.dataset.state import DatasetState
 from crowdgpt_server.pools.compat import Compatibility, norm_opt
+from crowdgpt_server.pools.sizing import TaskSizer, measured_tok_s
 from server_source import SERVER_PY as SERVER
 SOURCE = SERVER.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE)
@@ -44,7 +45,7 @@ class _Pub:
         self.events.append((name, kw))
 
 
-def _ns(**over):
+def _ns(round_left_s=7200.0, **over):
     ns = {
         "time": time, "math": math, "log": LOG, "Optional": Optional, "Tuple": Tuple,
         "MATCHMAKING": {"POOL_SIZE": 2, "POOL_COMPLETE_S": 4500, "RESCUE_ENABLED": True,
@@ -52,12 +53,14 @@ def _ns(**over):
         "ROUND_END_MARGIN_S": 300,
         "CROWDGPT_MAX_STALE_STEPS": 64,
         "MODEL": ModelState(step=100),
-        "_round_time_left_s": lambda: 7200.0,
         "PUB": _Pub(),
         "_persist_pool_weight_step": lambda pool: None,
-        "norm_opt": norm_opt,
+        "norm_opt": norm_opt, "measured_tok_s": measured_tok_s,
     }
     ns.update(over)
+    ns["SIZER"] = sizer = TaskSizer(ns.get("client_hardware", {}), round_state={}, cross_check=ns.get("CROSS_CHECK", {}),
+                                    matchmaking=ns["MATCHMAKING"], max_seq_len=2048, round_end_margin_s=300)
+    sizer.round_time_left_s = lambda: round_left_s
     return ns
 
 
@@ -87,13 +90,13 @@ class OpenSeatTests(unittest.TestCase):
         json.dumps(pool)
 
     def test_deadline_capped_by_round_end(self):
-        ns = _load(OPEN, _ns(_round_time_left_s=lambda: 2000.0))
+        ns = _load(OPEN, _ns(round_left_s=2000.0))
         pool = _pool()
         self.assertTrue(ns["_open_rescue_seat"](pool, "deadline", 1000.0))
         self.assertEqual(pool["rescue"]["deadline"], 1000.0 + 2000 - 300)
 
     def test_unconfigured_round_uses_pool_window(self):
-        ns = _load(OPEN, _ns(_round_time_left_s=lambda: float("inf")))
+        ns = _load(OPEN, _ns(round_left_s=float("inf")))
         pool = _pool()
         self.assertTrue(ns["_open_rescue_seat"](pool, "silent", 1000.0))
         self.assertEqual(pool["rescue"]["deadline"], 1000.0 + 4500)
@@ -121,7 +124,7 @@ class OpenSeatTests(unittest.TestCase):
         self._assert_refused(_load(OPEN, _ns()), _pool(rescue=old), had_rescue=True)
 
     def test_refuses_little_round_left(self):
-        self._assert_refused(_load(OPEN, _ns(_round_time_left_s=lambda: 300 + 899)), _pool())
+        self._assert_refused(_load(OPEN, _ns(round_left_s=300 + 899)), _pool())
 
     def test_refuses_stale_base(self):
         self._assert_refused(_load(OPEN, _ns(MODEL=ModelState(step=133))), _pool(base_step=100))
@@ -181,7 +184,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_pool_stability_and_matchmaking as _mm_tests  # noqa: E402
 
 A, B, C = "user:aaa:dev:x", "user:bbb:dev:y", "user:ccc:dev:y"
-TAKE = ("_measured_tok_s", "_rescue_seat_fits", "_take_rescue_seat", "_pool_contains_same_actor", "_client_ip_for")
+TAKE = ("_rescue_seat_fits", "_take_rescue_seat", "_pool_contains_same_actor", "_client_ip_for")
 
 
 def _hw(ip, backend="CUDA", tok_s=800.0, can_8bit=True, optim="adamw8bit"):
@@ -343,11 +346,11 @@ class MatchmakeHookTests(unittest.TestCase):
             "test_cross_gen_bf16_waits_then_falls_back_to_fp32")._make_mm_ns()
         ns["round_state"]["current_round"] = 7
         if with_helper:
-            ns.update(PUB=_Pub(), norm_opt=norm_opt, CROSS_CHECK={"TARGET_BATCH_SIZE": 2},
+            ns.update(PUB=_Pub(), norm_opt=norm_opt, measured_tok_s=measured_tok_s, CROSS_CHECK={"TARGET_BATCH_SIZE": 2},
                       MODEL_CONFIG={"maxSeqLen": 2048}, math=math, MODEL=ModelState(step=100),
                       CROWDGPT_MAX_STALE_STEPS=64, LEGACY_CLIENT_LR=1e-4)
             ns["MATCHMAKING"].update(RESCUE_ENABLED=True, RESCUE_DL_MARGIN_S=300)
-            _load(("_measured_tok_s", "_rescue_seat_fits", "_take_rescue_seat"), ns)
+            _load(("_rescue_seat_fits", "_take_rescue_seat"), ns)
         now = time.time()
         ns["client_hardware"][A] = _hw("1.1.1.1")
         ns["client_hardware"][C] = _hw("3.3.3.3")
@@ -551,7 +554,7 @@ class ReleaseTaskTests(unittest.TestCase):
                  POOL_TIMES=SimpleNamespace(ended=lambda pool, outcome, now=None: self.ended.append(outcome)))
         self.ended = []
         self.ns = _load(("_release_task", "_after_member_left", "_maybe_complete_pool",
-                         "_rescue_deadline", "_open_rescue_seat", "_pool_deadline"), ns)
+                         "_rescue_deadline", "_open_rescue_seat"), ns)
         self.now = time.time()
         self.p1 = _pool(clients=["a", "b"], deltas={}, task_id="t1", activated_at=self.now - 600)
         ns["pools"]["p1"] = self.p1
@@ -620,13 +623,13 @@ class ReleaseTaskTests(unittest.TestCase):
 class PoolDeadlineTests(unittest.TestCase):
     def test_pool_deadline(self):
         now = 10_000.0
-        ns = _load(("_pool_deadline",), _ns())
+        sizer = _ns(round_left_s=7200.0)["SIZER"]
         pool = _pool(activated_at=now - 600)
-        self.assertEqual(ns["_pool_deadline"](pool, now), now - 600 + 4500)
-        ns["_round_time_left_s"] = lambda: 1000.0
-        self.assertEqual(ns["_pool_deadline"](pool, now), now + 1000)
+        self.assertEqual(sizer.pool_deadline(pool, now), now - 600 + 4500)
+        sizer.round_time_left_s = lambda: 1000.0
+        self.assertEqual(sizer.pool_deadline(pool, now), now + 1000)
         pool["rescue"] = {"deadline": now + 123.0}
-        self.assertEqual(ns["_pool_deadline"](pool, now), now + 123.0)
+        self.assertEqual(sizer.pool_deadline(pool, now), now + 123.0)
 
     def test_payload_carries_deadline(self):
         ns = _ns(db={"tasks": {}}, _WEIGHT_SNAPSHOTS={},
@@ -642,7 +645,7 @@ class PoolDeadlineTests(unittest.TestCase):
                  LEGACY_CLIENT_LR=1e-4, CLIENT_CODEC="sparse", CLIENT_SPARSE_FRAC=0.01,
                  CLIENT_ENGRAM_CODEC="q4",
                  _ticket_info=lambda c, t: None)
-        _load(("_build_task_payload", "_pool_deadline"), ns)
+        _load(("_build_task_payload",), ns)
         pool = _pool(clients=["a", "b"], task_id="t1", chunk_idx=0, target_seed=1,
                      activated_at=time.time() - 600)
         md = ns["_build_task_payload"](pool, "a")

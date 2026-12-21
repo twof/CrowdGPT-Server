@@ -3,7 +3,6 @@ and rollback when _activate_pool declines activation near a round boundary."""
 
 import ast
 import logging
-import math
 import secrets
 import threading
 import time
@@ -14,6 +13,7 @@ from typing import Dict, List, Optional, Tuple
 from crowdgpt_server import pool_policy as POOL_POLICY
 
 from crowdgpt_server.pools.compat import Compatibility, autocast_rank
+from crowdgpt_server.pools.sizing import TaskSizer
 from server_source import SERVER_PY as SERVER
 SOURCE = SERVER.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE)
@@ -37,18 +37,10 @@ class OuterMomentumContractTests(unittest.TestCase):
 
 class RoundEndGateTests(unittest.TestCase):
     def test_round_time_left_returns_inf_when_round_clock_absent(self):
-        ns = _load(("_round_time_left_s", "_measured_tok_s", "_effective_tok_s", "_round_step_cap"), {
-            "time": time, "math": math, "Optional": Optional, "Tuple": Tuple,
-            "round_state": {"current_round": 1},
-            "ROUND_END_MARGIN_S": 300,
-            "CROSS_CHECK": {"TARGET_BATCH_SIZE": 2, "TARGET_ACCUM_STEPS": 8},
-            "MODEL_CONFIG": {"maxSeqLen": 2048},
-            "client_hardware": {},
-            "MATCHMAKING": {},
-            "log": logging.getLogger("test_round_gate"),
-        })
-        self.assertEqual(ns["_round_time_left_s"](), float("inf"))
-        steps, note = ns["_round_step_cap"]("p1", ["c1"], 500)
+        sizer = TaskSizer({}, round_state={"current_round": 1}, matchmaking={}, max_seq_len=2048, round_end_margin_s=300,
+                          cross_check={"TARGET_BATCH_SIZE": 2, "TARGET_ACCUM_STEPS": 8})
+        self.assertEqual(sizer.round_time_left_s(), float("inf"))
+        steps, note = sizer.round_step_cap("p1", ["c1"], 500)
         self.assertEqual((steps, note), (500, ""))
 
     def test_get_task_allows_active_training_pool_member_past_round_end_cutoff(self):

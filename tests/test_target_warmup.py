@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 import importlib.util
-import math
 import sqlite3
 import sys
 import tempfile
@@ -13,6 +12,7 @@ import unittest
 from pathlib import Path
 
 from crowdgpt_server.pools.compat import Compatibility
+from crowdgpt_server.pools.sizing import LEGACY_CLIENT_LR, MAX_TARGET_WARMUP_STEPS, TaskSizer
 from server_source import SERVER_PY as SERVER_PATH
 
 
@@ -23,69 +23,51 @@ def _load_orchestrator_scheduling():
     return StateStore, SchedulingService
 
 
-def _load_pool_lr_and_warmup():
-    src = SERVER_PATH.read_text(encoding="utf-8")
-    tree = ast.parse(src, filename=str(SERVER_PATH))
-    ns = {
-        "math": math,
-        "LEGACY_CLIENT_LR": 1e-4,
-        "MAX_TARGET_LR": 1e-2,
-        "DEFAULT_TARGET_WARMUP_STEPS": 10,
-        "MAX_TARGET_WARMUP_STEPS": 32,
-        "CROSS_CHECK": {"TARGET_LR": 1e-4, "TARGET_WARMUP_STEPS": 10},
-        "client_hardware": {},
-    }
-    for name in ("_pool_target_warmup_steps", "_pool_target_lr"):
-        fn_src = None
-        for node in tree.body:
-            if isinstance(node, ast.FunctionDef) and node.name == name:
-                fn_src = ast.get_source_segment(src, node)
-                break
-        assert fn_src is not None, f"{name} not found in server.py"
-        exec(fn_src, ns)
-    return ns["_pool_target_warmup_steps"], ns["_pool_target_lr"], ns
+def _sizer():
+    return TaskSizer({}, round_state={}, matchmaking={}, max_seq_len=2048, round_end_margin_s=300,
+                     cross_check={"TARGET_LR": 1e-4, "TARGET_WARMUP_STEPS": 10})
 
 
 class PoolTargetWarmupTests(unittest.TestCase):
     def test_all_capable_members_receive_warmup_and_raised_lr(self):
-        warmup_fn, lr_fn, ns = _load_pool_lr_and_warmup()
-        ns["CROSS_CHECK"]["TARGET_LR"] = 2e-4
-        ns["CROSS_CHECK"]["TARGET_WARMUP_STEPS"] = 10
-        ns["client_hardware"]["c1"] = {"supports_target_lr": True, "supports_target_warmup": True}
-        ns["client_hardware"]["c2"] = {"supports_target_lr": True, "supports_target_warmup": True}
+        sizer = _sizer()
+        sizer.cross_check["TARGET_LR"] = 2e-4
+        sizer.cross_check["TARGET_WARMUP_STEPS"] = 10
+        sizer.hardware["c1"] = {"supports_target_lr": True, "supports_target_warmup": True}
+        sizer.hardware["c2"] = {"supports_target_lr": True, "supports_target_warmup": True}
         pool = {"clients": ["c1", "c2"]}
-        self.assertEqual(warmup_fn(pool), 10)
-        self.assertAlmostEqual(lr_fn(pool), 2e-4)
+        self.assertEqual(sizer.target_warmup_steps(pool), 10)
+        self.assertAlmostEqual(sizer.target_lr(pool), 2e-4)
 
     def test_v422_client_without_warmup_held_at_legacy_lr_to_prevent_step1_spike(self):
-        warmup_fn, lr_fn, ns = _load_pool_lr_and_warmup()
-        ns["CROSS_CHECK"]["TARGET_LR"] = 2e-4
-        ns["CROSS_CHECK"]["TARGET_WARMUP_STEPS"] = 10
+        sizer = _sizer()
+        sizer.cross_check["TARGET_LR"] = 2e-4
+        sizer.cross_check["TARGET_WARMUP_STEPS"] = 10
         # 4.22 supports targetLr but NOT targetWarmupSteps
-        ns["client_hardware"]["v422"] = {"supports_target_lr": True, "supports_target_warmup": False}
-        ns["client_hardware"]["v423"] = {"supports_target_lr": True, "supports_target_warmup": True}
-        self.assertEqual(warmup_fn({"clients": ["v422", "v423"]}), 0)
-        self.assertAlmostEqual(lr_fn({"clients": ["v422", "v423"]}), 1e-4)
-        self.assertEqual(warmup_fn({"clients": ["v422"]}), 0)
-        self.assertAlmostEqual(lr_fn({"clients": ["v422"]}), 1e-4)
+        sizer.hardware["v422"] = {"supports_target_lr": True, "supports_target_warmup": False}
+        sizer.hardware["v423"] = {"supports_target_lr": True, "supports_target_warmup": True}
+        self.assertEqual(sizer.target_warmup_steps({"clients": ["v422", "v423"]}), 0)
+        self.assertAlmostEqual(sizer.target_lr({"clients": ["v422", "v423"]}), 1e-4)
+        self.assertEqual(sizer.target_warmup_steps({"clients": ["v422"]}), 0)
+        self.assertAlmostEqual(sizer.target_lr({"clients": ["v422"]}), 1e-4)
 
     def test_zero_warmup_unconditionally_blocks_raised_lr(self):
-        warmup_fn, lr_fn, ns = _load_pool_lr_and_warmup()
-        ns["CROSS_CHECK"]["TARGET_LR"] = 2e-4
-        ns["CROSS_CHECK"]["TARGET_WARMUP_STEPS"] = 0
-        ns["client_hardware"]["v423"] = {"supports_target_lr": True, "supports_target_warmup": True}
-        self.assertEqual(warmup_fn({"clients": ["v423"]}), 0)
+        sizer = _sizer()
+        sizer.cross_check["TARGET_LR"] = 2e-4
+        sizer.cross_check["TARGET_WARMUP_STEPS"] = 0
+        sizer.hardware["v423"] = {"supports_target_lr": True, "supports_target_warmup": True}
+        self.assertEqual(sizer.target_warmup_steps({"clients": ["v423"]}), 0)
         # Unconditional guard: never allow >1e-4 without warmup
-        self.assertAlmostEqual(lr_fn({"clients": ["v423"]}), 1e-4)
+        self.assertAlmostEqual(sizer.target_lr({"clients": ["v423"]}), 1e-4)
 
     def test_out_of_range_warmup_clamped_safely(self):
-        warmup_fn, lr_fn, ns = _load_pool_lr_and_warmup()
-        ns["CROSS_CHECK"]["TARGET_LR"] = 2e-4
-        ns["client_hardware"]["c1"] = {"supports_target_lr": True, "supports_target_warmup": True}
+        sizer = _sizer()
+        sizer.cross_check["TARGET_LR"] = 2e-4
+        sizer.hardware["c1"] = {"supports_target_lr": True, "supports_target_warmup": True}
         for bad in (-5, 0, 33, 9999):
-            ns["CROSS_CHECK"]["TARGET_WARMUP_STEPS"] = bad
-            self.assertEqual(warmup_fn({"clients": ["c1"]}), 0)
-            self.assertAlmostEqual(lr_fn({"clients": ["c1"]}), 1e-4)
+            sizer.cross_check["TARGET_WARMUP_STEPS"] = bad
+            self.assertEqual(sizer.target_warmup_steps({"clients": ["c1"]}), 0)
+            self.assertAlmostEqual(sizer.target_lr({"clients": ["c1"]}), 1e-4)
 
 
 class TargetWarmupPersistenceTests(unittest.TestCase):
@@ -162,13 +144,11 @@ class ServerWarmupContractTests(unittest.TestCase):
         self.assertIn("CROWDGPT_TARGET_WARMUP_STEPS", src)
         self.assertIn("X-Client-Target-Warmup", src)
         self.assertIn('"targetWarmupSteps":', src)
-        self.assertIn("def _pool_target_warmup_steps(", src)
         # Ensure dead unused key from FL_CONFIG is cleaned up and safe cooldown defaults are active
         self.assertNotIn('"TARGET_LR":2e-4', src)
         self.assertIn('"TARGET_LR": _env_float("CROWDGPT_TARGET_LR", 1e-4)', src)
         self.assertRegex(src, r"CROWDGPT_OUTER_MOMENTUM\s*=\s*0\.[5-8]\d*")
-        self.assertIn("LEGACY_CLIENT_LR = 1e-4", src)
-        self.assertIn("MAX_TARGET_WARMUP_STEPS = 32", src)
+        self.assertEqual((LEGACY_CLIENT_LR, MAX_TARGET_WARMUP_STEPS), (1e-4, 32))
         self.assertIn("X-Client-Compiled", src)
 
     def test_compiled_vs_eager_matchmaking_separates_strictly_and_allows_fallback(self):

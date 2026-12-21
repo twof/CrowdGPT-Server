@@ -219,6 +219,7 @@ from crowdgpt_server.model.stats import RunStats, no_lora, no_totals
 from crowdgpt_server.pools.compat import Compatibility, autocast_rank, backend_forces_fp32, norm_opt
 from crowdgpt_server.pools.gpu import force_fp32_arch, gpu_arch_class, gpu_card_class, infer_compute_cap, pool_hardware_breakdown
 from crowdgpt_server.pools.lag import PoolLag
+from crowdgpt_server.pools.sizing import DEFAULT_TARGET_WARMUP_STEPS, LEGACY_CLIENT_LR, MAX_TARGET_LR, MAX_TARGET_WARMUP_STEPS, TaskSizer, measured_tok_s
 from crowdgpt_server.pools.state import PoolState
 from crowdgpt_server.pools.times import PoolTimes
 from crowdgpt_server.status import router as status_router
@@ -2219,11 +2220,6 @@ class _RedactQuerySecrets(logging.Filter):
 logging.getLogger("uvicorn.access").addFilter(_RedactQuerySecrets())
 
 # ============ CROSS-CHECK CONFIG ============
-LEGACY_CLIENT_LR = 1e-4
-MAX_TARGET_LR = 1e-2
-DEFAULT_TARGET_WARMUP_STEPS = 10
-MAX_TARGET_WARMUP_STEPS = 32
-
 CROSS_CHECK = {
     "ENABLED": os.getenv("CROWDGPT_CROSS_CHECK_ENABLED", "1") == "1",
     "COHORT_SIZE": _env_int("CROWDGPT_COHORT_SIZE", 3),
@@ -2359,6 +2355,8 @@ if MATCHMAKING["FP32_SOLO_DISSOLVE_S"] <= MATCHMAKING["BF16_SOLO_DISSOLVE_S"]:
     )
 MATCHMAKING["POOL_OVERFLOW_MAX"] = POOL_POLICY.resolve_overflow_max(MATCHMAKING["POOL_OVERFLOW_MAX"])
 MATCHMAKING["STARVED_ADMIT_S"] = POOL_POLICY.resolve_starved_s(MATCHMAKING["STARVED_ADMIT_S"])
+SIZER = TaskSizer(client_hardware, round_state=round_state, cross_check=CROSS_CHECK, matchmaking=MATCHMAKING,
+                  max_seq_len=MODEL_CONFIG["maxSeqLen"], round_end_margin_s=ROUND_END_MARGIN_S)
 
 # Peers currently waiting for a task, with the moment they started waiting. The
 # server stamps this itself: a client cannot claim to have been starved, so the
@@ -2581,57 +2579,12 @@ def _parse_bool_header(v) -> Optional[bool]:
 def _parse_tokens_per_sec(v) -> Optional[float]:
     """X-Client-Tokens-Per-Sec: training throughput the client measured on its own recent
     tasks.  None when absent, unparsable, non-finite or <= 0; clamped to MAX_TOKENS_PER_SEC.
-    Self-reported, so it is only ever used to LOWER a pool's step count (_throughput_step_cap)."""
+    Self-reported, so it is only ever used to LOWER a pool's step count (TaskSizer.throughput_step_cap)."""
     if v is None: return None
     try: rate = float(str(v).strip())
     except (TypeError, ValueError): return None
     if not math.isfinite(rate) or rate <= 0: return None
     return min(rate, float(HARDEN["MAX_TOKENS_PER_SEC"]))
-
-def _pool_target_warmup_steps(pool: dict) -> int:
-    """Pool-wide cold-start linear LR warmup (in optimizer steps), negotiated by capability.
-    - Every member advertised `X-Client-Target-Warmup: 1` → use `CROSS_CHECK["TARGET_WARMUP_STEPS"]`.
-    - Any member is an older client (<= 4.22, no warmup) → return `0` so mixed rolling-upgrade
-      cohorts stay aligned for cross-check.
-    """
-    configured = int(CROSS_CHECK.get("TARGET_WARMUP_STEPS") or 0)
-    if configured <= 0 or configured > MAX_TARGET_WARMUP_STEPS:
-        return 0
-    clients = pool.get("clients") or []
-    if not clients:
-        return 0
-    for c in clients:
-        if not (client_hardware.get(c) or {}).get("supports_target_warmup"):
-            return 0
-    return configured
-
-def _pool_target_lr(pool: dict) -> float:
-    """Pool-wide inner learning rate, negotiated by client capability.
-    - Every member advertised `X-Client-Target-Lr: 1` → eligible for `CROSS_CHECK["TARGET_LR"]`.
-    - Whenever `TARGET_LR > 1e-4`, unconditionally require `TARGET_WARMUP_STEPS > 0` AND every
-      member advertising `X-Client-Target-Warmup: 1`. Cold-start AdamW without warmup diverges
-      on step 1 above `1e-4`, so disabling warmup or pairing any `<= 4.22` client always falls
-      back safely to `LEGACY_CLIENT_LR` (`1e-4`).
-    """
-    configured = float(CROSS_CHECK.get("TARGET_LR", LEGACY_CLIENT_LR))
-    if not math.isfinite(configured) or configured <= 0.0 or configured > MAX_TARGET_LR:
-        configured = LEGACY_CLIENT_LR
-    if abs(configured - LEGACY_CLIENT_LR) <= 1e-12:
-        return configured
-    clients = pool.get("clients") or []
-    if not clients:
-        return LEGACY_CLIENT_LR
-    if configured > LEGACY_CLIENT_LR:
-        warmup_cfg = int(CROSS_CHECK.get("TARGET_WARMUP_STEPS") or 0)
-        if warmup_cfg <= 0 or warmup_cfg > MAX_TARGET_WARMUP_STEPS:
-            return LEGACY_CLIENT_LR
-    for c in clients:
-        hw = client_hardware.get(c) or {}
-        if not hw.get("supports_target_lr"):
-            return LEGACY_CLIENT_LR
-        if configured > LEGACY_CLIENT_LR and not hw.get("supports_target_warmup"):
-            return LEGACY_CLIENT_LR
-    return configured
 
 # ============ CLIENT IDENTITY ============
 COUNTRY_LOOKUP = CountryLookup(BASE_DIR / "GeoLite2-Country.mmdb")
@@ -3158,137 +3111,6 @@ def _crash_recovery():
 LIVE_CLIENTS = LiveClients(active=active_clients, hardware=client_hardware, round_state=round_state, config=FL_CONFIG)
 
 # ============ MATCHMAKING (STRICT, FP32-FIRST, v2.3) ============
-def _measured_tok_s(hw, precision: Optional[str] = None) -> Optional[float]:
-    """Measured training throughput for one member in `precision` ('bf16' or 'fp32'), or None.
-
-    Reads per-precision headers (X-Client-Tokens-Per-Sec-Bf16 / -Fp32) before falling
-    back to the legacy X-Client-Tokens-Per-Sec header:
-    - For 'bf16': prefer tok_s_bf16; if absent, fall back to legacy tok_s (or tok_s_fp32),
-      which is a conservative lower bound on bf16-native GPUs.
-    - For 'fp32': prefer tok_s_fp32; if absent and tok_s_bf16 is present, return None so
-      an unmeasured fp32 rate is not overestimated from a ~2x faster bf16 measurement;
-      otherwise (legacy client without per-precision headers) fall back to tok_s.
-    - For None / other: legacy tok_s, or min of any present per-precision rates.
-    """
-    hw = hw or {}
-    def _valid(v):
-        if v is None or isinstance(v, bool): return None
-        try: r = float(v)
-        except Exception: return None
-        return r if math.isfinite(r) and r > 0 else None
-    prec = str(precision or "").strip().lower()
-    r_bf16 = _valid(hw.get("tok_s_bf16"))
-    r_fp32 = _valid(hw.get("tok_s_fp32"))
-    r_legacy = _valid(hw.get("tok_s"))
-    if prec == "bf16":
-        if r_bf16 is not None: return r_bf16
-        return r_legacy if r_legacy is not None else r_fp32
-    if prec == "fp32":
-        if r_fp32 is not None: return r_fp32
-        if r_bf16 is not None: return None
-        return r_legacy
-    if r_legacy is not None: return r_legacy
-    rates = [r for r in (r_bf16, r_fp32) if r is not None]
-    return min(rates) if rates else None
-
-def _effective_tok_s(hw, precision: Optional[str] = None) -> Tuple[Optional[float], bool]:
-    """(tok/s, assumed) for one pool member: its measured rate for `precision` ('bf16'
-    or 'fp32', or legacy tok_s when None), or the assumed UNMEASURED_* rate when it sent
-    none.  An unmeasured member must still bind the step caps at a conservative rate --
-    ignoring it sized the pool by its fastest measured peer and discarded the unmeasured
-    member's unfinished work.  (None, False) only when no rate is measured and the
-    assumed rate is configured off (0)."""
-    hw = hw or {}
-    rate = _measured_tok_s(hw, precision)
-    if rate is not None:
-        return rate, False
-    defaults = {"UNMEASURED_TOK_S": 450.0, "UNMEASURED_CPU_TOK_S": 150.0}
-    key = "UNMEASURED_CPU_TOK_S" if str(hw.get("backend") or "").upper() == "CPU" else "UNMEASURED_TOK_S"
-    try: assumed = float(MATCHMAKING.get(key, defaults[key]))
-    except Exception: return None, False
-    if not math.isfinite(assumed) or assumed <= 0: return None, False
-    return assumed, True
-
-def _throughput_step_cap(pool_id: str, clients: list, steps: int, precision: Optional[str] = None) -> Tuple[int, Optional[float], bool, str]:
-    """Lower a pool's micro-step count so its slowest member finishes in time.
-
-    `steps` is the VRAM-based count.  The budget is STEP_BUDGET_FRACTION x POOL_COMPLETE_S of
-    training; a member fits floor(budget_s x tok_s / tokens per micro-step) micro-steps, and
-    the pool takes the smallest fit.  tok_s is the member's measured rate for the pool's
-    `precision` ('bf16' or 'fp32'), or the assumed UNMEASURED_TOK_S when it sent none (see
-    _effective_tok_s).  A capped count is rounded down to whole accumulation windows (the
-    client scales every micro-step by 1/accum, so a partial last window would be an
-    under-weighted optimizer step) and never drops below two optimizer steps.  The result is
-    never above `steps`.
-    Returns (steps, tok/s of the binding member or None, binding rate was assumed,
-    note for the pacing log).
-    """
-    frac = MATCHMAKING["STEP_BUDGET_FRACTION"]
-    if frac <= 0: return steps, None, False, ""
-    budget_s = frac * MATCHMAKING["POOL_COMPLETE_S"]
-    fit, tok_s, assumed = None, None, False
-    for c in clients:
-        hw = client_hardware.get(c) or {}
-        rate, is_assumed = _effective_tok_s(hw, precision)
-        if not rate: continue
-        # Strict mode trains every member at TARGET_BATCH_SIZE; per_client_bs (0) at its own bs.
-        bs = CROSS_CHECK["TARGET_BATCH_SIZE"] or max(1, int(hw.get("bs") or 1))
-        n = int(budget_s * rate // (bs * MODEL_CONFIG["maxSeqLen"]))
-        if fit is None or n < fit: fit, tok_s, assumed = n, rate, is_assumed
-    if fit is None: return steps, None, False, ""
-    budget_min = budget_s / 60
-    label = f"slowest assumed {tok_s:,.0f} tok/s (unmeasured)" if assumed else f"slowest {tok_s:,.0f} tok/s"
-    if fit >= steps:
-        return steps, tok_s, assumed, f", {label} fits {steps} in {budget_min:.0f} min"
-    accum = max(1, CROSS_CHECK["TARGET_ACCUM_STEPS"])
-    capped = min(steps, max(2 * accum, fit // accum * accum))
-    if capped > fit:
-        log.warning(f"⚠️ Pool {pool_id}: {label} fits only {fit} "
-                    f"micro-steps in {budget_min:.0f} min; using {capped} (floor: 2 optimizer steps)")
-    return capped, tok_s, assumed, f", {label} caps {steps}→{capped} ({budget_min:.0f} min budget)"
-
-def _round_time_left_s() -> float:
-    """Seconds until the round the coordinator is serving closes (inf if unconfigured)."""
-    try:
-        if "round_duration_hours" not in round_state or "round_start_time" not in round_state:
-            return float("inf")
-        return (round_state["round_duration_hours"] * 3600.0
-                - (time.time() - round_state["round_start_time"]))
-    except Exception:
-        return float("inf")
-
-def _round_step_cap(pool_id: str, clients: list, steps: int, precision: Optional[str] = None) -> Tuple[int, str]:
-    """Cut a pool's micro-steps so its training ends before the round does.
-
-    The completion deadline (75 min) and the round boundary are two different clocks, and a
-    pool that respects the first can still cross the second: the watchdog force-completes it
-    with one delta and the cross-check discards both.  Sizing the pool to the time left, minus
-    the upload margin, is what keeps a duo alive across a round end.  Rates are effective
-    rates (_effective_tok_s for the pool's precision): an unmeasured member binds at the
-    assumed UNMEASURED_TOK_S instead of being ignored, so conversion to seconds always has a
-    rate unless the assumption is configured off.
-    """
-    left_raw = _round_time_left_s()
-    if not math.isfinite(left_raw):
-        return steps, ""
-    left = left_raw - ROUND_END_MARGIN_S
-    if left <= 0: return 0, f", round closes in {left_raw / 60:.0f} min"
-    rate, rate_assumed = None, False
-    for c in clients:
-        r, is_assumed = _effective_tok_s(client_hardware.get(c) or {}, precision)
-        if r and (rate is None or r < rate): rate, rate_assumed = r, is_assumed
-    if not rate: return steps, ""
-    bs = CROSS_CHECK["TARGET_BATCH_SIZE"] or max(1, int((client_hardware.get(clients[0]) or {}).get("bs") or 1))
-    accum = max(1, CROSS_CHECK["TARGET_ACCUM_STEPS"])
-    fit = int(left * rate // (bs * MODEL_CONFIG["maxSeqLen"])) // accum * accum
-    if fit >= steps: return steps, ""
-    if fit < 2 * accum:
-        log.info(f"⏳ Pool {pool_id}: {left / 60:.0f} min of training left in the round — too "
-                 f"short for {2 * accum} optimizer steps, not activating")
-    note = f", {left / 60:.0f} min left caps {steps}→{max(0, fit)}"
-    if rate_assumed: note += f" (unmeasured assumed {rate:,.0f} tok/s)"
-    return fit, note
-
 def _activate_pool(pool: dict):
     pool_id = pool["pool_id"]
     task_id = f"round_{round_state['current_round']}_{pool_id}"
@@ -3304,15 +3126,15 @@ def _activate_pool(pool: dict):
     target_steps = max(max(1, BASE_STEPS // 5), min(BASE_STEPS * 5, scaled_steps))
     vram_steps = target_steps
     pool_autocast = COMPAT.target_autocast(pool)
-    target_steps, slowest_tok_s, tok_s_assumed, step_note = _throughput_step_cap(pool_id, pool["clients"], target_steps, precision=pool_autocast)
+    target_steps, slowest_tok_s, tok_s_assumed, step_note = SIZER.throughput_step_cap(pool_id, pool["clients"], target_steps, precision=pool_autocast)
     # Then the round boundary, and this must happen BEFORE a chunk is taken: a pool that
     # cannot finish inside the round must not consume a chunk or open a task.
     pre_round_steps = target_steps
-    target_steps, round_note = _round_step_cap(pool_id, pool["clients"], target_steps, precision=pool_autocast)
+    target_steps, round_note = SIZER.round_step_cap(pool_id, pool["clients"], target_steps, precision=pool_autocast)
     step_note += round_note
     accum = max(1, CROSS_CHECK["TARGET_ACCUM_STEPS"])
     if target_steps <= 0 or (target_steps < pre_round_steps and target_steps < 2 * accum):
-        log.info(f"⏳ Pool {pool_id} leaves {_round_time_left_s() / 60:.0f} min in round "
+        log.info(f"⏳ Pool {pool_id} leaves {SIZER.round_time_left_s() / 60:.0f} min in round "
                  f"{round_state['current_round']}: not activating, clients stay waiting")
         return False
     # Matchmaking and cleanup hold pool_lock here. Only get_task (before
@@ -3327,8 +3149,8 @@ def _activate_pool(pool: dict):
         _advance_chunk_pointer()
         save_dataset_state()
     pool_optimizer = COMPAT.target_optimizer(pool)
-    pool_warmup = _pool_target_warmup_steps(pool)
-    pool_lr = _pool_target_lr(pool)
+    pool_warmup = SIZER.target_warmup_steps(pool)
+    pool_lr = SIZER.target_lr(pool)
     pool_dn_kernel = COMPAT.target_deltanet_kernel(pool, pool_autocast)
     pool["target_autocast"] = pool_autocast
     pool["target_optimizer"] = pool_optimizer
@@ -3806,7 +3628,7 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
             # Seconds left until the coordinator stops waiting for this pool (relative, so the
             # client's clock does not matter).  A client that can't make it can hand the task
             # back with POST /fl/task/release.
-            "deadlineInS": int(max(0.0, _pool_deadline(pool, time.time()) - time.time())),
+            "deadlineInS": int(max(0.0, SIZER.pool_deadline(pool, time.time()) - time.time())),
             # The transfer cut, decided by the coordinator: every client gets the same codec
             # without a per-machine env var. The server accepts both encodings either way.
             "targetDeltaCodec": CLIENT_CODEC,
@@ -4148,7 +3970,7 @@ def _rescue_deadline(pool: dict, now: float) -> Optional[float]:
     if pool.get("power") or pool.get("restored") or "rescue" in pool: return None
     base = pool.get("base_step")
     if base is None or MODEL.step - int(base) > CROWDGPT_MAX_STALE_STEPS // 2: return None
-    left = _round_time_left_s() - ROUND_END_MARGIN_S
+    left = SIZER.round_time_left_s() - ROUND_END_MARGIN_S
     if left < MATCHMAKING.get("RESCUE_MIN_LEFT_S", 15 * 60): return None
     return min(now + MATCHMAKING["POOL_COMPLETE_S"], now + left)
 
@@ -4175,13 +3997,6 @@ def _after_member_left(pool: dict, reason: str, now: float) -> bool:
     if n >= 1 and n >= len(pool["clients"]):
         pool["status"] = "completing"; return True
     return False
-
-def _pool_deadline(pool: dict, now: float) -> float:
-    """When the coordinator stops waiting for this pool's deltas (epoch seconds)."""
-    rescue = pool.get("rescue")
-    if rescue: return float(rescue["deadline"])
-    return min(float(pool.get("activated_at", now)) + MATCHMAKING["POOL_COMPLETE_S"],
-               now + _round_time_left_s())
 
 def _release_task(task_id: str, client_key: str, now: float) -> Tuple[str, Optional[dict]]:
     """A member gives its task back.  Returns ("released" | "not_member" | "already_submitted",
@@ -4235,14 +4050,14 @@ def _rescue_seat_fits(pool: dict, client_key: str, hw_sig: tuple, now: float) ->
     hw = client_hardware.get(client_key) or {}
     if pool.get("target_deltanet_kernel") == "fla" and (hw.get("deltanet_kernel") or "").strip().lower() != "fla":
         return False
-    # The pool's LR schedule was negotiated with its members (_pool_target_lr/_warmup_steps): an
+    # The pool's LR schedule was negotiated with its members (SIZER.target_lr, target_warmup_steps): an
     # older client that can't follow it would train a different schedule than its partner.
     if int(pool.get("target_warmup_steps") or 0) > 0 and not hw.get("supports_target_warmup"):
         return False
     _lr = pool.get("target_lr")
     if _lr is not None and abs(float(_lr) - LEGACY_CLIENT_LR) > 1e-12 and not hw.get("supports_target_lr"):
         return False
-    tok_s = _measured_tok_s(hw, pool.get("target_autocast"))
+    tok_s = measured_tok_s(hw, pool.get("target_autocast"))
     if not tok_s: return False   # unmeasured: no way to tell whether it makes the deadline
     bs = CROSS_CHECK["TARGET_BATCH_SIZE"] or max(1, int(hw.get("bs") or 1))
     need_s = (int(pool.get("target_steps") or 0) * bs * MODEL_CONFIG["maxSeqLen"] / tok_s
@@ -8482,7 +8297,7 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
     # client already assigned to a live training pool MUST still be allowed to fetch its task
     # and weights so its partner is not stranded alone.
     _in_active_training = _reconcile_training_assignment(client_key, hw["deltanet_kernel"])
-    _left = _round_time_left_s()
+    _left = SIZER.round_time_left_s()
     if not _in_active_training and _left < ROUND_END_MIN_TRAIN_S + ROUND_END_MARGIN_S:
         return Response(content=json.dumps({
             "status": "wait",

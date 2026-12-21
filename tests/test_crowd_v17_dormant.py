@@ -742,11 +742,10 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
             "_cohort_seed": lambda pid: 42,
             "COMPAT": SimpleNamespace(target_autocast=lambda pool: "bf16", target_optimizer=lambda pool: "adamw8bit",
                                       target_deltanet_kernel=lambda pool, ac=None: "fla"),
-            "_pool_target_warmup_steps": lambda pool: 0,
-            "_pool_target_lr": lambda pool: 3e-4,
-            "_throughput_step_cap": lambda pid, clients, steps, precision=None: (steps, 4000.0, False, ""),
-            "_round_step_cap": lambda pid, clients, steps, precision=None: (steps, ""),
-            "_round_time_left_s": lambda: 3600.0,
+            "SIZER": SimpleNamespace(
+                target_warmup_steps=lambda pool: 0, target_lr=lambda pool: 3e-4, round_time_left_s=lambda: 3600.0,
+                throughput_step_cap=lambda pid, clients, steps, precision=None: (steps, 4000.0, False, ""),
+                round_step_cap=lambda pid, clients, steps, precision=None: (steps, "")),
             "_persist_pool_activated": lambda pool: None,
         }
         _load(("_reconcile_chunk_indices", "_ensure_dataset_initialized", "_activate_pool"), ns)
@@ -856,7 +855,7 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
             "COMPAT": Compatibility(client_hardware, bf16="strict", model_version="v1.7"),
             "norm_opt": norm_opt,
             "_pool_contains_same_actor": lambda pool, ck: False,
-            "_measured_tok_s": lambda hw, ac=None: 4000.0,
+            "measured_tok_s": lambda hw, ac=None: 4000.0,
         }
         _load(("_release_task", "_rescue_seat_fits"), ns)
 
