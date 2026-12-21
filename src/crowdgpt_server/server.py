@@ -198,6 +198,11 @@ from crowdgpt_server.client_ip import TRUSTED_PROXY_NETS, get_client_ip, peer_in
 from crowdgpt_server.auth import router as auth_router
 from crowdgpt_server.auth.dependencies import get_client_key, user_id_from_key
 from crowdgpt_server.public_records import router as records_router
+from crowdgpt_server.geo import router as geo_router
+from crowdgpt_server.geo.dependencies import LiveClients
+from crowdgpt_server.geo.lookup import CountryLookup
+from crowdgpt_server.geo.service import stamp_client_country
+from crowdgpt_server.geo.store import CountryStore
 from crowdgpt_server.leaderboards import router as leaderboards_router
 from crowdgpt_server.proposals import router as proposals_router
 from crowdgpt_server.auth.dependencies import get_current_user
@@ -2975,197 +2980,8 @@ def _pool_target_lr(pool: dict) -> float:
     return configured
 
 # ============ CLIENT IDENTITY ============
-# ════════════════════════════════════════════════════════════════════
-# DROP-IN: country detection from Cloudflare CF-IPCountry
-# ════════════════════════════════════════════════════════════════════
-
-# ══════════════════════════════════════════════════════════════════════
-# PATCH: IP-based country lookup (fallback when cf-ipcountry unavailable)
-# Install one of:
-#   pip install iptocc     # ~2 MB, data bundled, no external file
-#   pip install geoip2     # needs GeoLite2-Country.mmdb next to server.py
-# ══════════════════════════════════════════════════════════════════════
-_GEOIP_BACKEND = None
-_IPT_OCC_LOOKUP = None
-_GEOIP2_READER  = None
-
-try:
-    from iptocc import country_code as _IPT_OCC_LOOKUP  # noqa: F401
-    _GEOIP_BACKEND = "iptocc"
-except ImportError:
-    _IPT_OCC_LOOKUP = None
-    try:
-        import geoip2.database as _geoip2  # noqa: F401
-        _mmdb = BASE_DIR / "GeoLite2-Country.mmdb"
-        if _mmdb.exists():
-            _GEOIP2_READER = _geoip2.Reader(str(_mmdb))
-            _GEOIP_BACKEND = "geoip2"
-    except ImportError:
-        _geoip2 = None
-        _GEOIP2_READER = None
-
-if _GEOIP_BACKEND:
-    log.info(f"🌍 IP country fallback: {_GEOIP_BACKEND}")
-else:
-    log.info("🌍 IP country fallback: DISABLED (pip install iptocc to enable)")
-
-
-def _lookup_country_by_ip(ip: str) -> Optional[str]:
-    """Best-effort ISO-3166 alpha-2 country from an IP. Returns None on miss."""
-    if not ip or ip == "unknown":
-        return None
-    ip = ip.strip("[]")
-    if _GEOIP_BACKEND == "iptocc" and _IPT_OCC_LOOKUP is not None:
-        try:
-            cc = _IPT_OCC_LOOKUP(ip)
-            if cc and len(cc) == 2 and cc.upper() != "XX":
-                return cc.upper()
-        except Exception:
-            return None
-    elif _GEOIP_BACKEND == "geoip2" and _GEOIP2_READER is not None:
-        try:
-            resp = _GEOIP2_READER.country(ip)
-            if resp and resp.country.iso_code:
-                return resp.country.iso_code.upper()
-        except Exception:
-            return None
-    return None
-
-
-# ══════════════════════════════════════════════════════════════════════
-# PATCH: persistent country store (survives restart, powers mode=all_time)
-# ══════════════════════════════════════════════════════════════════════
-USER_COUNTRIES_FILE = DATA_DIR / "user_countries.json"
-user_countries: Dict[str, dict] = {}
-user_countries_lock = threading.Lock()
-_country_save_pending = False
-
-
-def _canonical_country_id(client_key: str) -> str:
-    """Dedup per user (3 devices → 1 person). Anonymous stays per-IP."""
-    uid = user_id_from_key(client_key)   # resolved at runtime, fine
-    return f"user:{uid}" if uid else client_key
-
-
-def _load_user_countries():
-    global user_countries
-    try:
-        if USER_COUNTRIES_FILE.exists():
-            with open(USER_COUNTRIES_FILE, "r", encoding="utf-8") as f:
-                user_countries = json.load(f)
-            log.info(f"🌍 Loaded {len(user_countries)} persisted country entries")
-    except Exception as e:
-        log.warning(f"country load failed: {e}")
-        user_countries = {}
-
-
-def _save_user_countries():
-    global _country_save_pending
-    _country_save_pending = False
-    try:
-        with user_countries_lock:
-            snapshot = dict(user_countries)
-        tmp = USER_COUNTRIES_FILE.with_suffix(".tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(snapshot, f, indent=2, sort_keys=True)
-        os.replace(tmp, USER_COUNTRIES_FILE)
-    except Exception as e:
-        log.warning(f"country save failed: {e}")
-
-
-def _schedule_country_save():
-    """Debounce: at most one disk write per 60s, covering all changes."""
-    global _country_save_pending
-    with user_countries_lock:
-        if _country_save_pending:
-            return
-        _country_save_pending = True
-    t = threading.Timer(60.0, _save_user_countries)
-    t.daemon = True
-    t.start()
-
-
-def _record_user_country(client_key: str, cc: str, ip: str = ""):
-    now = time.time()
-    cid = _canonical_country_id(client_key)
-    with user_countries_lock:
-        entry = user_countries.get(cid)
-        if entry:
-            entry["country"]   = cc
-            entry["last_seen"] = now
-            if ip: entry["last_ip"] = ip
-        else:
-            user_countries[cid] = {
-                "country":    cc,
-                "first_seen": now,
-                "last_seen":  now,
-                "last_ip":    ip or "",
-            }
-    _schedule_country_save()
-
-def get_client_country(request: Request) -> Optional[str]:
-    """Prefer cf-ipcountry when the peer is trusted.
-    Fall back to IP-based lookup so this works even without Cloudflare."""
-    raw = request.headers.get("cf-ipcountry")
-    if raw:
-        cc = raw.strip().upper()
-        if len(cc) == 2 and cc != "XX":
-            if peer_in_trusted(request):
-                return cc
-    return _lookup_country_by_ip(get_client_ip(request))
-
-
-try:
-    import pycountry as _pycountry
-except ImportError:
-    _pycountry = None
-
-_ALPHA2_NUMERIC: Optional[dict] = None
-
-def _alpha2_to_numeric(cc: str) -> Optional[str]:
-    """'US' -> '840'. pycountry when available, else a built-in fallback
-    for the ~60 most likely countries (enough to render the map even
-    if you don't install pycountry)."""
-    global _ALPHA2_NUMERIC
-    if _ALPHA2_NUMERIC is None:
-        m: dict = {}
-        if _pycountry is not None:
-            for c in _pycountry.countries:
-                a, n = getattr(c, "alpha_2", None), getattr(c, "numeric", None)
-                if a and n:
-                    m[a.upper()] = n
-        if not m:
-            m = {
-                "US":"840","GB":"826","FR":"250","DE":"276","JP":"392","CN":"156",
-                "IN":"356","BR":"076","RU":"643","CA":"124","AU":"036","NL":"528",
-                "ES":"724","IT":"380","KR":"410","MX":"484","PL":"616","SE":"752",
-                "NO":"578","FI":"246","DK":"208","CH":"756","AT":"040","BE":"056",
-                "IE":"372","PT":"620","GR":"300","TR":"792","IL":"376","AE":"784",
-                "SA":"682","ZA":"710","NG":"566","EG":"818","KE":"404","AR":"032",
-                "CL":"152","CO":"170","PE":"604","VE":"862","UA":"804","CZ":"203",
-                "RO":"642","HU":"348","BG":"100","SG":"702","MY":"458","TH":"764",
-                "VN":"704","PH":"608","ID":"360","NZ":"554","HK":"344","TW":"158",
-                "XK":"383",
-            }
-        _ALPHA2_NUMERIC = m
-    return _ALPHA2_NUMERIC.get((cc or "").upper())
-
-
-def stamp_client_country(request: Request) -> Optional[str]:
-    """Stamp client_hardware[ck]['country'] and persist to user_countries.
-    Cheap, idempotent, safe to call on every request."""
-    try:
-        cc = get_client_country(request)
-        if not cc:
-            return None
-        ck = get_client_key(request)
-        hw = client_hardware.get(ck)
-        if hw is not None and hw.get("country") != cc:
-            hw["country"] = cc
-        _record_user_country(ck, cc, get_client_ip(request))
-        return cc
-    except Exception:
-        return None
+COUNTRY_LOOKUP = CountryLookup(BASE_DIR / "GeoLite2-Country.mmdb")
+COUNTRIES = CountryStore(DATA_DIR / "user_countries.json")
 
 def _banned_reason(request: Request) -> Optional[str]:
     ck = get_client_key(request)
@@ -9018,6 +8834,10 @@ app.include_router(records_router.router)
 app.state.leaderboard_file = BASE_DIR / "leaderboard.json"
 app.include_router(leaderboards_router.router)
 app.include_router(proposals_router.router)
+app.state.countries = COUNTRIES
+app.state.live_clients = LiveClients(active=active_clients, hardware=client_hardware,
+                                     round_state=round_state, config=FL_CONFIG)
+app.include_router(geo_router.router)
 @app.middleware("http")
 async def _measure_control_plane(request: Request, call_next):
     """Count control-plane bytes; bulk object PUTs are deliberately excluded."""
@@ -9095,58 +8915,10 @@ async def _count_refusals(request: Request, call_next):
 
 @app.middleware("http")
 async def _stamp_country_middleware(request: Request, call_next):
-    stamp_client_country(request)
+    stamp_client_country(request, COUNTRY_LOOKUP, COUNTRIES, client_hardware)
     response = await call_next(request)
-    stamp_client_country(request)
+    stamp_client_country(request, COUNTRY_LOOKUP, COUNTRIES, client_hardware)
     return response
-
-@app.get("/api/geo")
-def api_geo(mode: str = "active"):
-    """
-    mode=active      → clients seen within IP_TIMEOUT_S  (live)
-    mode=round       → clients participating in current round
-    mode=registered  → all client_hardware entries with a country (in-memory)
-    mode=all_time    → every client ever seen, dedup'd per user (persisted)
-    """
-    if mode not in ("active", "round", "registered", "all_time"):
-        mode = "active"
-    now = time.time()
-    alpha_counts: Dict[str, int] = {}
-
-    if mode == "all_time":
-        with user_countries_lock:
-            for entry in user_countries.values():
-                cc = entry.get("country")
-                if cc:
-                    alpha_counts[cc] = alpha_counts.get(cc, 0) + 1
-    else:
-        if mode == "active":
-            keys = [ck for ck, ts in list(active_clients.items())
-                    if now - ts <= FL_CONFIG["IP_TIMEOUT_S"]]
-        elif mode == "round":
-            keys = list(round_state.get("participating_clients", {}).keys())
-        else:  # registered
-            keys = list(client_hardware.keys())
-        for ck in keys:
-            cc = (client_hardware.get(ck) or {}).get("country")
-            if cc:
-                alpha_counts[cc] = alpha_counts.get(cc, 0) + 1
-
-    numeric_counts: Dict[str, int] = {}
-    for cc, n in alpha_counts.items():
-        num = _alpha2_to_numeric(cc)
-        if num:
-            numeric_counts[num] = numeric_counts.get(num, 0) + n
-
-    return {
-        "mode": mode,
-        "window_s": FL_CONFIG["IP_TIMEOUT_S"] if mode == "active" else None,
-        "total": sum(alpha_counts.values()),
-        "by_alpha2":  dict(sorted(alpha_counts.items(),  key=lambda kv: (-kv[1], kv[0]))),
-        "by_numeric": dict(sorted(numeric_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
-        "generatedAt": datetime.now(timezone.utc).isoformat(),
-    }
-
 
 @app.get("/api/admin/geo_debug")
 def admin_geo_debug(request: Request, secret: str = ""):
@@ -9155,7 +8927,7 @@ def admin_geo_debug(request: Request, secret: str = ""):
     now = time.time()
     peer = request.client.host if request.client else "?"
     return {
-        "backend": _GEOIP_BACKEND or "disabled",
+        "backend": COUNTRY_LOOKUP.backend or "disabled",
         "self": {
             "peer_ip":          peer,
             "is_trusted":       peer_in_trusted(request),
@@ -9163,13 +8935,13 @@ def admin_geo_debug(request: Request, secret: str = ""):
             "cf_ipcountry":     request.headers.get("cf-ipcountry"),
             "cf_connecting":    request.headers.get("cf-connecting-ip"),
             "resolved_ip":      get_client_ip(request),
-            "resolved_country": get_client_country(request),
+            "resolved_country": COUNTRY_LOOKUP.for_request(request),
         },
         "counts": {
             "active_clients":           len(active_clients),
             "client_hardware":          len(client_hardware),
             "hardware_with_country":    sum(1 for hw in client_hardware.values() if hw.get("country")),
-            "user_countries_persisted": len(user_countries),
+            "user_countries_persisted": len(COUNTRIES.entries),
         },
         "sample_hardware": [
             {"ck": ck[:40], "country": hw.get("country"),
@@ -9190,7 +8962,7 @@ def admin_test_country(request: Request = None, secret: str = "", client_key: st
     hw["country"] = cc
     hw["last_seen"] = time.time()
     active_clients[client_key] = time.time()
-    _record_user_country(client_key, cc, "0.0.0.0")
+    COUNTRIES.record(client_key, cc, "0.0.0.0")
     return {"ok": True, "client_key": client_key, "country": cc}
 
 # Auth is a Bearer header, never a cookie, so cross-origin requests never need credentials. With
@@ -10652,8 +10424,8 @@ def admin_ban_user(request: Request = None, secret: str = "", user_id: str = "",
         user = USERS.db["users"].get(user_id)
         if not user: raise HTTPException(404, "User not found")
         # Tasks never record the requester's IP; the country tracker keeps the last one seen.
-        with user_countries_lock:
-            last_ip = (user_countries.get(f"user:{user_id}") or {}).get("last_ip")
+        with COUNTRIES.lock:
+            last_ip = (COUNTRIES.entries.get(f"user:{user_id}") or {}).get("last_ip")
         ips = {last_ip} if last_ip else set()
         banned_users[user_id] = {"username": user["username"], "reason": reason,
             "bannedAt": time.time(), "until": until, "ips": list(ips)}
@@ -10949,7 +10721,7 @@ async def startup():
     _release_weight_snapshot()     # lazy: built by _weight_snapshot_for on the first /fl/task that needs it
     # Registered only now: an exit before state is loaded must not overwrite real files with empty state.
     atexit.register(emergency_save)
-    _load_user_countries() 
+    COUNTRIES.load()
     initialize_dataset(); _ensure_permutation(); _crash_recovery()
     restored = _restore_orchestrator_state()
     # The round duration is configuration, not saved state.  MAX_ROUND_HOURS has no other
