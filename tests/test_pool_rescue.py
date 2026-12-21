@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional, Tuple
+from unittest import mock
 
 from crowdgpt_server.auth.dependencies import user_id_from_key
 from crowdgpt_server.model.state import ModelState
@@ -54,7 +55,7 @@ def _ns(round_left_s=7200.0, **over):
         "CROWDGPT_MAX_STALE_STEPS": 64,
         "MODEL": ModelState(step=100),
         "PUB": _Pub(),
-        "_persist_pool_weight_step": lambda pool: None,
+        "POOL_STORE": mock.Mock(),
         "norm_opt": norm_opt, "measured_tok_s": measured_tok_s,
     }
     ns.update(over)
@@ -201,7 +202,6 @@ class TakeSeatTests(unittest.TestCase):
                  user_id_from_key=user_id_from_key,
                  MODEL_CONFIG={"maxSeqLen": 2048}, ORCH=None,
                  LEGACY_CLIENT_LR=1e-4,
-                 _persist_pool_join=lambda p, c: None, _persist_pool_removed=lambda pid: None,
                  _clear_waiting=lambda c: None)
         ns["COMPAT"] = Compatibility(ns["client_hardware"], bf16="arch", model_version="v1.6")
         self.ns = _load(TAKE, ns)
@@ -400,7 +400,6 @@ class CleanupTickTests(unittest.TestCase):
         ns = _ns(pool_lock=threading.Lock(), pools={}, client_pool_map={}, active_clients={},
                  FL_CONFIG={"IP_TIMEOUT_S": 900},
                  _spawn_pool_completion=self.spawned.append,
-                 _persist_pool_removed=lambda pid: None,
                  _persist_pool_verdicts=lambda pool, survivors: None,
                  POOL_TIMES=SimpleNamespace(ended=lambda pool, outcome, now=None: self.ended.append(outcome)))
         self.ended = []
@@ -550,7 +549,7 @@ class ReleaseTaskTests(unittest.TestCase):
     def setUp(self):
         ns = _ns(pool_lock=threading.Lock(), pools={}, client_pool_map={},
                  round_state={"current_round": 7}, db={"tasks": {"t1": {"round": 7, "poolId": "p1"}}},
-                 _persist_pool_removed=lambda pid: None, ORCH=None,
+                 ORCH=None,
                  POOL_TIMES=SimpleNamespace(ended=lambda pool, outcome, now=None: self.ended.append(outcome)))
         self.ended = []
         self.ns = _load(("_release_task", "_after_member_left", "_maybe_complete_pool",
@@ -600,11 +599,8 @@ class ReleaseTaskTests(unittest.TestCase):
         self.assertEqual(json.dumps(self.p1, sort_keys=True), before)
 
     def test_release_tells_the_orchestrator(self):
-        left = []
-        self.ns["ORCH"] = type("O", (), {"scheduling": type("S", (), {
-            "leave_pool": staticmethod(lambda pid, ck: left.append((pid, ck)))})})
         self._release()
-        self.assertEqual(left, [("p1", "b")])
+        self.ns["POOL_STORE"].left.assert_called_once_with("p1", "b")
 
     def test_release_twice_is_harmless(self):
         self._release()

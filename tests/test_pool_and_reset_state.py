@@ -146,8 +146,7 @@ class BanFreesPoolSeatTest(unittest.TestCase):
             "_delta_metadata": lambda p: {"nodeKey": "user:u1" if p == str(mine) else "user:u2"},
             "pools": pools, "client_pool_map": {"user:u1": "pair", "user:u2": "pair"},
             "user_id_from_key": lambda k: k.split(":", 1)[1],
-            "_persist_pool_removed": removed.append,
-            "_persist_pool_join": lambda pool, c: joined.append(c),
+            "POOL_STORE": SimpleNamespace(removed=removed.append, joined=lambda pool, c: joined.append(c)),
         }
         _load(("_purge_user_work",), ns)
         self.assertEqual(ns["_purge_user_work"]("u1"), 2)

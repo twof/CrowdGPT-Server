@@ -19,10 +19,10 @@ import pytest
 from crowdgpt_server.orchestrator import Orchestrator  # noqa: E402
 
 from crowdgpt_server.model.state import ModelState
+from crowdgpt_server.pools.store import PoolStore
 from server_source import SERVER_PY
 TREE = ast.parse(SERVER_PY.read_text(encoding="utf-8"))
-FUNCS = ("_persist_round_state", "_persist_pool_created", "_persist_pool_join", "_persist_pool_activated",
-         "_persist_pool_weight_step", "_persist_pool_removed", "_persist_submission",
+FUNCS = ("_persist_round_state", "_persist_submission",
          "_restore_orchestrator_state", "_build_task_payload", "_maybe_complete_pool", "_pool_cleanup_tick",
          "_task_alive_for", "_stale_pool_scale", "_after_member_left", "_open_rescue_seat", "_rescue_deadline")
 A, B, C = "user:a:dev:1", "user:b:dev:1", "user:c:dev:1"
@@ -56,6 +56,7 @@ class Server:
             "FL_CONFIG": {"IP_TIMEOUT_S": 900}, "STALE_DAMP_HALF_STEPS": 32.0,
             "_spawn_pool_completion": self.completed.append,
         }
+        self.ns["POOL_STORE"] = PoolStore(self.orch.scheduling, self.ns["round_state"])
         found = {n.name for n in TREE.body if isinstance(n, ast.FunctionDef)}
         assert not set(FUNCS) - found, f"server.py does not define {set(FUNCS) - found}"
         body = [n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name in FUNCS]
@@ -71,12 +72,12 @@ class Server:
         pool = {"pool_id": pid, "clients": list(clients), "hardware_sig": ("CUDA", 2, "bf16", "adamw8bit"),
                 "status": "forming", "created_at": now - 60, "last_activity": now,
                 "round": self.round_state["current_round"], "deltas": {}}
-        self._persist_pool_created(pool)
+        self.POOL_STORE.created(pool)
         pool.update(status="training", chunk_idx=11, task_id=f"task_{pid}", target_seed=3, target_steps=500,
                     target_autocast="bf16", target_optimizer="adamw8bit", target_lr=1e-4,
                     target_warmup_steps=0, activated_at=now)
         if base_step is not None: pool["base_step"] = base_step
-        self._persist_pool_activated(pool)
+        self.POOL_STORE.activated(pool)
         self.pools[pid] = pool
         for c in clients: self.client_pool_map[c] = pid
         return pool
@@ -219,7 +220,7 @@ def test_weight_step_is_written_only_when_it_changes(tmp_path):
     srv = Server(tmp_path, step=100)
     pool = srv.train("p1", A, B, base_step=100)
     writes = []
-    srv.ns["_persist_pool_weight_step"] = lambda p: writes.append(p["weight_step"])
+    srv.POOL_STORE.weight_step = lambda p: writes.append(p["weight_step"])
     _hand_out(srv, pool, A, hf_step=84)
     _hand_out(srv, pool, B, hf_step=84)
     _hand_out(srv, pool, B, hf_step=90)

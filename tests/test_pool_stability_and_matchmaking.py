@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Dict, Optional
+from unittest import mock
 
 from crowdgpt_server import pool_policy as POOL_POLICY
 
@@ -172,9 +173,7 @@ class SafeMatchmakingFallbackTests(unittest.TestCase):
                 "FALLBACK_WAIT_S": fallback_wait_s,
             },
             "POWER": {"JOIN_ANY_POOL": False},
-            "_persist_pool_created": lambda p: None,
-            "_persist_pool_join": lambda p, c: None,
-            "_persist_pool_removed": lambda pid: None,
+            "POOL_STORE": mock.Mock(),
             "_starved_peer_waiting": lambda p: False,
             "_activated": activated,
         }

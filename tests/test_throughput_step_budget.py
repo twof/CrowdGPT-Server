@@ -19,6 +19,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Dict, List, Optional, Tuple
+from unittest import mock
 
 from crowdgpt_server.dataset.state import DatasetState
 from crowdgpt_server.pools.sizing import TaskSizer, measured_tok_s
@@ -71,7 +72,7 @@ def _load(fraction=FRACTION, unmeasured=UNMEASURED, unmeasured_cpu=UNMEASURED_CP
         "HARDEN": {"MAX_TOKENS_PER_SEC": 1_000_000.0},
         "COMPAT": SimpleNamespace(target_autocast=lambda pool: "bf16", target_optimizer=lambda pool: "adamw_fp32",
                                   target_deltanet_kernel=lambda pool, ac=None: None),
-        "db": {"tasks": {}}, "_persist_pool_activated": lambda pool: None,
+        "db": {"tasks": {}}, "POOL_STORE": mock.Mock(),
         "PUB": _Pub(),
     }
     ns["SIZER"] = TaskSizer(ns["client_hardware"], round_state=ns["round_state"], cross_check=ns["CROSS_CHECK"],

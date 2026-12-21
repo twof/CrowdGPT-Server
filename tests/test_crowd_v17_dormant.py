@@ -13,6 +13,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Dict, List, Optional, Tuple
+from unittest import mock
 
 import numpy as np
 import torch
@@ -21,6 +22,7 @@ from crowdgpt_server.model.norm import flat_norm
 from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.dataset.state import DatasetState
 from crowdgpt_server.pools.compat import Compatibility, norm_opt
+from crowdgpt_server.pools.store import PoolStore
 from server_source import SERVER_PY as SERVER
 SOURCE = SERVER.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE)
@@ -561,9 +563,7 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
                     admission=SimpleNamespace(load_all=lambda r: {}),
                     submission=SimpleNamespace(load_submissions=lambda round_no: []),
                 )
-                persist_ns = {"ORCH": orch_stub, "log": log}
-                _load(("_persist_pool_activated",), persist_ns)
-                persist_ns["_persist_pool_activated"]({
+                PoolStore(sched, {"current_round": 7}).activated({
                     "pool_id": "p_fla", "status": "training", "chunk_idx": 4,
                     "task_id": "round_7_p_fla", "target_seed": 42,
                     "target_autocast": "bf16", "target_optimizer": "adamw8bit",
@@ -746,7 +746,7 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
                 target_warmup_steps=lambda pool: 0, target_lr=lambda pool: 3e-4, round_time_left_s=lambda: 3600.0,
                 throughput_step_cap=lambda pid, clients, steps, precision=None: (steps, 4000.0, False, ""),
                 round_step_cap=lambda pid, clients, steps, precision=None: (steps, "")),
-            "_persist_pool_activated": lambda pool: None,
+            "POOL_STORE": mock.Mock(),
         }
         _load(("_reconcile_chunk_indices", "_ensure_dataset_initialized", "_activate_pool"), ns)
         pool = {"pool_id": "p_cold", "clients": ["u1"], "status": "forming", "deltas": {}}
@@ -850,7 +850,7 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
             "db": {"tasks": {"round_1_p_fla": {"poolId": "p_fla", "round": 1}}},
             "ORCH": None,
             "POOL_TIMES": SimpleNamespace(ended=lambda *a, **kw: None),
-            "_persist_pool_removed": lambda *a, **kw: None,
+            "POOL_STORE": mock.Mock(),
             "_after_member_left": lambda pool, why, now: False,
             "COMPAT": Compatibility(client_hardware, bf16="strict", model_version="v1.7"),
             "norm_opt": norm_opt,

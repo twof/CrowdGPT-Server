@@ -221,6 +221,7 @@ from crowdgpt_server.pools.gpu import force_fp32_arch, gpu_arch_class, gpu_card_
 from crowdgpt_server.pools.lag import PoolLag
 from crowdgpt_server.pools.sizing import DEFAULT_TARGET_WARMUP_STEPS, LEGACY_CLIENT_LR, MAX_TARGET_LR, MAX_TARGET_WARMUP_STEPS, TaskSizer, measured_tok_s
 from crowdgpt_server.pools.state import PoolState
+from crowdgpt_server.pools.store import PoolStore
 from crowdgpt_server.pools.times import PoolTimes
 from crowdgpt_server.status import router as status_router
 from crowdgpt_server.status.dependencies import ServerInfo
@@ -1772,57 +1773,7 @@ def _persist_round_state(state: str = "open"):
     except Exception as e:
         log.warning(f"⚠️ round state persist failed: {e}")
 
-def _persist_pool_created(pool: dict):
-    if ORCH is None: return
-    try:
-        ORCH.scheduling.create_pool(pool["pool_id"], pool.get("round", round_state["current_round"]),
-                                    pool["clients"][0], hardware_sig=pool.get("hardware_sig", ()),
-                                    status=pool.get("status", "forming"),
-                                    created_at=pool.get("created_at"))
-        for i, c in enumerate(pool.get("clients", [])[1:], start=1):
-            ORCH.scheduling.join_pool(pool["pool_id"], c, i)
-        if pool.get("power"): ORCH.scheduling.set_pool_status(pool["pool_id"], pool["status"], power=True)
-    except Exception as e:
-        log.warning(f"⚠️ pool persist failed for {pool.get('pool_id')}: {e}")
-
-def _persist_pool_join(pool: dict, client_key: str):
-    if ORCH is None: return
-    try:
-        ORCH.scheduling.join_pool(pool["pool_id"], client_key, len(pool["clients"]) - 1)
-    except Exception as e:
-        log.warning(f"⚠️ pool join persist failed: {e}")
-
-def _persist_pool_activated(pool: dict):
-    if ORCH is None: return
-    try:
-        ORCH.scheduling.activate_pool(
-            pool["pool_id"], chunk_idx=pool.get("chunk_idx"), task_id=pool.get("task_id"),
-            target_seed=pool.get("target_seed"), target_autocast=pool.get("target_autocast"),
-            target_optimizer=pool.get("target_optimizer"), target_steps=pool.get("target_steps"),
-            target_lr=pool.get("target_lr"),
-            target_warmup_steps=pool.get("target_warmup_steps"),
-            target_deltanet_kernel=pool.get("target_deltanet_kernel"),
-            base_step=pool.get("base_step"))
-        if pool.get("power"): ORCH.scheduling.set_pool_status(pool["pool_id"], pool["status"], power=True)
-    except Exception as e:
-        log.warning(f"⚠️ pool activation persist failed: {e}")
-
-def _persist_pool_weight_step(pool: dict):
-    if ORCH is None: return
-    try: ORCH.scheduling.set_pool_weight_step(pool["pool_id"], pool["weight_step"])
-    except Exception as e: log.warning(f"⚠️ pool weight step persist failed: {e}")
-
-def _persist_pool_status(pool: dict, status: Optional[str] = None):
-    if ORCH is None: return
-    try:
-        ORCH.scheduling.set_pool_status(pool["pool_id"], status or pool["status"], power=bool(pool.get("power")))
-    except Exception as e:
-        log.warning(f"⚠️ pool status persist failed: {e}")
-
-def _persist_pool_removed(pool_id: str):
-    if ORCH is None: return
-    try: ORCH.scheduling.remove_pool(pool_id)
-    except Exception as e: log.warning(f"⚠️ pool removal persist failed: {e}")
+POOL_STORE = PoolStore(ORCH.scheduling if ORCH is not None else None, round_state)
 
 def _persist_agg_queued(entry: dict) -> None:
     """Record a pool waiting for its online aggregation, so a restart does not lose it."""
@@ -2845,9 +2796,9 @@ def _purge_user_work(user_id: str) -> int:
                     pool["clients"].remove(c)
                     if client_pool_map.get(c) == pid: client_pool_map.pop(c, None)
                 if gone and not pool["clients"]:
-                    pools.pop(pid, None); _persist_pool_removed(pid)
+                    pools.pop(pid, None); POOL_STORE.removed(pid)
                 elif gone:
-                    _persist_pool_join(pool, pool["clients"][0])
+                    POOL_STORE.joined(pool, pool["clients"][0])
             for ck in list(pool["deltas"].keys()):
                 if user_id_from_key(ck) == user_id:
                     try: os.remove(pool["deltas"][ck])
@@ -3189,7 +3140,7 @@ def _activate_pool(pool: dict):
         DATASET.current_shard.update({"chunkIdx": chunk_idx, "shardId": pool_id,
             "assignedClients": list(pool["clients"]), "createdAt": int(time.time() * 1000),
             "round": round_state["current_round"], "consumed": False})
-    _persist_pool_activated(pool)
+    POOL_STORE.activated(pool)
     pace = {"tok_s": round(slowest_tok_s), "vram_steps": vram_steps} if slowest_tok_s else {}
     if tok_s_assumed: pace["tok_s_assumed"] = True
     PUB.event("pool_start", pool=pool_id, clients=len(pool["clients"]), chunk=chunk_idx, steps=target_steps, autocast=pool_autocast, target_lr=pool_lr, target_warmup_steps=pool_warmup, power_solo=bool(pool.get("power")), **pace)
@@ -3418,7 +3369,7 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
                                 f"{pool.get('task_id')} is gone — dropping it and re-matching")
                     pools.pop(pool["pool_id"], None)
                     client_pool_map.pop(client_key, None)
-                    _persist_pool_removed(pool["pool_id"])
+                    POOL_STORE.removed(pool["pool_id"])
                 elif pool["status"] == "forming" and len(pool["clients"]) > 1:
                     return pool
                 elif pool["status"] == "forming" and len(pool["clients"]) == 1:
@@ -3509,15 +3460,15 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
                 except ValueError: pass
                 if not existing_solo["clients"]:
                     pools.pop(existing_solo["pool_id"], None)
-                    _persist_pool_removed(existing_solo["pool_id"])
+                    POOL_STORE.removed(existing_solo["pool_id"])
                 else:
-                    _persist_pool_join(existing_solo, existing_solo["clients"][0])
-                    ORCH and ORCH.scheduling.leave_pool(existing_solo["pool_id"], client_key)
+                    POOL_STORE.joined(existing_solo, existing_solo["clients"][0])
+                    POOL_STORE.left(existing_solo["pool_id"], client_key)
                 log.info(f"🧹 {client_key}: releasing solo pool {existing_solo['pool_id']} → joining {best['pool_id']}")
             best["clients"].append(client_key)
             best["last_activity"] = time.time()
             client_pool_map[client_key] = best["pool_id"]
-            _persist_pool_join(best, client_key)
+            POOL_STORE.joined(best, client_key)
             n = len(best["clients"])
             if n > MATCHMAKING["POOL_SIZE"]:
                 best["overflow"] = int(best.get("overflow", 0)) + 1
@@ -3541,16 +3492,15 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
                     except ValueError: pass
                     if client_pool_map.get(client_key) == best["pool_id"]:
                         client_pool_map.pop(client_key, None)
-                    if ORCH is not None:
-                        try: ORCH.scheduling.leave_pool(best["pool_id"], client_key)
-                        except Exception: pass
+                    try: POOL_STORE.left(best["pool_id"], client_key)
+                    except Exception: pass
                     if existing_solo is not None:
                         if client_key not in existing_solo["clients"]:
                             existing_solo["clients"].append(client_key)
                         existing_solo["last_activity"] = time.time()
                         pools[existing_solo["pool_id"]] = existing_solo
                         client_pool_map[client_key] = existing_solo["pool_id"]
-                        _persist_pool_created(existing_solo)
+                        POOL_STORE.created(existing_solo)
                         return existing_solo
                     return {"pool_id": best["pool_id"], "clients": [], "status": "forming",
                             "round": round_state["current_round"]}
@@ -3567,7 +3517,7 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
             "round": round_state["current_round"], "deltas": {}}
         pools[pool_id] = new_pool
         client_pool_map[client_key] = pool_id
-        _persist_pool_created(new_pool)
+        POOL_STORE.created(new_pool)
         log.info(f"🆕 {client_key} → NEW pool {pool_id} "
                  f"(backend={hw_sig[0]}, autocast={hw_sig[2]}, optim={hw_sig[3]})")
         return new_pool
@@ -3592,7 +3542,7 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
     # when served from HF) so online staleness damping sees the true gradient delay.
     _prev_ws = pool.get("weight_step")
     pool["weight_step"] = min(int(_prev_ws), _reported_step) if _prev_ws is not None else _reported_step
-    if pool["weight_step"] != _prev_ws: _persist_pool_weight_step(pool)
+    if pool["weight_step"] != _prev_ws: POOL_STORE.weight_step(pool)
     _dn_kernel = pool.get("target_deltanet_kernel") or _task_meta.get("targetDeltaNetKernel")
     _eff_ac = str(pool.get("target_autocast") or CROSS_CHECK["TARGET_AUTOCAST"] or "").strip().lower()
     if _dn_kernel is None and globals().get("MODEL_VERSION") == "v1.7":
@@ -4013,15 +3963,14 @@ def _release_task(task_id: str, client_key: str, now: float) -> Tuple[str, Optio
         pool.setdefault("left", []).append(client_key)
         pool.setdefault("left_why", {})[client_key] = "released"
         if client_pool_map.get(client_key) == pid: client_pool_map.pop(client_key, None)
-        if ORCH is not None:
-            try: ORCH.scheduling.leave_pool(pid, client_key)
-            except Exception as e: log.warning(f"⚠️ pool leave persist failed: {e}")
+        try: POOL_STORE.left(pid, client_key)
+        except Exception as e: log.warning(f"⚠️ pool leave persist failed: {e}")
         log.info(f"↩️ {client_key}: handed task {task_id} back, leaving pool {pid} "
                  f"({len(pool['deltas'])} delta(s) in, {len(pool['clients'])} member(s) left)")
         if not pool["clients"] and not pool["deltas"]:
             POOL_TIMES.ended(pool, "abandoned", now)
             pools.pop(pid, None)
-            _persist_pool_removed(pid)
+            POOL_STORE.removed(pid)
             return "released", None
         return "released", (pool if _after_member_left(pool, "released", now) else None)
 
@@ -4076,12 +4025,12 @@ def _take_rescue_seat(client_key: str, hw_sig: tuple, existing_solo: Optional[di
         except ValueError: pass
         if not existing_solo["clients"]:
             pools.pop(existing_solo["pool_id"], None)
-            _persist_pool_removed(existing_solo["pool_id"])
+            POOL_STORE.removed(existing_solo["pool_id"])
     pool["clients"].append(client_key)
     pool["last_activity"] = now
     client_pool_map[client_key] = pool["pool_id"]
     pool["rescue"].update(open=False, by=client_key, taken_at=now)
-    _persist_pool_join(pool, client_key)
+    POOL_STORE.joined(pool, client_key)
     _clear_waiting(client_key)
     PUB.event("pool_rescue", pool=pool["pool_id"], state="taken", reason=pool["rescue"]["reason"])
     log.info(f"🛟 {client_key}: takes the rescue seat in pool {pool['pool_id']} "
@@ -4395,7 +4344,7 @@ def _complete_pool_sync(pool: dict):
     pool["completing_at"] = time.time()
     survivors = None; failed = False
     try:
-        _persist_pool_status(pool, "completing")
+        POOL_STORE.status(pool, "completing")
         survivors = _run_pool_cross_check(pool)
         _pub_pool_result(pool, survivors)
         # read the A3 metadata before taking the pool lock (it touches the delta headers on disk)
@@ -4470,7 +4419,7 @@ def _complete_pool_sync(pool: dict):
                 _persist_agg_queued(out_entry)
                 _online_agg_queue.append(out_entry)
             pools.pop(pool_id, None)
-            _persist_pool_removed(pool_id)
+            POOL_STORE.removed(pool_id)
         if out_entry is not None:
             if online:
                 _drain_online_agg_queue()
@@ -4483,7 +4432,7 @@ def _complete_pool_sync(pool: dict):
         log.error(f"❌ Pool {pool_id} completion failed: {e}")
         import traceback; traceback.print_exc()
         with pool_lock: pools.pop(pool_id, None)
-        _persist_pool_removed(pool_id)
+        POOL_STORE.removed(pool_id)
     pool["outcome"] = ("failed" if failed else "discarded" if not survivors
                        else "complete" if len(pool.get("deltas", {})) >= len(pool.get("clients", [])) else "partial")
 
@@ -4517,7 +4466,7 @@ def _pool_cleanup_tick():
                 if not alive:
                     log.info(f"🧹 Dissolving empty forming pool {pid} (ac={pool_ac})")
                     pools.pop(pid, None)
-                    _persist_pool_removed(pid)
+                    POOL_STORE.removed(pid)
                     continue
 
                 if len(alive) >= 2:
@@ -4554,7 +4503,7 @@ def _pool_cleanup_tick():
                     for c in pool["clients"]:
                         if client_pool_map.get(c) == pid: client_pool_map.pop(c, None)
                     pools.pop(pid, None)
-                    _persist_pool_removed(pid)
+                    POOL_STORE.removed(pid)
 
             elif pool["status"] == "training":
                 # A member that stopped polling will never deliver, so counting it in the
@@ -4578,7 +4527,7 @@ def _pool_cleanup_tick():
                         log.info(f"🧹 Pool {pid}: every member gone and no delta — dropping it and its rescue seat")
                         POOL_TIMES.ended(pool, "abandoned", now)
                         pools.pop(pid, None)
-                        _persist_pool_removed(pid)
+                        POOL_STORE.removed(pid)
                         continue
                     if _after_member_left(pool, "silent", now):
                         to_spawn.append(pool); continue
@@ -4601,7 +4550,7 @@ def _pool_cleanup_tick():
                             for c in pool["clients"]:
                                 if client_pool_map.get(c) == pid: client_pool_map.pop(c, None)
                             pools.pop(pid, None)
-                            _persist_pool_removed(pid)
+                            POOL_STORE.removed(pid)
                     continue
                 if age > MATCHMAKING["POOL_COMPLETE_S"]:
                     if n_deltas >= 1 and _maybe_complete_pool(pool): to_spawn.append(pool)
@@ -4611,7 +4560,7 @@ def _pool_cleanup_tick():
                         for c in pool["clients"]:
                             if client_pool_map.get(c) == pid: client_pool_map.pop(c, None)
                         pools.pop(pid, None)
-                        _persist_pool_removed(pid)
+                        POOL_STORE.removed(pid)
     for p in to_spawn: _spawn_pool_completion(p)
 
 # ============ MODEL WEIGHTS ============
@@ -7946,7 +7895,7 @@ app.state.live_clients = LIVE_CLIENTS
 app.include_router(geo_router.router)
 app.state.coordinator = Coordinator(round_state=round_state, round_lock=shard_lock,
                                     persist_round_state=_persist_round_state, purge_user_work=_purge_user_work,
-                                    persist_pool_removed=_persist_pool_removed,
+                                    persist_pool_removed=POOL_STORE.removed,
                                     refresh_status=lambda: update_and_save_status(push_hf=False), power_config=POWER)
 app.state.public_url = HARDEN["PUBLIC_URL"]
 app.include_router(moderation_router.router)
