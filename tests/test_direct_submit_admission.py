@@ -37,7 +37,8 @@ def _request(body, ip=PEER_IP, length=1024, token=None, device=None):
     if token: headers.append((b"authorization", f"Bearer {token}".encode()))
     if device: headers.append((b"x-client-device", device.encode()))
     scope = {"type": "http", "method": "POST", "path": "/fl/submit", "headers": headers,
-             "query_string": b"", "client": (ip, 40000), "server": ("testserver", 80), "scheme": "http"}
+             "query_string": b"", "client": (ip, 40000), "server": ("testserver", 80), "scheme": "http",
+             "app": server.app}
     return Request(scope, body)
 
 

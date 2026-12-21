@@ -22,7 +22,8 @@ except ImportError as _missing:  # pragma: no cover
 def _bearer(token, path="/auth/me", method="GET"):
     return Request({"type": "http", "method": method, "path": path, "query_string": b"",
                     "headers": [(b"authorization", f"Bearer {token}".encode())],
-                    "client": ("198.51.100.4", 40000), "server": ("testserver", 80), "scheme": "http"})
+                    "client": ("198.51.100.4", 40000), "server": ("testserver", 80), "scheme": "http",
+                    "app": server.app})
 
 
 def _sha(token):
