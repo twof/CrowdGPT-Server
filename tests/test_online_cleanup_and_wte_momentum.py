@@ -23,6 +23,7 @@ from unittest import mock
 
 import numpy as np
 
+from crowdgpt_server.model.state import ModelState
 from server_source import SERVER_PY
 SOURCE = SERVER_PY.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE, filename=str(SERVER_PY))
@@ -380,9 +381,7 @@ class DiskBackedWeightEmaTests(unittest.TestCase):
             "EMA_ENGRAM_FILE": tmpdir / "ema_engram.f32",
             "_EMA": {"ready": False, "has_engram": False, "updates": 0, "step": 0, "pending_dt": 0.0},
             "_ST_DTYPES": {"bf16": ("BF16", 2), "fp32": ("F32", 4), "fp16": ("F16", 2)},
-            "global_step": 100,
-            "global_weights": torch.full((model_size,), 2.0, dtype=torch.float32),
-            "global_engram_weights": torch.full((eng_size,), 5.0, dtype=torch.float32),
+            "MODEL": ModelState(step=100, weights=torch.full((model_size,), 2.0, dtype=torch.float32), engram_weights=torch.full((eng_size,), 5.0, dtype=torch.float32)),
             "HARDEN": {"MIN_FREE_DISK_UPLOAD_BYTES": 0},
             "_mem_guard": lambda *_a, **_kw: True,
             "_free_disk_bytes": lambda: 10**12,
@@ -413,8 +412,8 @@ class DiskBackedWeightEmaTests(unittest.TestCase):
 
                 # Apply 4 fractional steps of dt=0.25 with weights at 4.0 / 9.0:
                 # 4 steps of decay**0.25 must compound to exact single-step decay=0.8!
-                ns["global_weights"].fill_(4.0)
-                ns["global_engram_weights"].fill_(9.0)
+                ns["MODEL"].weights.fill_(4.0)
+                ns["MODEL"].engram_weights.fill_(9.0)
                 for s in range(1, 5):
                     d_eff = ns["_update_weight_ema"](0.25, 100 + s, chunk=7)
                     self.assertAlmostEqual(d_eff, 0.8 ** 0.25, places=6)
@@ -501,8 +500,8 @@ class DiskBackedWeightEmaTests(unittest.TestCase):
                     return real_stream(*args, **kwargs)
                 ns["_stream_ema_file_update"] = _counting_stream
 
-                ns["global_weights"].fill_(4.0)
-                ns["global_engram_weights"].fill_(9.0)
+                ns["MODEL"].weights.fill_(4.0)
+                ns["MODEL"].engram_weights.fill_(9.0)
                 # 9 small online pools of dt=0.05 (total 0.45 < 0.5): ZERO disk passes!
                 for s in range(1, 10):
                     self.assertIsNone(ns["_update_weight_ema"](0.05, 100 + s))
@@ -558,7 +557,7 @@ class HfOutboundRingBufferTests(unittest.TestCase):
             "hf_files_info": {},
             "_HF_REVISIONS": [],
             "_WEIGHT_SNAPSHOTS": {},
-            "global_step": 2670,
+            "MODEL": ModelState(step=2670),
             "_hf_resolve_url": lambda rev, fn: f"https://hf.co/{rev}/{fn}",
             "_refresh_hf_file_info": lambda rev: {
                 "model_bf16.safetensors": {"size": 1315574872, "sha256": f"m_{rev}"},
@@ -591,7 +590,7 @@ class HfOutboundRingBufferTests(unittest.TestCase):
 
     def test_post_restart_fallback_avoids_coordinator_stream_when_no_local_snapshot(self):
         ns = self._make_hf_ns(stale_steps=128)
-        ns["global_step"] = 2710
+        ns["MODEL"].step = 2710
         self.assertTrue(ns["_set_hf_revision"]("rev2710", 2710))
         # Restored pool has base_step=2705 (no local disk snapshot exists after restart)
         md = ns["_build_hf_weights_metadata"]("bf16", target_step=2705)
@@ -631,7 +630,7 @@ class OnlineThroughputAndStalenessTests(unittest.TestCase):
             "HF_ENABLED": True,
             "round_state": {"is_aggregating": False},
             "hf_upload_lock": lock,
-            "global_step": 3100,
+            "MODEL": ModelState(step=3100),
             "hf_revision_global_step": 3075,  # 25 steps behind (>= 20)
             "last_hf_upload_time": 1000.0,
             "_last_periodic_hf_attempt": 0.0,
@@ -742,7 +741,7 @@ class OnlineThroughputAndStalenessTests(unittest.TestCase):
             ns = _load_server_funcs(("_load_weight_ema_meta", "_load_f32_file_into_tensor"), {
                 "os": os, "json": json, "np": np, "torch": torch, "Path": Path, "log": log,
                 "MODEL_SIZE": 20, "EMA_WEIGHTS_FILE": ema_w, "EMA_ENGRAM_FILE": ema_e,
-                "global_engram_weights": ge,
+                "MODEL": ModelState(engram_weights=ge),
                 "_EMA": {"ready": False, "has_engram": False, "updates": 0, "step": 0, "pending_dt": 0.0},
                 "_drop_page_cache": lambda *_a, **_kw: None,
             })

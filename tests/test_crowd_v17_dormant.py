@@ -17,6 +17,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import torch
 
+from crowdgpt_server.model.state import ModelState
 from server_source import SERVER_PY as SERVER
 SOURCE = SERVER.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE)
@@ -577,7 +578,7 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
                 restore_ns = {
                     "os": os, "time": time, "log": log, "Optional": Optional,
                     "ORCH": orch_stub, "MODEL_VERSION": "v1.7",
-                    "global_step": 10, "LEGACY_CLIENT_LR": 1e-4,
+                    "MODEL": ModelState(step=10), "LEGACY_CLIENT_LR": 1e-4,
                     "CROSS_CHECK": {
                         "TARGET_LOCAL_STEPS": 500, "TARGET_BATCH_SIZE": 2,
                         "TARGET_ACCUM_STEPS": 8, "TARGET_AUTOCAST": "bf16",
@@ -848,7 +849,7 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
             "MATCHMAKING": {"RESCUE_DL_MARGIN_S": 300},
             "CROWDGPT_MAX_STALE_STEPS": 10,
             "LEGACY_CLIENT_LR": 1e-4,
-            "global_step": 10,
+            "MODEL": ModelState(step=10),
             "pool_lock": threading.RLock(),
             "pools": pools,
             "client_pool_map": client_pool_map,

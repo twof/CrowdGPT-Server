@@ -26,6 +26,7 @@ import numpy as np
 import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "CrowdGPT"))
 from crowdgpt_server import server  # noqa: E402
+from crowdgpt_server.model.state import ModelState  # noqa: E402
 
 MODEL_SIZE = 8
 ENG_DIM = 2
@@ -82,8 +83,8 @@ class UploadToAggregationTest(unittest.TestCase):
         deltas = Path(self.tmp) / "deltas"
         deltas.mkdir()
         self._saved = {k: getattr(server, k) for k in (
-            "MODEL_SIZE", "ENG_NUM_BUCKETS", "global_weights", "global_engram_weights",
-            "global_step", "get_current_user", "handle_checkpoints", "load_model_weights",
+            "MODEL_SIZE", "ENG_NUM_BUCKETS", "MODEL",
+            "get_current_user", "handle_checkpoints", "load_model_weights",
             "load_engram_weights", "round_state", "db", "pools", "task_tickets",
             "client_hardware", "ready_pools", "ORCH", "CLIENT_CODEC", "CLIENT_SPARSE_FRAC",
             "DENSE_DELTA_POLICY", "CROWDGPT_AGG_MODE", "CROWDGPT_OUTER_MOMENTUM",
@@ -111,9 +112,8 @@ class UploadToAggregationTest(unittest.TestCase):
         server.DELTA_TEMP_DIR = deltas
         server.MODEL_CONFIG["dim"] = ENG_DIM
         server.ENG_NUM_BUCKETS = ENG_BUCKETS
-        server.global_weights = torch.zeros(MODEL_SIZE, dtype=torch.float32)
-        server.global_engram_weights = torch.zeros(ENG_BUCKETS * ENG_DIM, dtype=torch.float32)
-        server.global_step = 0
+        server.MODEL = ModelState(weights=torch.zeros(MODEL_SIZE, dtype=torch.float32),
+                                  engram_weights=torch.zeros(ENG_BUCKETS * ENG_DIM, dtype=torch.float32))
         server.get_current_user = lambda req, users=None: None
         server.handle_checkpoints = lambda: None
         server.load_model_weights = lambda: None
@@ -561,7 +561,7 @@ class UploadToAggregationTest(unittest.TestCase):
         self.assertEqual(stats["tokens"], 1_000_000)
         server.apply_round_aggregation([{"pool_id": "p1", "chunk_idx": 0,
                                          "deltas": [(dpath, 1.0)], "target_steps": 64, **stats}])
-        applied = server.global_weights.clone()
+        applied = server.MODEL.weights.clone()
         # A 1-million-token pool has weight 1/4 of an estimated 4-million-token round.
         expect = torch.tensor(vec, dtype=torch.float32).to(torch.bfloat16).float() * (0.25 * 2.0)
         self.assertTrue(torch.allclose(applied, expect, atol=2e-3), (applied, expect))

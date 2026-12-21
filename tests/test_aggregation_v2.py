@@ -20,6 +20,7 @@ from unittest.mock import patch
 import numpy as np
 import torch
 from crowdgpt_server import server  # noqa: E402
+from crowdgpt_server.model.state import ModelState
 
 
 MODEL_SIZE = 8          # tiny stand-in for 657,787,392
@@ -75,9 +76,7 @@ class AggregationV2Test(unittest.TestCase):
             MODEL_SIZE=MODEL_SIZE,
             MODEL_CONFIG={**server.MODEL_CONFIG, "dim": ENG_DIM},
             ENG_NUM_BUCKETS=ENG_BUCKETS,
-            global_weights=torch.zeros(MODEL_SIZE, dtype=torch.float32),
-            global_engram_weights=torch.zeros(ENG_BUCKETS * ENG_DIM, dtype=torch.float32),
-            global_step=0,
+            MODEL=ModelState(weights=torch.zeros(MODEL_SIZE, dtype=torch.float32), engram_weights=torch.zeros(ENG_BUCKETS * ENG_DIM, dtype=torch.float32), step=0),
             CROSS_CHECK={**server.CROSS_CHECK, "TARGET_ACCUM_STEPS": 32,
                          "TARGET_TOKENS_PER_STEP": 0},
             FL_CONFIG={**server.FL_CONFIG, "WEIGHT_DECAY": 0.0, "SERVER_LR": 1.0,
@@ -112,7 +111,7 @@ class AggregationV2Test(unittest.TestCase):
         server.apply_round_aggregation([self.pool("a", [(p, 1.0)])])
         self.assertIsNone(self._last_event("anchor_step"))
         self.assertEqual(server.anchor_state_now()["level"], "disabled")
-        self.assertAlmostEqual(float(server.global_weights.sum()), 3.6, places=2)
+        self.assertAlmostEqual(float(server.MODEL.weights.sum()), 3.6, places=2)
 
     def test_anchor_step_fires_every_n_rounds_after_the_merge(self):
         """It must run once per N completed rounds, on the merged weights.
@@ -124,7 +123,7 @@ class AggregationV2Test(unittest.TestCase):
         seen = []
 
         def step():
-            seen.append((int(server.global_step), float(server.global_weights.sum())))
+            seen.append((int(server.MODEL.step), float(server.MODEL.weights.sum())))
             return 5.0
 
         saved = os.environ.pop("CROWDGPT_ANCHOR_EVERY", None)
@@ -133,7 +132,7 @@ class AggregationV2Test(unittest.TestCase):
             # Start from a non-trivial norm: from zero weights every round doubles
             # the norm (ratio 2.0 > the 1.5 band) and gets reverted, and a reverted
             # round correctly does not anchor, so the cadence would never arrive.
-            server.global_weights.fill_(1.0)
+            server.MODEL.weights.fill_(1.0)
             for i in range(1, 5):
                 p = write_delta(self.delta_path(f"anc{i}"), [0.05] * MODEL_SIZE)
                 server.apply_round_aggregation([self.pool("a", [(p, 1.0)])])
@@ -196,19 +195,19 @@ class AggregationV2Test(unittest.TestCase):
         def sync_out(m):
             off = 0
             for p in m.parameters():
-                server.global_weights[off:off + p.numel()] = p.detach().reshape(-1)
+                server.MODEL.weights[off:off + p.numel()] = p.detach().reshape(-1)
                 off += p.numel()
 
         def sync_in(m):
             off = 0
             with torch.no_grad():
                 for p in m.parameters():
-                    p.copy_(server.global_weights[off:off + p.numel()].view_as(p))
+                    p.copy_(server.MODEL.weights[off:off + p.numel()].view_as(p))
                     off += p.numel()
 
         # Non-zero start: from zeros the second round doubles the norm (2.0 > the
         # 1.5 band) and is reverted, and a reverted round does not anchor.
-        server.global_weights.fill_(0.5)
+        server.MODEL.weights.fill_(0.5)
         sync_in(model)
         batches = [(torch.randn(2, 3, dim, generator=gen),
                     torch.randint(0, vocab, (2, 3), generator=gen)) for _ in range(2)]
@@ -235,7 +234,7 @@ class AggregationV2Test(unittest.TestCase):
             p = write_delta(self.delta_path(f"rev{i}"), [size] * MODEL_SIZE)
             server.apply_round_aggregation([self.pool("a", [(p, 1.0)])])
         self.assertEqual(len(seen), 1, "the reverted round must not anchor")
-        self.assertEqual(server.global_step, 1)         # only the real round advanced
+        self.assertEqual(server.MODEL.step, 1)         # only the real round advanced
 
     def test_a_failing_anchor_does_not_take_the_round_down(self):
         def boom():
@@ -250,8 +249,8 @@ class AggregationV2Test(unittest.TestCase):
             if saved is not None:
                 os.environ["CROWDGPT_ANCHOR_EVERY"] = saved
         # The round still landed: the deltas were merged before the hook ran.
-        self.assertGreater(float(server.global_weights.abs().sum()), 0.0)
-        self.assertEqual(server.global_step, 1)
+        self.assertGreater(float(server.MODEL.weights.abs().sum()), 0.0)
+        self.assertEqual(server.MODEL.step, 1)
         self.assertEqual(server.anchor_state_now()["rounds"], 0)
 
     def test_anchor_cadence_from_the_environment_enables_a_registered_step(self):
@@ -298,7 +297,7 @@ class AggregationV2Test(unittest.TestCase):
         ev = self._last_event("aggregation")
         self.assertEqual(ev["outerMomentum"], 0.0)
         # 0.1*(1..8) = 3.6 in decimal; the wire is bf16, so compare loosely.
-        self.assertAlmostEqual(float(server.global_weights.sum()), 3.6, places=2)
+        self.assertAlmostEqual(float(server.MODEL.weights.sum()), 3.6, places=2)
 
     def test_outer_momentum_carries_the_previous_gradient(self):
         """DiLoCo's Nesterov step: v_t = beta*v_{t-1} - S_t, w_t = w_{t-1} + lr*(1+beta)*S_t - lr*beta^2*v_{t-1}.
@@ -312,13 +311,13 @@ class AggregationV2Test(unittest.TestCase):
         runs = {}
         for label, momentum in (("plain", 0.0), ("mom", 0.9)):
             server.CROWDGPT_OUTER_MOMENTUM = momentum
-            server.global_weights = torch.zeros(MODEL_SIZE, dtype=torch.float32)
-            server.global_step = 0
+            server.MODEL.weights = torch.zeros(MODEL_SIZE, dtype=torch.float32)
+            server.MODEL.step = 0
             weights, lrs = [], []
             for i, vec in enumerate((vec1, vec2), 1):
                 path = write_delta(self.delta_path(f"{label}{i}"), vec)
                 server.apply_round_aggregation([self.pool(label, [(path, 1.0)])])
-                weights.append(server.global_weights.clone())
+                weights.append(server.MODEL.weights.clone())
                 lrs.append(self._last_event("aggregation")["lr"])
             runs[label] = (weights, lrs)
 
@@ -378,13 +377,13 @@ class AggregationV2Test(unittest.TestCase):
         write_delta(p_legacy, vec)          # no optimizerSteps at all
         server.CROSS_CHECK["TARGET_OPT_STEPS"] = 2
         server.apply_round_aggregation([self.pool("a", [(p_h1, 1.0)], target_steps=64)])
-        w_after_h1 = server.global_weights.clone()
-        server.global_weights = torch.zeros(MODEL_SIZE, dtype=torch.float32)
+        w_after_h1 = server.MODEL.weights.clone()
+        server.MODEL.weights = torch.zeros(MODEL_SIZE, dtype=torch.float32)
         server.apply_round_aggregation([self.pool("b", [(p_h2, 1.0)], target_steps=64)])
-        w_after_h2 = server.global_weights.clone()
-        server.global_weights = torch.zeros(MODEL_SIZE, dtype=torch.float32)
+        w_after_h2 = server.MODEL.weights.clone()
+        server.MODEL.weights = torch.zeros(MODEL_SIZE, dtype=torch.float32)
         server.apply_round_aggregation([self.pool("c", [(p_legacy, 1.0)], target_steps=64)])
-        w_after_legacy = server.global_weights.clone()
+        w_after_legacy = server.MODEL.weights.clone()
 
         self.assertAlmostEqual(float(w_after_h1.norm() / w_after_h2.norm()), 2.0, places=4)
         self.assertAlmostEqual(float(w_after_legacy.norm() / w_after_h2.norm()), 1.0, places=4)
@@ -434,7 +433,7 @@ class AggregationV2Test(unittest.TestCase):
             self.pool("a", [(a, 1.0)], tokens=3_000_000),
             self.pool("b", [(b, 1.0)], tokens=1_000_000),
         ])
-        w = server.global_weights
+        w = server.MODEL.weights
         # both deltas are identical, so every coordinate must equal the summed pool weight (1.0)
         self.assertTrue(torch.allclose(w, torch.ones(MODEL_SIZE), atol=1e-6), w)
         agg = [e for e in self._events if e[0] == "aggregation"]
@@ -464,8 +463,8 @@ class AggregationV2Test(unittest.TestCase):
             {"pool_id": "b", "chunk_idx": 0, "deltas": [(b, 1.0)], "tokens": 0},
         ])
         # equal pools -> (1 + 2) / 2 = 1.5 per coordinate
-        self.assertTrue(torch.allclose(server.global_weights, torch.full((MODEL_SIZE,), 1.5),
-                                       atol=1e-6), server.global_weights)
+        self.assertTrue(torch.allclose(server.MODEL.weights, torch.full((MODEL_SIZE,), 1.5),
+                                       atol=1e-6), server.MODEL.weights)
 
     # ------------------------------------------------------------------ cap tripwire (A3.2)
     def test_delta_cap_is_a_warning_not_a_silent_clip(self):
@@ -478,7 +477,7 @@ class AggregationV2Test(unittest.TestCase):
         self.assertEqual(agg["clipped"], 0)
         self.assertAlmostEqual(agg["maxDeltaApplyNorm"], 12000.0)
 
-        server.global_weights = torch.zeros(MODEL_SIZE, dtype=torch.float32)
+        server.MODEL.weights = torch.zeros(MODEL_SIZE, dtype=torch.float32)
         server.FL_CONFIG["MAX_DELTA_APPLY_NORM"] = 1000.0
         p2 = self.delta_path("huge2")
         write_delta(p2, [4000.0] + [0.0] * (MODEL_SIZE - 1), opt_steps=2)
@@ -486,7 +485,7 @@ class AggregationV2Test(unittest.TestCase):
             server.apply_round_aggregation([self.pool("b", [(p2, 1.0)])])
         self.assertTrue(any("cap tripped" in m for m in captured.output), captured.output)
         # 4000 clipped to 1000, then averaged over one pool
-        self.assertAlmostEqual(float(server.global_weights[0]), 1000.0, places=1)
+        self.assertAlmostEqual(float(server.MODEL.weights[0]), 1000.0, places=1)
 
     # ------------------------------------------------------------------ engram (A3.4)
     def test_engram_gets_the_same_step_and_pool_scaling(self):
@@ -501,12 +500,12 @@ class AggregationV2Test(unittest.TestCase):
         tiny = [0.01] + [0.0] * (MODEL_SIZE - 1)
         write_delta(pa, tiny, opt_steps=1, eng=([1], [[3.0, 4.0]]))
         write_delta(pb, tiny, opt_steps=2, eng=([1], [[0.0, 0.0]]))
-        server.global_engram_weights = torch.zeros(ENG_BUCKETS * ENG_DIM)
+        server.MODEL.engram_weights = torch.zeros(ENG_BUCKETS * ENG_DIM)
         server.apply_round_aggregation([
             self.pool("a", [(pa, 1.0)], tokens=1_000_000, target_steps=64),
             self.pool("b", [(pb, 1.0)], tokens=1_000_000, target_steps=64),
         ])
-        row = server.global_engram_weights[1 * ENG_DIM:2 * ENG_DIM]
+        row = server.MODEL.engram_weights[1 * ENG_DIM:2 * ENG_DIM]
         # eff_a = 0.5 * 2 = 1.0, eff_b = 0.5 * 1 = 0.5 -> sum = (3,4) * 1.0 * lr(1.0) * trust(1.0)
         self.assertAlmostEqual(float(row[0]), 3.0, places=3)
         self.assertAlmostEqual(float(row[1]), 4.0, places=3)
@@ -516,9 +515,9 @@ class AggregationV2Test(unittest.TestCase):
         server.CROSS_CHECK["TARGET_OPT_STEPS"] = 2
         p = self.delta_path("eng_solo")
         write_delta(p, [0.01] + [0.0] * (MODEL_SIZE - 1), opt_steps=2, eng=([1], [[3.0, 4.0]]))
-        server.global_engram_weights = torch.zeros(ENG_BUCKETS * ENG_DIM)
+        server.MODEL.engram_weights = torch.zeros(ENG_BUCKETS * ENG_DIM)
         server.apply_round_aggregation([self.pool("solo", [(p, 1.0)], tokens=1_000_000)])
-        row = server.global_engram_weights[1 * ENG_DIM:2 * ENG_DIM]
+        row = server.MODEL.engram_weights[1 * ENG_DIM:2 * ENG_DIM]
         self.assertAlmostEqual(float(row[0]), 3.0, places=3)
         self.assertAlmostEqual(float(row[1]), 4.0, places=3)
 
@@ -526,19 +525,19 @@ class AggregationV2Test(unittest.TestCase):
         server.HARDEN["ENGRAM_ROW_NORM_MAX"] = 1.0
         p = self.delta_path("eng_cap")
         write_delta(p, [0.01] + [0.0] * (MODEL_SIZE - 1), opt_steps=2, eng=([0], [[3.0, 4.0]]))
-        server.global_engram_weights = torch.zeros(ENG_BUCKETS * ENG_DIM)
+        server.MODEL.engram_weights = torch.zeros(ENG_BUCKETS * ENG_DIM)
         server.apply_round_aggregation([self.pool("solo", [(p, 1.0)], tokens=1_000_000)])
-        row = server.global_engram_weights[:ENG_DIM]
+        row = server.MODEL.engram_weights[:ENG_DIM]
         self.assertAlmostEqual(float(row.norm()), 1.0, places=3)
 
     # ------------------------------------------------------------------ norm guard
     def test_norm_guard_reverts_and_does_not_advance(self):
         p = self.delta_path("guard")
-        server.global_weights = torch.full((MODEL_SIZE,), 1.0)
+        server.MODEL.weights = torch.full((MODEL_SIZE,), 1.0)
         write_delta(p, [1.0] * MODEL_SIZE, opt_steps=2)     # +100 % norm -> outside [0.7, 1.5]
         server.CROSS_CHECK["TARGET_OPT_STEPS"] = 2
         server.apply_round_aggregation([self.pool("a", [(p, 1.0)])])
-        self.assertEqual(server.global_step, 0)
+        self.assertEqual(server.MODEL.step, 0)
         self.assertTrue(any(e[0] == "aggregation_reverted" for e in self._events), self._events)
 
     # ------------------------------------------------------------------ metadata plumbing

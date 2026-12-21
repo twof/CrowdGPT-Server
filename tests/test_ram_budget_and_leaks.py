@@ -34,6 +34,7 @@ from typing import Dict, Optional
 
 import numpy as np
 
+from crowdgpt_server.model.state import ModelState
 from server_source import SERVER_PY
 SOURCE = SERVER_PY.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE, filename=str(SERVER_PY))
@@ -83,9 +84,7 @@ class DiskBackedWeightSnapshotTests(unittest.TestCase):
             "_WEIGHT_SNAPSHOTS": {},
             "_STREAM_STEP": {},
             "_SERVING": {"n": 0},
-            "global_step": 100,
-            "global_weights": torch.arange(1, model_size + 1, dtype=torch.float32),
-            "global_engram_weights": torch.arange(101, 101 + eng_params, dtype=torch.float32),
+            "MODEL": ModelState(step=100, weights=torch.arange(1, model_size + 1, dtype=torch.float32), engram_weights=torch.arange(101, 101 + eng_params, dtype=torch.float32)),
             "_free_disk_bytes": lambda: 100 * 1024**3,
             "_avail_mem_gb": lambda: 7.0,
             "_drop_page_cache": lambda _x: None,
@@ -104,8 +103,8 @@ class DiskBackedWeightSnapshotTests(unittest.TestCase):
     def test_slow_stream_survives_step_advance_without_pinning_ram_tensors(self):
         with tempfile.TemporaryDirectory() as tmp:
             ns = self._make_ns(Path(tmp))
-            w100_bytes = ns["global_weights"].to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
-            e100_bytes = ns["global_engram_weights"].to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
+            w100_bytes = ns["MODEL"].weights.to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
+            e100_bytes = ns["MODEL"].engram_weights.to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
 
             async def _run():
                 gen1 = ns["_stream_task_weights"]({"taskId": "t1"}, fmt="bf16", client_key="c1")
@@ -128,9 +127,9 @@ class DiskBackedWeightSnapshotTests(unittest.TestCase):
                 self.assertEqual(snap100["refs"], 1)
 
                 # Online aggregation fires while client c1 is still mid-download!
-                ns["global_weights"].fill_(99.0)
-                ns["global_engram_weights"].fill_(-42.0)
-                ns["global_step"] = 101
+                ns["MODEL"].weights.fill_(99.0)
+                ns["MODEL"].engram_weights.fill_(-42.0)
+                ns["MODEL"].step = 101
                 ns["_release_weight_snapshot"]()
 
                 # Evicted, but files stay alive while slow stream still holds ref
@@ -143,8 +142,8 @@ class DiskBackedWeightSnapshotTests(unittest.TestCase):
                 hdr2_len = struct.unpack("<I", chunks2[0][:4])[0]
                 self.assertEqual(json.loads(chunks2[0][4:4 + hdr2_len])["globalStep"], 101)
                 body2 = b"".join(chunks2[1:])
-                w101_bytes = ns["global_weights"].to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
-                e101_bytes = ns["global_engram_weights"].to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
+                w101_bytes = ns["MODEL"].weights.to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
+                e101_bytes = ns["MODEL"].engram_weights.to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
                 self.assertEqual(body2, w101_bytes + e101_bytes)
 
                 # Slow client c1 finishes downloading uncorrupted step-100 weights
@@ -163,12 +162,12 @@ class DiskBackedWeightSnapshotTests(unittest.TestCase):
     def test_disk_snapshot_restores_weights_on_revert(self):
         with tempfile.TemporaryDirectory() as tmp:
             ns = self._make_ns(Path(tmp))
-            orig = ns["global_weights"].clone()
+            orig = ns["MODEL"].weights.clone()
             self.assertTrue(ns["_publish_weight_snapshot"]())
             mp = ns["_WEIGHT_SNAPSHOT"]["model_path"]
-            ns["global_weights"].mul_(100.0)
-            self.assertTrue(ns["_restore_tensor_from_bf16_file"](mp, ns["global_weights"], chunk_elems=5))
-            self.assertTrue(torch.allclose(ns["global_weights"], orig.to(torch.bfloat16).float()))
+            ns["MODEL"].weights.mul_(100.0)
+            self.assertTrue(ns["_restore_tensor_from_bf16_file"](mp, ns["MODEL"].weights, chunk_elems=5))
+            self.assertTrue(torch.allclose(ns["MODEL"].weights, orig.to(torch.bfloat16).float()))
 
 
 @unittest.skipUnless(HAS_TORCH, "needs torch")
