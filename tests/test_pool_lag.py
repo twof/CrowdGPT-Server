@@ -1,32 +1,24 @@
 """Pool lag: how stale a pool's delta is when apply_round_aggregation applies it.
 
-Runs the real helpers and `_complete_pool_sync` from server.py (extracted with ast, side
-effects stubbed). Stdlib only.
+`_complete_pool_sync` comes from server.py (extracted with ast, side effects stubbed).
 """
 
 import ast
-import logging
-import math
 import os
 import threading
 import time
 import unittest
-from pathlib import Path
 
+from crowdgpt_server.pools.lag import WINDOW, PoolLag
 from server_source import SERVER_PY as SERVER
 TREE = ast.parse(SERVER.read_text(encoding="utf-8"))
-HELPERS = ("_record_update_dt", "_pool_lag", "_note_pool_lags", "_pool_lag_summary")
-CONSTANTS = ("POOL_LAG_WINDOW", "_POOL_LAG")
 
 
-def _extract(names, constants=()):
+def _extract(names):
     body = []
     for node in TREE.body:
         if isinstance(node, ast.FunctionDef) and node.name in names:
             node.decorator_list = []
-            body.append(node)
-        elif (isinstance(node, ast.Assign) and len(node.targets) == 1
-              and isinstance(node.targets[0], ast.Name) and node.targets[0].id in constants):
             body.append(node)
     found = {n.name for n in body if isinstance(n, ast.FunctionDef)}
     missing = set(names) - found
@@ -35,74 +27,68 @@ def _extract(names, constants=()):
     return ast.Module(body=body, type_ignores=[])
 
 
-def _load_helpers():
-    ns = {"time": time, "math": math, "CROWDGPT_MAX_STALE_STEPS": 64}
-    exec(compile(_extract(HELPERS, CONSTANTS), str(SERVER), "exec"), ns)
-    return ns
-
-
-def _apply(ns, step, dt, pools=()):
+def _apply(lag, step, dt, pools=()):
     """What apply_round_aggregation does for one successful update starting at `step`."""
     applied = {p["pool_id"] for p in pools}
-    return ns["_note_pool_lags"](list(pools), applied, step, dt, now=1000.0)
+    return lag.note(list(pools), applied, step, dt, now=1000.0)
 
 
 class PoolLagHelpers(unittest.TestCase):
     def setUp(self):
-        self.ns = _load_helpers()
+        self.lag = PoolLag(max_stale_steps=64)
 
     def test_fresh_pool_has_no_lag(self):
-        self.assertEqual(_apply(self.ns, 10, 0.3, [{"pool_id": "a", "base_step": 10}]), [(0, 0.0)])
+        self.assertEqual(_apply(self.lag, 10, 0.3, [{"pool_id": "a", "base_step": 10}]), [(0, 0.0)])
 
     def test_lag_in_updates_and_outer_steps(self):
         for s in range(10, 15):
-            _apply(self.ns, s, 0.3)
-        (lag, outer), = _apply(self.ns, 15, 0.3, [{"pool_id": "a", "base_step": 10}])
+            _apply(self.lag, s, 0.3)
+        (lag, outer), = _apply(self.lag, 15, 0.3, [{"pool_id": "a", "base_step": 10}])
         self.assertEqual(lag, 5)
         self.assertAlmostEqual(outer, 1.5)
 
     def test_outer_unknown_without_history(self):
         # After a restart the dt of the updates before it is gone; the update count is not.
-        _apply(self.ns, 14, 0.3)
-        self.assertEqual(_apply(self.ns, 15, 0.3, [{"pool_id": "a", "base_step": 10}]), [(5, None)])
+        _apply(self.lag, 14, 0.3)
+        self.assertEqual(_apply(self.lag, 15, 0.3, [{"pool_id": "a", "base_step": 10}]), [(5, None)])
 
     def test_reverted_steps_are_forgotten(self):
         for s in range(18, 21):
-            _apply(self.ns, s, 0.5)
+            _apply(self.lag, s, 0.5)
         # The update at 20 was reverted to the disk checkpoint at 18; 18 is applied again.
-        _apply(self.ns, 18, 0.2)
-        (lag, outer), = _apply(self.ns, 19, 0.3, [{"pool_id": "a", "base_step": 18}])
+        _apply(self.lag, 18, 0.2)
+        (lag, outer), = _apply(self.lag, 19, 0.3, [{"pool_id": "a", "base_step": 18}])
         self.assertEqual(lag, 1)
         self.assertAlmostEqual(outer, 0.2)
 
     def test_only_applied_pools_with_a_base_step_count(self):
         pools = [{"pool_id": "a", "base_step": 3}, {"pool_id": "b", "base_step": 3},
                  {"pool_id": "c"}, {"pool_id": "d", "base_step": 9}]
-        out = self.ns["_note_pool_lags"](pools, {"a", "c", "d"}, 5, 1.0, now=0.0)
+        out = self.lag.note(pools, {"a", "c", "d"}, 5, 1.0, now=0.0)
         # b was rejected, c has no base step (restored after a restart), d's base is newer.
         self.assertEqual(out, [(2, None)])
-        self.assertEqual(len(self.ns["_POOL_LAG"]["recent"]), 1)
+        self.assertEqual(len(self.lag.recent), 1)
 
     def test_window_is_bounded(self):
-        window = self.ns["POOL_LAG_WINDOW"]
+        window = WINDOW
         for s in range(window + 50):
-            _apply(self.ns, s, 0.1, [{"pool_id": "a", "base_step": s}])
-        self.assertEqual(len(self.ns["_POOL_LAG"]["recent"]), window)
+            _apply(self.lag, s, 0.1, [{"pool_id": "a", "base_step": s}])
+        self.assertEqual(len(self.lag.recent), window)
 
     def test_dt_history_is_bounded(self):
         for s in range(2000):
-            _apply(self.ns, s, 0.1)
-        self.assertLessEqual(len(self.ns["_POOL_LAG"]["dt"]), 4 * 64 + 1)
+            _apply(self.lag, s, 0.1)
+        self.assertLessEqual(len(self.lag.dt), 4 * 64 + 1)
 
     def test_summary(self):
-        self.assertEqual(self.ns["_pool_lag_summary"](),
+        self.assertEqual(self.lag.summary(),
                          {"pools": 0, "maxAllowed": 64, "updates": None,
                           "outerSteps": None, "ageMinutes": None})
-        recent = self.ns["_POOL_LAG"]["recent"]
+        recent = self.lag.recent
         for i in range(10):
             recent.append({"updates": i, "outer": i * 0.25, "ageS": 60.0 * (10 + i)})
         recent.append({"updates": 40, "outer": None, "ageS": None})
-        s = self.ns["_pool_lag_summary"]()
+        s = self.lag.summary()
         self.assertEqual(s["pools"], 11)
         self.assertEqual(s["updates"], {"p50": 5, "p90": 9, "max": 40})
         self.assertEqual(s["outerSteps"], {"p50": 1.25, "p90": 2.25, "max": 2.25})

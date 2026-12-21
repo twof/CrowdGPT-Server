@@ -8,6 +8,7 @@ import math
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Optional, Tuple
 
 from crowdgpt_server.auth.dependencies import user_id_from_key
@@ -399,7 +400,7 @@ class CleanupTickTests(unittest.TestCase):
                  _spawn_pool_completion=self.spawned.append,
                  _persist_pool_removed=lambda pid: None,
                  _persist_pool_verdicts=lambda pool, survivors: None,
-                 _note_pool_end=lambda pool, outcome, now=None: self.ended.append(outcome))
+                 POOL_TIMES=SimpleNamespace(ended=lambda pool, outcome, now=None: self.ended.append(outcome)))
         self.ended = []
         self.ns = _load(("_pool_cleanup_tick", "_maybe_complete_pool", "_rescue_deadline",
                          "_open_rescue_seat", "_after_member_left", "_pub_pool_result"), ns)
@@ -548,7 +549,7 @@ class ReleaseTaskTests(unittest.TestCase):
         ns = _ns(pool_lock=threading.Lock(), pools={}, client_pool_map={},
                  round_state={"current_round": 7}, db={"tasks": {"t1": {"round": 7, "poolId": "p1"}}},
                  _persist_pool_removed=lambda pid: None, ORCH=None,
-                 _note_pool_end=lambda pool, outcome, now=None: self.ended.append(outcome))
+                 POOL_TIMES=SimpleNamespace(ended=lambda pool, outcome, now=None: self.ended.append(outcome)))
         self.ended = []
         self.ns = _load(("_release_task", "_after_member_left", "_maybe_complete_pool",
                          "_rescue_deadline", "_open_rescue_seat", "_pool_deadline"), ns)
