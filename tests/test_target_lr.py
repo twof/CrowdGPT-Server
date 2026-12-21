@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 import importlib.util
-import math
 import sqlite3
 import sys
 import tempfile
@@ -12,6 +11,7 @@ import types
 import unittest
 from pathlib import Path
 
+from crowdgpt_server.pools.sizing import TaskSizer
 from server_source import SERVER_PY as SERVER_PATH
 
 
@@ -22,64 +22,47 @@ def _load_orchestrator_scheduling():
     return StateStore, SchedulingService
 
 
-def _load_pool_target_lr():
-    """Extract _pool_target_lr from server.py without booting FastAPI."""
-    src = SERVER_PATH.read_text(encoding="utf-8")
-    tree = ast.parse(src, filename=str(SERVER_PATH))
-    fn_src = None
-    for node in tree.body:
-        if isinstance(node, ast.FunctionDef) and node.name == "_pool_target_lr":
-            fn_src = ast.get_source_segment(src, node)
-            break
-    assert fn_src is not None, "_pool_target_lr not found in server.py"
-    ns = {
-        "math": math,
-        "LEGACY_CLIENT_LR": 1e-4,
-        "MAX_TARGET_LR": 1e-2,
-        "MAX_TARGET_WARMUP_STEPS": 32,
-        "CROSS_CHECK": {"TARGET_LR": 1e-4, "TARGET_WARMUP_STEPS": 10},
-        "client_hardware": {},
-    }
-    exec(fn_src, ns)
-    return ns["_pool_target_lr"], ns
+def _sizer():
+    return TaskSizer({}, round_state={}, matchmaking={}, max_seq_len=2048, round_end_margin_s=300,
+                     cross_check={"TARGET_LR": 1e-4, "TARGET_WARMUP_STEPS": 10})
 
 
 class PoolTargetLrTests(unittest.TestCase):
     def test_default_returns_legacy_lr_regardless_of_capability(self):
-        fn, ns = _load_pool_target_lr()
-        ns["CROSS_CHECK"]["TARGET_LR"] = 1e-4
-        ns["client_hardware"]["c1"] = {"supports_target_lr": False}
-        ns["client_hardware"]["c2"] = {"supports_target_lr": True}
-        self.assertAlmostEqual(fn({"clients": ["c1", "c2"]}), 1e-4)
+        sizer = _sizer()
+        sizer.cross_check["TARGET_LR"] = 1e-4
+        sizer.hardware["c1"] = {"supports_target_lr": False}
+        sizer.hardware["c2"] = {"supports_target_lr": True}
+        self.assertAlmostEqual(sizer.target_lr({"clients": ["c1", "c2"]}), 1e-4)
 
     def test_all_capable_members_receive_configured_target_lr(self):
-        fn, ns = _load_pool_target_lr()
-        ns["CROSS_CHECK"]["TARGET_LR"] = 2e-4
-        ns["client_hardware"]["c1"] = {"supports_target_lr": True, "supports_target_warmup": True}
-        ns["client_hardware"]["c2"] = {"supports_target_lr": True, "supports_target_warmup": True}
-        self.assertAlmostEqual(fn({"clients": ["c1", "c2"]}), 2e-4)
+        sizer = _sizer()
+        sizer.cross_check["TARGET_LR"] = 2e-4
+        sizer.hardware["c1"] = {"supports_target_lr": True, "supports_target_warmup": True}
+        sizer.hardware["c2"] = {"supports_target_lr": True, "supports_target_warmup": True}
+        self.assertAlmostEqual(sizer.target_lr({"clients": ["c1", "c2"]}), 2e-4)
         # Power-solo capable client also receives configured LR
-        self.assertAlmostEqual(fn({"clients": ["c1"], "power": True}), 2e-4)
+        self.assertAlmostEqual(sizer.target_lr({"clients": ["c1"], "power": True}), 2e-4)
 
     def test_mixed_cohort_falls_back_to_legacy_lr(self):
-        fn, ns = _load_pool_target_lr()
-        ns["CROSS_CHECK"]["TARGET_LR"] = 2e-4
-        ns["client_hardware"]["new_peer"] = {"supports_target_lr": True}
-        ns["client_hardware"]["old_peer"] = {"supports_target_lr": False}
-        self.assertAlmostEqual(fn({"clients": ["new_peer", "old_peer"]}), 1e-4)
+        sizer = _sizer()
+        sizer.cross_check["TARGET_LR"] = 2e-4
+        sizer.hardware["new_peer"] = {"supports_target_lr": True}
+        sizer.hardware["old_peer"] = {"supports_target_lr": False}
+        self.assertAlmostEqual(sizer.target_lr({"clients": ["new_peer", "old_peer"]}), 1e-4)
 
     def test_unknown_or_empty_clients_fall_back_safely(self):
-        fn, ns = _load_pool_target_lr()
-        ns["CROSS_CHECK"]["TARGET_LR"] = 2e-4
-        self.assertAlmostEqual(fn({"clients": ["missing_client"]}), 1e-4)
-        self.assertAlmostEqual(fn({"clients": []}), 1e-4)
+        sizer = _sizer()
+        sizer.cross_check["TARGET_LR"] = 2e-4
+        self.assertAlmostEqual(sizer.target_lr({"clients": ["missing_client"]}), 1e-4)
+        self.assertAlmostEqual(sizer.target_lr({"clients": []}), 1e-4)
 
     def test_invalid_configured_lr_is_clamped_to_legacy(self):
-        fn, ns = _load_pool_target_lr()
-        ns["client_hardware"]["c1"] = {"supports_target_lr": True}
+        sizer = _sizer()
+        sizer.hardware["c1"] = {"supports_target_lr": True}
         for bad in (0.0, -1e-4, float("nan"), float("inf"), 0.5):
-            ns["CROSS_CHECK"]["TARGET_LR"] = bad
-            self.assertAlmostEqual(fn({"clients": ["c1"]}), 1e-4)
+            sizer.cross_check["TARGET_LR"] = bad
+            self.assertAlmostEqual(sizer.target_lr({"clients": ["c1"]}), 1e-4)
 
 
 class TargetLrPersistenceTests(unittest.TestCase):
@@ -154,7 +137,6 @@ class ServerTargetLrContractTests(unittest.TestCase):
         self.assertIn("CROWDGPT_TARGET_LR", src)
         self.assertIn("X-Client-Target-Lr", src)
         self.assertIn('"targetLr": pool.get("target_lr")', src)
-        self.assertIn("def _pool_target_lr(", src)
         # Ensure recent RAM fix remains intact
         self.assertIn("CROWDGPT_MALLOC_TUNE", src)
         self.assertIn("def _save_flat_safetensors_torch(", src)

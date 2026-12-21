@@ -21,10 +21,10 @@ from types import SimpleNamespace
 from typing import Dict, List, Optional, Tuple
 
 from crowdgpt_server.dataset.state import DatasetState
+from crowdgpt_server.pools.sizing import TaskSizer, measured_tok_s
 from server_source import SERVER_PY as SERVER
 TREE = ast.parse(SERVER.read_text(encoding="utf-8"))
-NAMES = ("_parse_tokens_per_sec", "_measured_tok_s", "_effective_tok_s", "_throughput_step_cap", "_round_time_left_s", "_round_step_cap", "_activate_pool",
-         "_pool_target_warmup_steps", "_pool_target_lr")
+NAMES = ("_parse_tokens_per_sec", "_activate_pool")
 
 POOL_COMPLETE_S = 75 * 60
 FRACTION = 0.6
@@ -68,17 +68,14 @@ def _load(fraction=FRACTION, unmeasured=UNMEASURED, unmeasured_cpu=UNMEASURED_CP
         "CROSS_CHECK": {"TARGET_LOCAL_STEPS": 500, "TARGET_BATCH_SIZE": BS, "TARGET_ACCUM_STEPS": ACCUM},
         "MATCHMAKING": {"POOL_COMPLETE_S": POOL_COMPLETE_S, "STEP_BUDGET_FRACTION": fraction,
                         "UNMEASURED_TOK_S": unmeasured, "UNMEASURED_CPU_TOK_S": unmeasured_cpu},
-        "MODEL_CONFIG": {"maxSeqLen": SEQ},
-        "ROUND_END_MARGIN_S": 300,
         "HARDEN": {"MAX_TOKENS_PER_SEC": 1_000_000.0},
         "COMPAT": SimpleNamespace(target_autocast=lambda pool: "bf16", target_optimizer=lambda pool: "adamw_fp32",
                                   target_deltanet_kernel=lambda pool, ac=None: None),
-        # constants _pool_target_warmup_steps/_pool_target_lr read (shipped values in server.py)
-        "LEGACY_CLIENT_LR": 1e-4, "MAX_TARGET_LR": 1e-2, "MAX_TARGET_WARMUP_STEPS": 32,
-        "_pool_target_warmup_steps": lambda pool: 0, "_pool_target_lr": lambda pool: 3e-4,
         "db": {"tasks": {}}, "_persist_pool_activated": lambda pool: None,
         "PUB": _Pub(),
     }
+    ns["SIZER"] = TaskSizer(ns["client_hardware"], round_state=ns["round_state"], cross_check=ns["CROSS_CHECK"],
+                            matchmaking=ns["MATCHMAKING"], max_seq_len=SEQ, round_end_margin_s=300)
     body = []
     for node in TREE.body:
         if isinstance(node, ast.FunctionDef) and node.name in NAMES:
@@ -169,7 +166,7 @@ class ThroughputCapTest(_Base):
         self.assertEqual(self.activate((21.9, None), (21.9, None), ns=_load(unmeasured=0.0)), _vram_steps(21.9))
 
     def test_floor_is_two_optimizer_steps(self):
-        with self.assertLogs("test_throughput_step_budget", level="WARNING") as cm:
+        with self.assertLogs("crowdgpt_server.pools.sizing", level="WARNING") as cm:
             steps = self.activate((21.9, 1), (21.9, 1))
         self.assertEqual(steps, 2 * ACCUM)
         self.assertIn("floor", "\n".join(cm.output))
@@ -224,23 +221,22 @@ class RoundCapUnmeasuredTest(_Base):
 
     def _ns_with_round_left(self, left_s, **kw):
         ns = _load(**kw)
-        ns["round_state"] = {"current_round": 7, "round_duration_hours": 3.0,
-                             "round_start_time": time.time() - (3.0 * 3600 - left_s)}
+        ns["round_state"].update(round_duration_hours=3.0, round_start_time=time.time() - (3.0 * 3600 - left_s))
         return ns
 
     def test_unmeasured_member_is_capped_by_time_left(self):
         ns = self._ns_with_round_left(left_s=3600.0)  # 3300 s usable after the 300 s margin
-        ns["client_hardware"] = {"c1": {"bs": BS, "tok_s": None, "backend": "ROCM"},
-                                 "c2": {"bs": BS, "tok_s": 9000.0, "backend": "CUDA"}}
-        steps, note = ns["_round_step_cap"]("pool_t", ["c1", "c2"], 5000)
+        ns["client_hardware"].update(c1={"bs": BS, "tok_s": None, "backend": "ROCM"},
+                                     c2={"bs": BS, "tok_s": 9000.0, "backend": "CUDA"})
+        steps, note = ns["SIZER"].round_step_cap("pool_t", ["c1", "c2"], 5000)
         fit = int(3300 * UNMEASURED // (BS * SEQ)) // ACCUM * ACCUM
         self.assertEqual(steps, fit)
         self.assertIn(f"(unmeasured assumed {UNMEASURED:.0f} tok/s)", note)
 
     def test_assumed_rate_zero_leaves_the_count_alone(self):
         ns = self._ns_with_round_left(left_s=3600.0, unmeasured=0.0)
-        ns["client_hardware"] = {"c1": {"bs": BS, "tok_s": None, "backend": "ROCM"}}
-        self.assertEqual(ns["_round_step_cap"]("pool_t", ["c1"], 5000), (5000, ""))
+        ns["client_hardware"]["c1"] = {"bs": BS, "tok_s": None, "backend": "ROCM"}
+        self.assertEqual(ns["SIZER"].round_step_cap("pool_t", ["c1"], 5000), (5000, ""))
 
 
 class HostileHeaderTest(_Base):
@@ -289,8 +285,7 @@ class PerPrecisionThroughputTest(_Base):
         ns = _load()
         ns["COMPAT"].target_autocast = lambda pool: autocast
         if left_s is not None:
-            ns["round_state"] = {"current_round": 7, "round_duration_hours": 3.0,
-                                 "round_start_time": time.time() - (3.0 * 3600 - left_s)}
+            ns["round_state"].update(round_duration_hours=3.0, round_start_time=time.time() - (3.0 * 3600 - left_s))
         clients = []
         for i, hw in enumerate(members):
             key = f"ip:10.0.1.{i + 1}"
@@ -360,7 +355,7 @@ class PerPrecisionThroughputTest(_Base):
         self.assertGreater(bf16_steps, fp32_steps)
 
     def test_measured_tok_s_ignores_invalid_and_bool_values(self):
-        fn = self.fn("_measured_tok_s")
+        fn = measured_tok_s
         hw = {"tok_s": 2000.0, "tok_s_bf16": True, "tok_s_fp32": float("nan")}
         self.assertEqual(fn(hw, "bf16"), 2000.0)
         self.assertEqual(fn(hw, "fp32"), 2000.0)
