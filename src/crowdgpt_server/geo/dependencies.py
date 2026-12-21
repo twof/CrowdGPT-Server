@@ -1,4 +1,5 @@
 """What the geo routes ask FastAPI for."""
+import time
 from dataclasses import dataclass
 from typing import Annotated, Any, Dict
 
@@ -16,6 +17,10 @@ class LiveClients:
     round_state: Dict[str, Any]
     config: Dict[str, Any]            # FL_CONFIG
 
+    def active_count(self) -> int:
+        now = time.time()
+        return sum(1 for ts in self.active.values() if now - ts < self.config["IP_TIMEOUT_S"])
+
 
 def get_countries(request: Request) -> CountryStore:
     return request.app.state.countries
@@ -25,7 +30,7 @@ def get_country_lookup(request: Request) -> CountryLookup:
     return request.app.state.country_lookup
 
 
-def get_live_clients(request: Request) -> LiveClients:
+async def get_live_clients(request: Request) -> LiveClients:
     return request.app.state.live_clients
 
 

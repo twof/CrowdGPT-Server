@@ -17,6 +17,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import torch
 
+from crowdgpt_server.model.norm import flat_norm
 from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.dataset.state import DatasetState
 from crowdgpt_server.pools.gpu import gpu_arch_class, gpu_card_class
@@ -71,7 +72,7 @@ class CrowdV17ConfigAndInitTests(unittest.TestCase):
             "_normalize_model_version", "_is_v17_config", "_v17_effective_layers",
             "_v17_param_layout", "calculate_model_size", "flat_ln_slices",
             "flat_residual_out_slices", "flat_extra_scaled_slices",
-            "residual_init_gain", "expected_init_norm", "flat_norm", "build_init_weights",
+            "residual_init_gain", "expected_init_norm", "build_init_weights",
         ), self.ns)
 
     def test_normalize_model_version(self):
@@ -131,7 +132,7 @@ class CrowdV17ConfigAndInitTests(unittest.TestCase):
         w = self.ns["build_init_weights"](small_v17, mode="ln_identity")
         self.assertEqual(w.numel(), self.ns["calculate_model_size"](small_v17))
 
-        got_norm = self.ns["flat_norm"](w)
+        got_norm = flat_norm(w)
         exp_norm = self.ns["expected_init_norm"](small_v17, mode="ln_identity")
         self.assertLessEqual(abs(got_norm - exp_norm), 0.3,
                              f"G0 norm mismatch: got={got_norm:.3f} exp={exp_norm:.3f}")
@@ -153,7 +154,7 @@ class CrowdV17ConfigAndInitTests(unittest.TestCase):
         # Verify flat mode expectation also matches
         w_flat = self.ns["build_init_weights"](small_v17, mode="flat")
         self.assertLessEqual(
-            abs(self.ns["flat_norm"](w_flat) - self.ns["expected_init_norm"](small_v17, mode="flat")),
+            abs(flat_norm(w_flat) - self.ns["expected_init_norm"](small_v17, mode="flat")),
             0.3,
         )
 

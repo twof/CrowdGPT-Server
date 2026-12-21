@@ -1,31 +1,11 @@
-import ast
-from pathlib import Path
 import unittest
 
-
-from crowdgpt_server.pools.gpu import gpu_arch_class, gpu_display_class
-from server_source import SERVER_PY
-FUNCTION_NAMES = ("_pool_hardware_breakdown",)
-
-
-def _load_functions():
-    tree = ast.parse(SERVER_PY.read_text(encoding="utf-8"), filename=str(SERVER_PY))
-    functions = {
-        node.name: node for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name in FUNCTION_NAMES
-    }
-    missing = set(FUNCTION_NAMES) - set(functions)
-    if missing:
-        raise AssertionError(f"functions not found in server.py: {sorted(missing)}")
-    module = ast.Module(body=[functions[name] for name in FUNCTION_NAMES], type_ignores=[])
-    namespace = {"client_hardware": {}, "gpu_display_class": gpu_display_class}
-    exec(compile(module, str(SERVER_PY), "exec"), namespace)
-    return namespace
+from crowdgpt_server.pools.gpu import gpu_arch_class, gpu_display_class, pool_hardware_breakdown
 
 
 class PoolHardwareBreakdownTest(unittest.TestCase):
     def setUp(self):
-        self.ns = _load_functions()
+        self.hardware = {}
 
     def test_counts_supported_statuses_and_ignores_unknown_statuses(self):
         sig = ("CUDA", 8, "fp32", "adamw", "ada")
@@ -37,7 +17,7 @@ class PoolHardwareBreakdownTest(unittest.TestCase):
             {"hardware_sig": sig, "status": "unexpected", "clients": ["f"]},
             {"hardware_sig": ("CUDA",), "status": "training", "clients": ["ignored"]},
         ]
-        self.assertEqual(self.ns["_pool_hardware_breakdown"](pools), {
+        self.assertEqual(pool_hardware_breakdown(pools, self.hardware), {
             "CUDA-fp32-ada": {
                 "forming": 1, "training": 1, "idle": 1, "completing": 1, "clients": 6,
             },
@@ -78,7 +58,7 @@ class PoolHardwareBreakdownTest(unittest.TestCase):
             self.assertEqual(gpu_display_class(name), expected, name)
 
     def test_breakdown_buckets_amd_clients_by_own_family(self):
-        self.ns["client_hardware"].update({
+        self.hardware.update({
             "a": {"gpu": "AMD Radeon RX 7900 XTX"},
             "b": {"gpu": "AMD Radeon RX 9070 XT"},
             "c": {"gpu": "AMD Radeon RX 7800 XT"},
@@ -89,7 +69,7 @@ class PoolHardwareBreakdownTest(unittest.TestCase):
             {"hardware_sig": sig, "status": "training", "clients": ["a", "b", "c"]},
             {"hardware_sig": sig, "status": "forming", "clients": ["d"]},
         ]
-        self.assertEqual(self.ns["_pool_hardware_breakdown"](pools), {
+        self.assertEqual(pool_hardware_breakdown(pools, self.hardware), {
             "ROCM-bf16-rdna3": {"forming": 0, "training": 1, "idle": 0, "completing": 0, "clients": 2},
             "ROCM-bf16-rdna4": {"forming": 0, "training": 0, "idle": 0, "completing": 0, "clients": 1},
             "ROCM-bf16-rocm": {"forming": 1, "training": 0, "idle": 0, "completing": 0, "clients": 1},
@@ -97,7 +77,7 @@ class PoolHardwareBreakdownTest(unittest.TestCase):
 
     def test_empty_pool_still_counts_its_status(self):
         pools = [{"hardware_sig": ("CUDA", 8, "fp32", "adamw", "ada"), "status": "forming", "clients": []}]
-        self.assertEqual(self.ns["_pool_hardware_breakdown"](pools), {
+        self.assertEqual(pool_hardware_breakdown(pools, self.hardware), {
             "CUDA-fp32-ada": {"forming": 1, "training": 0, "idle": 0, "completing": 0, "clients": 0},
         })
 

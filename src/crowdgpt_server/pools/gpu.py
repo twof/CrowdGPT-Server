@@ -1,4 +1,5 @@
 """What a reported GPU name says about the card. Pools group clients by these classes."""
+from typing import Dict
 
 
 def gpu_arch_class(gpu_name: str) -> str:
@@ -93,3 +94,35 @@ def gpu_display_class(gpu_name: str) -> str:
 def force_fp32_arch(gpu_name: str) -> bool:
     a = gpu_arch_class(gpu_name)
     return a in ("pascal", "turing", "volta", "hopper", "blackwell_dc", "unknown")
+
+def pool_hardware_breakdown(pool_list, hardware: Dict[str, dict]) -> dict:
+    """breakdown keyed 'backend-autocast-family' (the public network page and
+    the client dashboard read this verbatim). The family slot is per client:
+    an AMD client's own card family from its reported GPU name when it is
+    still known, else the pool signature's arch class. Counting the pool
+    creator's family for every member (the old behaviour) is what collapsed
+    all AMD cards onto one 'rocm' row while NVIDIA split by generation.
+    Clients are counted per member, but a pool's status counts once, under
+    its first member's family row, so pool totals never double-count."""
+    breakdown = {}
+    for pool in pool_list:
+        sig = pool.get("hardware_sig", ())
+        if len(sig) < 5: continue
+        clients = pool.get("clients", [])
+        keys = []
+        for c in clients:
+            gpu = (hardware.get(c) or {}).get("gpu") or ""
+            key = f"{sig[0]}-{sig[2]}-{gpu_display_class(gpu) or sig[4]}"
+            keys.append(key)
+            breakdown.setdefault(key, {
+                "forming": 0, "training": 0, "idle": 0, "completing": 0, "clients": 0
+            })["clients"] += 1
+        if not keys:
+            keys = [f"{sig[0]}-{sig[2]}-{sig[4]}"]
+            breakdown.setdefault(keys[0], {
+                "forming": 0, "training": 0, "idle": 0, "completing": 0, "clients": 0
+            })
+        status = pool.get("status")
+        if status in ("forming", "training", "idle", "completing"):
+            breakdown[keys[0]][status] += 1
+    return breakdown

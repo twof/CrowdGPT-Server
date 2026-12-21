@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+from crowdgpt_server.model.norm import WeightNorm
 from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.model.stats import RunStats, no_lora, no_totals
 from server_source import SERVER_PY as SERVER
@@ -98,7 +99,7 @@ class ResetClearsMomentumTest(unittest.TestCase):
             "build_init_weights": lambda: "init",
             "torch": SimpleNamespace(manual_seed=lambda seed: None, randn=lambda n: _Scalable()),
             "ENG_PARAMS": 4, "loss_ratchet_state": {}, "_save_loss_state": lambda: None,
-            "_WN_CACHE": {}, "_OUTER": outer, "OUTER_MOMENTUM_FILE": buffer,
+            "WEIGHT_NORM": WeightNorm(), "_OUTER": outer, "OUTER_MOMENTUM_FILE": buffer,
             "os": __import__("os"), "log": __import__("logging").getLogger(__name__),
             "TARGET_TOKENS_PER_ROUND": 4_000_000, "_ROUND_TOKENS": round_tokens,
             "_ROUND_WEIGHT": round_weight, "_ROUND_TOKENS_FILE": round_tokens_file,

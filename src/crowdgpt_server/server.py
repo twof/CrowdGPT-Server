@@ -211,14 +211,17 @@ from crowdgpt_server.geo.service import stamp_client_country
 from crowdgpt_server.geo.store import CountryStore
 from crowdgpt_server.leaderboards import router as leaderboards_router
 from crowdgpt_server.model import router as model_router
-from crowdgpt_server.model.dependencies import ModelFiles
+from crowdgpt_server.model.dependencies import Hub, ModelFiles, ModelSpec
+from crowdgpt_server.model.norm import WeightNorm, flat_norm
 from crowdgpt_server.model.publication import PublicationState
 from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.model.stats import RunStats, no_lora, no_totals
-from crowdgpt_server.pools.gpu import force_fp32_arch, gpu_arch_class, gpu_card_class, gpu_display_class
+from crowdgpt_server.pools.gpu import force_fp32_arch, gpu_arch_class, gpu_card_class, pool_hardware_breakdown
 from crowdgpt_server.pools.lag import PoolLag
 from crowdgpt_server.pools.state import PoolState
 from crowdgpt_server.pools.times import PoolTimes
+from crowdgpt_server.status import router as status_router
+from crowdgpt_server.status.dependencies import ServerInfo
 from crowdgpt_server.proposals import router as proposals_router
 from crowdgpt_server.auth.dependencies import get_current_user
 from crowdgpt_server.auth.service import AuthLimits, ResetMail
@@ -878,52 +881,7 @@ def expected_init_norm(cfg: dict, mode: Optional[str] = None) -> float:
     return math.sqrt(var + const_sq)
 
 
-_WN_CACHE = {"step": None, "t": 0.0, "v": 0.0}
-_WN_LOCK = threading.Lock()
-
-def _weight_norm_for_stats(ttl_s: float = 120.0) -> float:
-    """Cached ||MODEL.weights|| for /api/stats.
-
-    Computing it walks all ~657M parameters in float64 (seconds of CPU, GIL-heavy) and it
-    raced with aggregation rewriting the tensor ("RuntimeError: unknown parameter type"
-    -> HTTP 500 on /api/stats). Stats are display-only, so: recompute at most every
-    `ttl_s` seconds, never while aggregating, never let an error escape, and serve the
-    last good value otherwise.
-    """
-    c = _WN_CACHE
-    now = time.time()
-    if MODEL.weights is None: return 0.0
-    if c["step"] == MODEL.step and now - c["t"] < ttl_s: return c["v"]
-    if round_state.get("is_aggregating", False): return c["v"]
-    if not _WN_LOCK.acquire(blocking=False): return c["v"]
-    try:
-        v = flat_norm(MODEL.weights)
-        c.update(step=MODEL.step, t=now, v=v)
-    except Exception as e:
-        log.warning(f"weightNorm unavailable ({e}); serving last value")
-        c["t"] = now - ttl_s + 15.0   # retry in ~15 s instead of on every request
-    finally:
-        _WN_LOCK.release()
-    return c["v"]
-
-def flat_norm(t, chunk: int = 10_000_000) -> float:
-    """‖·‖ of a flat buffer accumulated in float64.
-
-    ``Tensor.norm()`` accumulates the whole buffer in float32: at 657 M parameters it
-    under-reports by ~12 % (519.4 instead of the true 581.7), which is enough to fail the
-    G0 gate on a perfectly good initialisation. Chunked double accumulation matches
-    ``t.double().norm()`` to ~1e-9 without materialising a second full-size copy.
-    """
-    flat = t.reshape(-1)
-    total = float(flat.numel())
-    if total == 0:
-        return 0.0
-    sq = 0.0
-    for i in range(0, flat.numel(), chunk):
-        c = flat[i:i + chunk].to(torch.float64)
-        sq += float((c * c).sum())
-    return math.sqrt(sq)
-
+WEIGHT_NORM = WeightNorm()
 
 def build_init_weights(cfg: Optional[dict] = None, mode: Optional[str] = None):
     """The exact buffer a fresh run starts from (seeded, so it is reproducible)."""
@@ -3300,42 +3258,7 @@ def _crash_recovery():
     log.info(f"🔄 Crash recovery: pos {old_pos} → {DATASET.position['permutationPos']}")
     save_dataset_state()
 
-def _active_client_count() -> int:
-    now = time.time()
-    return sum(1 for ts in active_clients.values() if now - ts < FL_CONFIG["IP_TIMEOUT_S"])
-
-def _pool_hardware_breakdown(pool_list) -> dict:
-    """breakdown keyed 'backend-autocast-family' (the public network page and
-    the client dashboard read this verbatim). The family slot is per client:
-    an AMD client's own card family from its reported GPU name when it is
-    still known, else the pool signature's arch class. Counting the pool
-    creator's family for every member (the old behaviour) is what collapsed
-    all AMD cards onto one 'rocm' row while NVIDIA split by generation.
-    Clients are counted per member, but a pool's status counts once, under
-    its first member's family row, so pool totals never double-count."""
-    hardware = globals().get("client_hardware") or {}
-    breakdown = {}
-    for pool in pool_list:
-        sig = pool.get("hardware_sig", ())
-        if len(sig) < 5: continue
-        clients = pool.get("clients", [])
-        keys = []
-        for c in clients:
-            gpu = (hardware.get(c) or {}).get("gpu") or ""
-            key = f"{sig[0]}-{sig[2]}-{gpu_display_class(gpu) or sig[4]}"
-            keys.append(key)
-            breakdown.setdefault(key, {
-                "forming": 0, "training": 0, "idle": 0, "completing": 0, "clients": 0
-            })["clients"] += 1
-        if not keys:
-            keys = [f"{sig[0]}-{sig[2]}-{sig[4]}"]
-            breakdown.setdefault(keys[0], {
-                "forming": 0, "training": 0, "idle": 0, "completing": 0, "clients": 0
-            })
-        status = pool.get("status")
-        if status in ("forming", "training", "idle", "completing"):
-            breakdown[keys[0]][status] += 1
-    return breakdown
+LIVE_CLIENTS = LiveClients(active=active_clients, hardware=client_hardware, round_state=round_state, config=FL_CONFIG)
 
 def _backend_forces_fp32(backend: str) -> bool:
     """Backends whose pools always train in fp32 regardless of what the client asks for.
@@ -5689,7 +5612,7 @@ def update_and_save_status(push_hf: bool = True):
     loss_history = RUN_STATS.totals["lossHistory"]
     training_loss_change = (round(((loss_history[-1] - loss_history[0]) / loss_history[0]) * 100, 1)
         if len(loss_history) >= 2 and loss_history[0] > 0 else 0.0)
-    active_gpus = _active_client_count()
+    active_gpus = LIVE_CLIENTS.active_count()
     total_tokens = RUN_STATS.totals["totalTokens"]
     with USERS.lock:
         total_participants = len(USERS.db["users"])
@@ -5706,7 +5629,7 @@ def update_and_save_status(push_hf: bool = True):
             "formingPools": sum(1 for p in pools.values() if p["status"] == "forming"),
             "trainingPools": sum(1 for p in pools.values() if p["status"] == "training"),
             "readyPools": len(ready_pools)}
-        mm_snapshot["poolBreakdown"] = _pool_hardware_breakdown(pools.values())
+        mm_snapshot["poolBreakdown"] = pool_hardware_breakdown(pools.values(), client_hardware)
     status_data = {"totalParticipants": total_participants,
         "totalContributions": RUN_STATS.lora.get("total_submissions", 0),
         "activeGpus": active_gpus, "totalTokens": total_tokens,
@@ -8496,8 +8419,7 @@ app.include_router(leaderboards_router.router)
 app.include_router(proposals_router.router)
 app.state.countries = COUNTRIES
 app.state.country_lookup = COUNTRY_LOOKUP
-app.state.live_clients = LiveClients(active=active_clients, hardware=client_hardware,
-                                     round_state=round_state, config=FL_CONFIG)
+app.state.live_clients = LIVE_CLIENTS
 app.include_router(geo_router.router)
 app.state.coordinator = Coordinator(round_state=round_state, round_lock=shard_lock,
                                     persist_round_state=_persist_round_state, purge_user_work=_purge_user_work,
@@ -8515,6 +8437,15 @@ app.include_router(pool_admin_router.router)
 app.state.model_files = ModelFiles(directory=CHECKPOINT_DIR, latest=LATEST_CHECKPOINT_FILE,
                                    engram_latest=ENGRAM_CHECKPOINT_FILE, size=MODEL_SIZE, engram_size=ENG_PARAMS)
 app.include_router(model_router.router)
+app.state.server_info = ServerInfo(version=SERVER_VERSION, started_at=time.time())
+app.state.model_spec = ModelSpec(version=MODEL_VERSION, config=MODEL_CONFIG, size=MODEL_SIZE,
+                                 engram_size=ENG_PARAMS, engram_dim=ENG_DIM)
+app.state.hub = Hub(repo_id=HF_REPO_ID, enabled=HF_ENABLED, upload_interval_hours=HF_UPLOAD_INTERVAL_HOURS,
+                    direct_downloads=lambda: bool(_build_hf_weights_metadata("bf16")))
+app.state.weight_norm = WEIGHT_NORM
+app.state.pool_lag = POOL_LAG
+app.state.pool_times = POOL_TIMES
+app.include_router(status_router.router)
 @app.middleware("http")
 async def _measure_control_plane(request: Request, call_next):
     """Count control-plane bytes; bulk object PUTs are deliberately excluded."""
@@ -9608,7 +9539,7 @@ def _reset_weights_to_init():
     _OUTER.update(grad=None, rounds=0)
     loss_ratchet_state.update({"lastAcceptedLoss": None, "lastAcceptedStep": None, "history": []}); _save_loss_state()
     RUN_STATS.totals, RUN_STATS.lora = no_totals(), no_lora()
-    _WN_CACHE.update(step=None, t=0.0, v=0.0)
+    WEIGHT_NORM.reset()
     # A reset must not resurrect the momentum from before the reset: the carried gradient
     # belongs to a weight trajectory that no longer exists.
     _OUTER["grad"] = None
@@ -9775,103 +9706,11 @@ def _pool_verified_tokens(pool_result: dict) -> int:
     fallback_cap = max(1, int(CROSS_CHECK.get("TARGET_LOCAL_STEPS") or 500) * max(1, t_bs) * max(1, seq))
     return min(per_peer, fallback_cap) if per_peer > 0 else 0
 
-# ============ PUBLIC STATS ============
-_STARTED_AT = time.time()
 
-
-@app.get("/health")
-async def health():
-    """Liveness for uptime checks and the site status pill.
-
-    Deliberately cheap: no model work, no disk, no locks. A monitor has to be able
-    to tell "the process is up" apart from "the process is gone" without competing
-    with a round for the coordinator's memory, and a missing /health makes a
-    healthy server look offline to anything that probes it.
-    """
-    return {
-        "status": "ok",
-        "version": SERVER_VERSION,
-        "round": int(round_state.get("current_round", 0) or 0),
-        "aggregating": bool(round_state.get("is_aggregating", False)),
-        "uptimeSeconds": round(time.time() - _STARTED_AT, 1),
-        "modelSize": int(MODEL_SIZE),
-    }
-
-
-@app.get("/api/stats")
-def get_stats(request: Request):
-    recent = RUN_STATS.totals["lossHistory"][-10:]
-    avg_loss = sum(recent) / len(recent) if recent else 0.0
-    loss_history = RUN_STATS.totals["lossHistory"]
-    training_loss_change = (round(((loss_history[-1] - loss_history[0]) / loss_history[0]) * 100, 1)
-        if len(loss_history) >= 2 and loss_history[0] > 0 else 0.0)
-    with USERS.lock: total_users = len(USERS.db["users"])
-    active_gpus = _active_client_count()
-    auth_user = get_current_user(request, USERS)
-    your_contribution = 0.0
-    if auth_user:
-        total_tokens = RUN_STATS.totals["totalTokens"]
-        if total_tokens > 0: your_contribution = round((auth_user["stats"].get("totalTokens", 0) / total_tokens) * 100, 4)
-    with pool_lock:
-        mm = {"poolSize": MATCHMAKING["POOL_SIZE"], "activePools": len(pools),
-            "formingPools": sum(1 for p in pools.values() if p["status"] == "forming"),
-            "trainingPools": sum(1 for p in pools.values() if p["status"] == "training"),
-            "readyPools": len(ready_pools)}
-        mm["poolBreakdown"] = _pool_hardware_breakdown(pools.values())
-        mm["poolTimes"] = POOL_TIMES.summary()
-    return {"serverVersion": SERVER_VERSION, "modelVersion": MODEL_VERSION,
-        "totalParticipants": total_users, "totalContributions": RUN_STATS.lora.get("total_submissions", 0),
-        "activeGpus": active_gpus, "totalTokens": RUN_STATS.totals["totalTokens"],
-        "trainingLossChange": training_loss_change, "yourContribution": your_contribution,
-        "activeNow": active_gpus, "totalSteps": RUN_STATS.totals["totalSteps"], "globalStep": MODEL.step,
-        "modelSize": MODEL_SIZE, "lastLoss": RUN_STATS.totals["lastLoss"], "avgLoss": avg_loss,
-        "weightNorm": _weight_norm_for_stats(),
-        "loraStats": RUN_STATS.lora, "totalUsers": total_users, "activeContributors": active_gpus,
-        "lossHistory": RUN_STATS.totals["lossHistory"][-20:],
-        "datasetStats": {"totalChunks": DATASET.info["totalChunks"], "currentChunk": DATASET.position["currentChunkIdx"],
-            "currentEpoch": DATASET.position["epoch"], "totalShardsProcessed": DATASET.stats["totalShardsProcessed"],
-            "epochsCompleted": DATASET.stats["epochsCompleted"],
-            "shuffleEnabled": FL_CONFIG.get("SHUFFLE_CHUNKS", True),
-            "permutationProgress": DATASET.position.get("permutationPos", 0),
-            "permutationSize": len(DATASET.position.get("permutation", [])),
-            "consumedThroughPos": DATASET.position.get("consumed_through_pos", -1)},
-        "currentRound": round_state["current_round"], "forceEndAt": round_state.get("force_end_at"),
-        "crossCheck": {"enabled": CROSS_CHECK["ENABLED"], "cohortSize": CROSS_CHECK["COHORT_SIZE"],
-            "maxOverflow": CROSS_CHECK["MAX_OVERFLOW"], "threshold": CROSS_CHECK["DISTANCE_THRESHOLD_RATIO"],
-            "targetBatchSize": CROSS_CHECK["TARGET_BATCH_SIZE"], "targetLocalSteps": CROSS_CHECK["TARGET_LOCAL_STEPS"],
-            "targetOptimizer": CROSS_CHECK["TARGET_OPTIMIZER"], "targetLr": CROSS_CHECK["TARGET_LR"],
-            "targetWarmupSteps": CROSS_CHECK["TARGET_WARMUP_STEPS"],
-            "banThreshold": CROSS_CHECK["BAN_THRESHOLD"]},
-        "matchmaking": mm, "byzantineFlagCounts": dict(byzantine_flag_counts),
-        "poolLag": POOL_LAG.summary(),
-        "huggingface": {"repoId": HF_REPO_ID, "enabled": HF_ENABLED,
-            "uploadIntervalHours": HF_UPLOAD_INTERVAL_HOURS,
-            "revision": PUBLISHED.revision, "revisionStep": PUBLISHED.step,
-            "directDownloads": bool(_build_hf_weights_metadata("bf16"))} if HF_ENABLED else {}}
 
 @app.get("/api/admin/disk", dependencies=[Depends(require_admin)])
 async def admin_disk():
     return await run_in_threadpool(_disk_report)
-
-@app.get("/api/model_info")
-def get_model_info():
-    return {"modelVersion": MODEL_VERSION, "architecture": MODEL_CONFIG["architecture"],
-        "parameters": MODEL_SIZE, "engramParams": ENG_PARAMS, "engramDim": ENG_DIM,
-        "config": MODEL_CONFIG, "globalStep": MODEL.step, "currentRound": round_state["current_round"],
-        "crossCheck": {"enabled": CROSS_CHECK["ENABLED"], "cohortSize": CROSS_CHECK["COHORT_SIZE"],
-            "maxOverflow": CROSS_CHECK["MAX_OVERFLOW"], "threshold": CROSS_CHECK["DISTANCE_THRESHOLD_RATIO"],
-            "targetBatchSize": CROSS_CHECK["TARGET_BATCH_SIZE"], "targetLocalSteps": CROSS_CHECK["TARGET_LOCAL_STEPS"],
-            "targetOptimizer": CROSS_CHECK["TARGET_OPTIMIZER"], "targetLr": CROSS_CHECK["TARGET_LR"],
-            "targetWarmupSteps": CROSS_CHECK["TARGET_WARMUP_STEPS"]},
-        "matchmaking": {"poolSize": MATCHMAKING["POOL_SIZE"], "poolTimeoutS": MATCHMAKING["POOL_TIMEOUT_S"],
-            "formingTimeoutS": MATCHMAKING["FORMING_TIMEOUT_S"],
-            "bf16SoloDissolveS": MATCHMAKING["BF16_SOLO_DISSOLVE_S"],
-            "fp32SoloDissolveS": MATCHMAKING["FP32_SOLO_DISSOLVE_S"],
-            "hwBsTolerance": MATCHMAKING["HW_BS_TOLERANCE"],
-            "matchingRule": "v2.3: backend exact; optim normalize+wildcard+fp32/8bit mix; autocast asymmetric (fp32 pool accepts any, bf16 pool bf16 only); solo forming pools re-matched on every poll"},
-        "huggingface": {"repoId": HF_REPO_ID, "enabled": HF_ENABLED, "revision": PUBLISHED.revision,
-            "revisionStep": PUBLISHED.step,
-            "directDownloads": bool(_build_hf_weights_metadata("bf16"))} if HF_ENABLED else {}}
 
 @app.post("/api/admin/restore_from_hf", dependencies=[Depends(require_admin)])
 def admin_restore_from_hf(revision: str = "", step: int = -1):
