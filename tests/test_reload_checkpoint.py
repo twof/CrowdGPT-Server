@@ -119,10 +119,6 @@ class ReloadCheckpointTest(unittest.TestCase):
             "shard_lock": __import__("threading").RLock(),
             "_OUTER": {"grad": None, "momentum": None, "rounds": 0},
             "OUTER_MOMENTUM_FILE": self.dir / "outer_momentum.f32",
-            # Admin auth is covered by tests/test_admin_secret_header.py; here the
-            # header path is irrelevant, so resolve straight to the query value.
-            "_admin_secret": lambda request, secret="": secret,
-            "_admin_ok": lambda s: s == "ok",
             # endpoint signature annotations are evaluated at def time (server.py has
             # no `from __future__ import annotations`), so the names must exist
             "Request": object, "Optional": __import__("typing").Optional,
@@ -139,8 +135,8 @@ class ReloadCheckpointTest(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def _reload(self, step, secret="ok"):
-        return self.ns["reload_checkpoint"](step=step, secret=secret)
+    def _reload(self, step):
+        return self.ns["reload_checkpoint"](step=step)
 
     def _step_files(self, step, model, engram=None):
         _write_f32(self.dir / f"model_step_{step}.bin", model)
@@ -250,11 +246,6 @@ class ReloadCheckpointTest(unittest.TestCase):
         self.assertEqual(cm.exception.status_code, 404)
         self.assertEqual(self.calls, [])
 
-    def test_reload_requires_admin_secret(self):
-        with self.assertRaises(_HTTPException) as cm:
-            self._reload(100, secret="wrong")
-        self.assertEqual(cm.exception.status_code, 403)
-
     def test_reload_during_aggregation_returns_409_without_side_effects(self):
         self._step_files(100, np.arange(MODEL_SIZE, dtype=np.float32))
         self.ns["round_state"]["is_aggregating"] = True
@@ -350,8 +341,8 @@ class GlobalDeclarationTest(unittest.TestCase):
 
     def test_guard_detects_original_reload_bug(self):
         # server.py as it was before the fix, rebuilt in memory only.
-        head = ('@app.post("/api/admin/reload")\n'
-                'def reload_checkpoint(request: Request = None, step: int = -1, secret: str = ""):\n')
+        head = ('@app.post("/api/admin/reload", dependencies=[Depends(require_admin)])\n'
+                'def reload_checkpoint(step: int = -1):\n')
         fixed = head + "    global global_weights, global_engram_weights, global_step\n"
         source = SERVER_PY.read_text(encoding="utf-8")
         self.assertEqual(source.count(fixed), 1)

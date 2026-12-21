@@ -132,7 +132,6 @@ class BanFreesPoolSeatTest(unittest.TestCase):
             "time": time, "datetime": __import__("datetime").datetime,
             "timezone": __import__("datetime").timezone,
             "HTTPException": Exception, "Request": object,
-            "_admin_ok": lambda s: True, "_admin_secret": lambda r, s: s,
             "COUNTRIES": SimpleNamespace(lock=threading.Lock(), entries={}),
             "shard_lock": threading.Lock(), "pool_lock": threading.Lock(),
             "USERS": SimpleNamespace(lock=threading.Lock(), save=lambda: None,
@@ -148,7 +147,7 @@ class BanFreesPoolSeatTest(unittest.TestCase):
             "log": SimpleNamespace(warning=lambda *a, **k: None),
         }
         _load(("admin_ban_user",), ns)
-        ns["admin_ban_user"](secret="ok", user_id="u1")
+        ns["admin_ban_user"](user_id="u1")
         self.assertNotIn("solo", pools)
         self.assertEqual(removed, ["solo"])
         self.assertEqual(pools["pair"]["clients"], ["user:u2"])

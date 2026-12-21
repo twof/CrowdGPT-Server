@@ -143,7 +143,7 @@ try:
     torch.set_num_threads(max(1, int(_CAP_N)))
     torch.set_num_interop_threads(1)
 except Exception: pass
-from fastapi import FastAPI, Request, Response, HTTPException
+from fastapi import Depends, FastAPI, Request, Response, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, JSONResponse, FileResponse, HTMLResponse
 import anyio
@@ -195,6 +195,7 @@ from crowdgpt_server.solo_check import (DEFAULT_FLOOR, accept_unmeasured, check_
 from crowdgpt_server.public_log import PUB, PublicLog   # public event log + loss history
 from crowdgpt_server.bans import banned_client_keys, banned_users, expire as expire_bans, is_client_banned, is_user_banned
 from crowdgpt_server.client_ip import TRUSTED_PROXY_NETS, get_client_ip, peer_in_trusted
+from crowdgpt_server.admin.dependencies import require_admin
 from crowdgpt_server.auth import router as auth_router
 from crowdgpt_server.auth.dependencies import get_client_key, user_id_from_key
 from crowdgpt_server.public_records import router as records_router
@@ -2308,34 +2309,6 @@ HARDEN = {
 if HARDEN["LOSS_CHECK_MODE"] not in ("off", "log", "enforce"): HARDEN["LOSS_CHECK_MODE"] = "off"
 # Deliberately NOT re-reading CROWDGPT_ADMIN_SECRET here: ADMIN_SECRET is resolved once,
 # next to its literal, and a literal that is filled in is never replaced by the environment.
-
-def _admin_ok(secret: str) -> bool:
-    return bool(secret) and secrets.compare_digest(str(secret).encode(), str(ADMIN_SECRET).encode())
-
-def _admin_secret(request: Optional[Request], secret: str = "") -> str:
-    """Admin secret from a header, falling back to the deprecated `?secret=` parameter.
-
-    A secret in a query string is copied into every proxy access log, the admin's
-    browser history and any `Referer` a page emits, and it survives in shell
-    history. The header is the supported form:
-
-        X-Admin-Secret: <secret>
-        Authorization: Bearer <secret>
-
-    The query parameter keeps working so existing scripts and bookmarks do not
-    break. A header always wins when both are present.
-    """
-    if request is not None:
-        for name in ("x-admin-secret", "X-Admin-Secret"):
-            try: value = str(request.headers.get(name) or "").strip()
-            except Exception: value = ""
-            if value: return value
-        try: auth = str(request.headers.get("authorization") or request.headers.get("Authorization") or "").strip()
-        except Exception: auth = ""
-        if auth[:7].lower() == "bearer ":
-            token = auth[7:].strip()
-            if token: return token
-    return secret
 
 class _RedactQuerySecrets(logging.Filter):
     """uvicorn.access logs each path with its query string, and the deprecated `?secret=` and the
@@ -8823,6 +8796,7 @@ app = FastAPI(title="CrowdGPT Continuous FL Coordinator", version=SERVER_VERSION
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 # Services the routers reach with Depends (see auth/dependencies.py).
+app.state.admin_secret = ADMIN_SECRET
 app.state.users = USERS
 app.state.reset_mail = RESET_MAIL
 app.state.auth_limits = AUTH_LIMITS
@@ -8920,10 +8894,9 @@ async def _stamp_country_middleware(request: Request, call_next):
     stamp_client_country(request, COUNTRY_LOOKUP, COUNTRIES, client_hardware)
     return response
 
-@app.get("/api/admin/geo_debug")
-def admin_geo_debug(request: Request, secret: str = ""):
+@app.get("/api/admin/geo_debug", dependencies=[Depends(require_admin)])
+def admin_geo_debug(request: Request):
     """One-shot diagnostic: tells you exactly what the server sees."""
-    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
     now = time.time()
     peer = request.client.host if request.client else "?"
     return {
@@ -8951,10 +8924,9 @@ def admin_geo_debug(request: Request, secret: str = ""):
     }
 
 
-@app.post("/api/admin/test_country")
-def admin_test_country(request: Request = None, secret: str = "", client_key: str = "", country: str = ""):
+@app.post("/api/admin/test_country", dependencies=[Depends(require_admin)])
+def admin_test_country(client_key: str = "", country: str = ""):
     """Inject a fake country for a fake client — proves the map works."""
-    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
     cc = (country or "").upper()
     if len(cc) != 2: raise HTTPException(400, "country must be 2 letters")
     if not client_key: raise HTTPException(400, "client_key required")
@@ -9833,9 +9805,8 @@ def _finalize_upload(request: Request, data: dict, upload_id: str, slot_wait_s: 
                     up2["status"] = "open"; up2["last_activity"] = time.time()
 
 # ============ ADMIN ROUTES ============
-@app.get("/api/checkpoints")
-def list_checkpoints(request: Request = None, secret: str = ""):
-    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+@app.get("/api/checkpoints", dependencies=[Depends(require_admin)])
+def list_checkpoints():
     checkpoints = []
     for f in CHECKPOINT_DIR.iterdir():
         if f.name.startswith("model_step_") and f.suffix == ".bin":
@@ -9843,9 +9814,8 @@ def list_checkpoints(request: Request = None, secret: str = ""):
             except Exception: continue
     return {"current_step": global_step, "checkpoints": sorted(checkpoints, key=lambda x: x["step"], reverse=True)}
 
-@app.get("/api/admin/clients")
-def admin_list_clients(request: Request = None, secret: str = ""):
-    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+@app.get("/api/admin/clients", dependencies=[Depends(require_admin)])
+def admin_list_clients():
     now = time.time()
     with pool_lock:
         client_to_pool = {}
@@ -9873,9 +9843,8 @@ def admin_list_clients(request: Request = None, secret: str = ""):
         "trainingPools": sum(1 for p in pools.values() if p["status"] == "training"),
         "clients": clients}
 
-@app.get("/api/chunk_state")
-def chunk_state(request: Request = None, secret: str = ""):
-    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+@app.get("/api/chunk_state", dependencies=[Depends(require_admin)])
+def chunk_state():
     with pool_lock:
         pool_snapshot = [{"poolId": p["pool_id"], "status": p["status"], "clients": list(p["clients"]),
             "chunkIdx": p["chunk_idx"], "deltas": len(p["deltas"]),
@@ -9911,9 +9880,8 @@ def chunk_state(request: Request = None, secret: str = ""):
         "clientHardware": {k: v for k, v in client_hardware.items()
                            if k in current_data_shard.get("assignedClients", [])}}
 
-@app.post("/api/admin/dissolve_pool")
-def admin_dissolve_pool(request: Request = None, secret: str = "", pool_id: str = ""):
-    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+@app.post("/api/admin/dissolve_pool", dependencies=[Depends(require_admin)])
+def admin_dissolve_pool(pool_id: str = ""):
     if not pool_id: raise HTTPException(400, "pool_id required")
     with pool_lock:
         pool = pools.pop(pool_id, None)
@@ -9930,10 +9898,9 @@ def admin_dissolve_pool(request: Request = None, secret: str = "", pool_id: str 
     log.warning(f"🔧 Admin dissolved pool {pool_id} ({len(freed)} clients freed)")
     return {"status": "dissolved", "pool_id": pool_id, "clients_freed": freed}
 
-@app.post("/api/admin/reload")
-def reload_checkpoint(request: Request = None, step: int = -1, secret: str = ""):
+@app.post("/api/admin/reload", dependencies=[Depends(require_admin)])
+def reload_checkpoint(step: int = -1):
     global global_weights, global_engram_weights, global_step
-    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
     # Admin routes run in the threadpool, so a reload could otherwise swap the weights in the middle of a merge.
     with shard_lock:
         if round_state.get("is_aggregating"): raise HTTPException(409, "Aggregation in progress, retry in a minute")
@@ -9981,20 +9948,18 @@ def reload_checkpoint(request: Request = None, step: int = -1, secret: str = "")
     sync_huggingface_state(); update_and_save_status(push_hf=True)
     return {"status": "reloaded", "step": global_step}
 
-@app.post("/api/admin/push_hf")
-def force_hf_push(request: Request = None, secret: str = ""):
+@app.post("/api/admin/push_hf", dependencies=[Depends(require_admin)])
+def force_hf_push():
     global last_hf_upload_time
-    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
     last_hf_upload_time = 0
     ok = upload_to_huggingface()
     update_and_save_status(push_hf=True)
     return {"status": "uploaded" if ok else "failed"}
 
-@app.post("/api/admin/promote_ema")
-def admin_promote_ema(request: Request = None, secret: str = "", push: int = 1):
+@app.post("/api/admin/promote_ema", dependencies=[Depends(require_admin)])
+def admin_promote_ema(push: int = 1):
     """Promote the smoothed disk EMA weights to live weights, reset outer momentum, and optionally push HF."""
     global last_hf_upload_time
-    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
     if not EMA_WEIGHTS_FILE.exists() or EMA_WEIGHTS_FILE.stat().st_size != MODEL_SIZE * 4:
         raise HTTPException(404, "EMA weights file missing or size mismatch")
     if global_weights is None:
@@ -10053,9 +10018,8 @@ def get_candidate(part: str, token: str = ""):
     if p is None or not p.exists(): raise HTTPException(404, "No candidate")
     return FileResponse(str(p), media_type="application/octet-stream", headers={"X-Global-Step": str(global_step)})
 
-@app.api_route("/api/admin/loss_ratchet", methods=["GET", "POST"])
-def admin_loss_ratchet(request: Request = None, secret: str = "", mode: str = ""):
-    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+@app.api_route("/api/admin/loss_ratchet", methods=["GET", "POST"], dependencies=[Depends(require_admin)])
+def admin_loss_ratchet(mode: str = ""):
     if mode:
         if mode not in ("off", "log", "enforce"): raise HTTPException(400, "mode must be off|log|enforce")
         HARDEN["LOSS_CHECK_MODE"] = mode
@@ -10066,9 +10030,8 @@ def admin_loss_ratchet(request: Request = None, secret: str = "", mode: str = ""
             "lastAcceptedStep": loss_ratchet_state.get("lastAcceptedStep"),
             "recent": loss_ratchet_state["history"][-10:]}
 
-@app.post("/api/admin/clear_byzantine_flags")
-def admin_clear_byzantine(request: Request = None, secret: str = "", client_key: str = ""):
-    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+@app.post("/api/admin/clear_byzantine_flags", dependencies=[Depends(require_admin)])
+def admin_clear_byzantine(client_key: str = ""):
     if client_key:
         uid = user_id_from_key(client_key)
         if uid:
@@ -10089,11 +10052,10 @@ def admin_clear_byzantine(request: Request = None, secret: str = "", client_key:
         return {"status": "all_cleared"}
     raise HTTPException(404, "Not found")
 
-@app.post("/api/admin/set_user_stats")
-def admin_set_user_stats(request: Request = None, secret: str = "", user_id: str = "",
+@app.post("/api/admin/set_user_stats", dependencies=[Depends(require_admin)])
+def admin_set_user_stats(user_id: str = "",
     contributions: Optional[int] = None, byzantine_flags: Optional[int] = None,
     total_tokens: Optional[int] = None, total_steps: Optional[int] = None):
-    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
     if not user_id: raise HTTPException(400, "user_id required")
     with USERS.lock:
         u = USERS.db["users"].get(user_id)
@@ -10110,11 +10072,10 @@ def admin_set_user_stats(request: Request = None, secret: str = "", user_id: str
         "stats": {k: s.get(k, 0) for k in ("contributions","byzantine_flags","totalTokens","totalSteps")},
         "trustScore": trust_score(s)}
 
-@app.api_route("/api/admin/password_reset", methods=["GET", "POST"])
-def admin_password_reset(request: Request = None, secret: str = "", email: str = "", username: str = ""):
+@app.api_route("/api/admin/password_reset", methods=["GET", "POST"], dependencies=[Depends(require_admin)])
+def admin_password_reset(email: str = "", username: str = ""):
     """Issue a password-reset link for manual delivery, without needing SMTP. Requires the admin
     secret and a username or email. Replaces any previous reset link on the account."""
-    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
     want_user = username.strip().lower()
     want_email = email.strip().lower()
     if not want_user and not want_email:
@@ -10177,11 +10138,10 @@ def _reset_weights_to_init():
     if "_reset_weight_ema" in globals():
         _reset_weight_ema()
 
-@app.post("/api/admin/reset")
-def admin_reset(request: Request = None, secret: str = "", push: int = 1):
+@app.post("/api/admin/reset", dependencies=[Depends(require_admin)])
+def admin_reset(push: int = 1):
     """Weights back to init; step, tokens, contributions and loss state to 0.
     push=0 skips the Hugging Face upload (use it if HF_REPO_ID is not the repo you want overwritten)."""
-    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
     with shard_lock:
         if round_state.get("is_aggregating"): raise HTTPException(409, "Aggregation in progress, retry in a minute")
         _wl = globals().get("weights_lock")
@@ -10197,11 +10157,10 @@ def admin_reset(request: Request = None, secret: str = "", push: int = 1):
         update_and_save_status(push_hf=False)
     return {"status": "reset", "pushedToHuggingFace": bool(push), "globalStep": global_step}
 
-@app.post("/api/admin/reset_run")
-def admin_reset_run(request: Request = None, secret: str = "", dataset: int = 1, pools_and_round: int = 1, push: int = 0):
+@app.post("/api/admin/reset_run", dependencies=[Depends(require_admin)])
+def admin_reset_run(dataset: int = 1, pools_and_round: int = 1, push: int = 0):
     """Full fresh run: weights/step/tokens/contributions (as /reset) + optionally the dataset position and the
     live pools/round. Users, tokens and the leaderboard are NOT touched. HF push is off by default."""
-    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
     cleared = ["weights", "step", "tokens", "contributions", "loss_state"]
     with shard_lock:
         if round_state.get("is_aggregating"): raise HTTPException(409, "Aggregation in progress, retry in a minute")
@@ -10236,9 +10195,8 @@ def admin_reset_run(request: Request = None, secret: str = "", dataset: int = 1,
     return {"ok": True, "cleared": cleared, "globalStep": global_step, "pushedToHuggingFace": bool(push),
             "usersPreserved": len(USERS.db.get("users", {}))}
 
-@app.post("/api/admin/force_round_end")
-def admin_force_round_end(request: Request = None, secret: str = "", minutes: float = 0):
-    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+@app.post("/api/admin/force_round_end", dependencies=[Depends(require_admin)])
+def admin_force_round_end(minutes: float = 0):
     if minutes < 0 or minutes > 24 * 60: raise HTTPException(400, "minutes must be 0..1440")
     with shard_lock:
         if round_state.get("is_aggregating"): raise HTTPException(409, "Round is already ending — wait for the next round")
@@ -10250,17 +10208,15 @@ def admin_force_round_end(request: Request = None, secret: str = "", minutes: fl
     return {"status": "scheduled", "round": current, "minutes": minutes,
         "endsAt": datetime.fromtimestamp(ends_at, tz=timezone.utc).isoformat()}
 
-@app.delete("/api/admin/force_round_end")
-def admin_cancel_force_round_end(request: Request = None, secret: str = ""):
-    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+@app.delete("/api/admin/force_round_end", dependencies=[Depends(require_admin)])
+def admin_cancel_force_round_end():
     with shard_lock: old = round_state.pop("force_end_at", None)
     _persist_round_state()
     return {"status": "cancelled" if old is not None else "no_pending_force_end",
         "cancelledAt": datetime.fromtimestamp(old, tz=timezone.utc).isoformat() if old else None}
 
-@app.post("/api/admin/force_update")
-def admin_force_update(request: Request = None, secret: str = "", min_version: str = "", end_round: bool = True):
-    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+@app.post("/api/admin/force_update", dependencies=[Depends(require_admin)])
+def admin_force_update(min_version: str = "", end_round: bool = True):
     if min_version and not _vtuple(min_version): raise HTTPException(400, "min_version must look like 1.9")
     _set_min_client_version(min_version)
     ended = "skipped"
@@ -10275,9 +10231,8 @@ def admin_force_update(request: Request = None, secret: str = "", min_version: s
     return {"status": "ok", "minClientVersion": min_version or None, "roundEnd": ended,
             "blockUnversioned": _block_unversioned}
 
-@app.get("/api/admin/force_update")
-def admin_force_update_status(request: Request = None, secret: str = ""):
-    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+@app.get("/api/admin/force_update", dependencies=[Depends(require_admin)])
+def admin_force_update_status():
     return {"minClientVersion": _min_client_version or None, "blockUnversioned": _block_unversioned}
 
 def _delta_metadata(path: str) -> Optional[dict]:
@@ -10382,12 +10337,11 @@ def _find_user_uuid(user_id: str = "", username: str = "") -> Optional[str]:
             if u.get("username_lower") == username.lower(): return u["uuid"]
     return None
 
-@app.post("/api/admin/power_user")
-def admin_power_user(request: Request = None, secret: str = "", user_id: str = "", username: str = "",
+@app.post("/api/admin/power_user", dependencies=[Depends(require_admin)])
+def admin_power_user(user_id: str = "", username: str = "",
                            enabled: bool = True, note: str = ""):
     """Make an account a power user (enabled=true, default) or remove it (enabled=false).
     Identify the account by user_id (uuid) or username."""
-    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
     if not user_id and not username: raise HTTPException(400, "user_id or username required")
     with USERS.lock:
         uid = _find_user_uuid(user_id, username)
@@ -10405,18 +10359,16 @@ def admin_power_user(request: Request = None, secret: str = "", user_id: str = "
     except Exception as e: log.error(f"status refresh after power_user: {e}")
     return {"status": "power_enabled" if enabled else "power_removed", "user_id": uid, "username": name}
 
-@app.get("/api/admin/power_users")
-def admin_list_power_users(request: Request = None, secret: str = ""):
-    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+@app.get("/api/admin/power_users", dependencies=[Depends(require_admin)])
+def admin_list_power_users():
     with USERS.lock:
         out = [{"user_id": u["uuid"], "username": u["username"], "since": u.get("power_since"),
                 "note": u.get("power_note", "")} for u in USERS.db["users"].values() if u.get("power")]
     return {"count": len(out), "soloWeight": POWER["SOLO_WEIGHT"], "soloEnabled": POWER["SOLO_ENABLED"], "joinAnyPool": POWER["JOIN_ANY_POOL"], "powerUsers": out}
 
-@app.post("/api/admin/ban_user")
-def admin_ban_user(request: Request = None, secret: str = "", user_id: str = "", reason: str = "",
+@app.post("/api/admin/ban_user", dependencies=[Depends(require_admin)])
+def admin_ban_user(user_id: str = "", reason: str = "",
     hours: int = 0, ban_ip: bool = False, purge_pending: bool = True):
-    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
     if not user_id: raise HTTPException(400, "user_id required")
     until = time.time() + hours * 3600 if hours > 0 else 0.0
     purged = 0
@@ -10470,9 +10422,8 @@ def admin_ban_user(request: Request = None, secret: str = "", user_id: str = "",
         "until": datetime.fromtimestamp(until, tz=timezone.utc).isoformat() if until else "permanent",
         "ips_banned": list(ips) if ban_ip else [], "pending_deltas_purged": purged}
 
-@app.post("/api/admin/unban_user")
-def admin_unban_user(request: Request = None, secret: str = "", user_id: str = ""):
-    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+@app.post("/api/admin/unban_user", dependencies=[Depends(require_admin)])
+def admin_unban_user(user_id: str = ""):
     if not user_id: raise HTTPException(400, "user_id required")
     with USERS.lock:
         had = banned_users.pop(user_id, None)
@@ -10480,16 +10431,14 @@ def admin_unban_user(request: Request = None, secret: str = "", user_id: str = "
     if had: PUB.event("admin_unban", user=PUB.who(user_id))
     return {"status": "unbanned" if had else "not_banned", "user_id": user_id}
 
-@app.post("/api/admin/ban_ip")
-def admin_ban_ip(request: Request = None, secret: str = "", ip: str = "", reason: str = "", hours: int = 24):
-    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+@app.post("/api/admin/ban_ip", dependencies=[Depends(require_admin)])
+def admin_ban_ip(ip: str = "", reason: str = "", hours: int = 24):
     if not ip: raise HTTPException(400, "ip required")
     ban_subnet(ip, reason or "admin", hours)
     return {"status": "banned", "ip": ip, "subnet": get_subnet(ip), "hours": hours}
 
-@app.post("/api/admin/clear_subnet_bans")
-def admin_clear_subnet_bans(request: Request = None, secret: str = "", subnet: str = ""):
-    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+@app.post("/api/admin/clear_subnet_bans", dependencies=[Depends(require_admin)])
+def admin_clear_subnet_bans(subnet: str = ""):
     with pool_lock:
         if subnet:
             n = 1 if blacklisted_subnets.pop(subnet, None) else 0
@@ -10503,9 +10452,8 @@ def admin_clear_subnet_bans(request: Request = None, secret: str = "", subnet: s
     except Exception: pass
     return {"status": "cleared", "subnets_cleared": count}
 
-@app.get("/api/admin/bans")
-def admin_list_bans(request: Request = None, secret: str = ""):
-    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+@app.get("/api/admin/bans", dependencies=[Depends(require_admin)])
+def admin_list_bans():
     now = time.time()
     return {"users": [{"user_id": uid, **b} for uid, b in banned_users.items() if not b.get("until") or b["until"] > now],
         "client_keys": [{"client_key": k, "expires_in_s": int(v - now) if v else None}
@@ -10588,9 +10536,8 @@ def get_stats(request: Request):
             "revision": current_hf_revision, "revisionStep": hf_revision_global_step,
             "directDownloads": bool(_build_hf_weights_metadata("bf16"))} if HF_ENABLED else {}}
 
-@app.get("/api/admin/disk")
-async def admin_disk(request: Request = None, secret: str = ""):
-    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+@app.get("/api/admin/disk", dependencies=[Depends(require_admin)])
+async def admin_disk():
     return await run_in_threadpool(_disk_report)
 
 @app.get("/api/checkpoint")
@@ -10627,10 +10574,9 @@ def get_model_info():
             "revisionStep": hf_revision_global_step,
             "directDownloads": bool(_build_hf_weights_metadata("bf16"))} if HF_ENABLED else {}}
 
-@app.post("/api/admin/restore_from_hf")
-def admin_restore_from_hf(request: Request = None, secret: str = "", revision: str = "", step: int = -1):
+@app.post("/api/admin/restore_from_hf", dependencies=[Depends(require_admin)])
+def admin_restore_from_hf(revision: str = "", step: int = -1):
     global global_weights, global_engram_weights, global_step
-    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
     if not HF_ENABLED: raise HTTPException(503, "HF disabled")
     if not revision: raise HTTPException(400, "revision required (commit SHA or tag)")
     from huggingface_hub import hf_hub_download
