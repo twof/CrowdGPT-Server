@@ -197,6 +197,7 @@ from crowdgpt_server.bans import banned_client_keys, banned_users, expire as exp
 from crowdgpt_server.client_ip import TRUSTED_PROXY_NETS, get_client_ip, peer_in_trusted
 from crowdgpt_server.auth import router as auth_router
 from crowdgpt_server.public_records import router as records_router
+from crowdgpt_server.leaderboards import router as leaderboards_router
 from crowdgpt_server.auth.dependencies import get_current_user
 from crowdgpt_server.auth.service import AuthLimits, ResetMail
 from crowdgpt_server.auth.store import UserStore, generate_token, trust_score, write_json_atomic
@@ -9049,6 +9050,8 @@ app.state.orch = ORCH
 app.state.nodes = NodeRegistry(ORCH.store) if ORCH is not None else None
 app.state.public_log = PUB
 app.include_router(records_router.router)
+app.state.leaderboard_file = BASE_DIR / "leaderboard.json"
+app.include_router(leaderboards_router.router)
 @app.middleware("http")
 async def _measure_control_plane(request: Request, call_next):
     """Count control-plane bytes; bulk object PUTs are deliberately excluded."""
@@ -10877,76 +10880,6 @@ def vote_proposal(proposal_id: str, request: Request):
         raise HTTPException(404, {"reason": "proposal_not_found"})
     except PermissionError as exc:
         raise HTTPException(403, {"reason": str(exc)})
-
-@app.get("/api/leaderboard/verified")
-def get_verified_leaderboard(limit: int = 100):
-    if ORCH is None:
-        return {"source": "verified", "entries": [],
-                "totals": {"actors": 0, "tokens": 0, "submissions": 0}}
-    return ORCH.leaderboard.verified(limit)
-
-@app.get("/api/leaderboard/reported")
-def get_reported_leaderboard():
-    with USERS.lock:
-        entries = [{"uuid": u["uuid"], "username": u["username"],
-                    "contributions": u["stats"].get("contributions", 0),
-                    "totalTokens": u["stats"].get("totalTokens", 0),
-                    "totalSteps": u["stats"].get("totalSteps", 0),
-                    "trustScore": trust_score(u["stats"]),
-                    "byzantineFlags": u["stats"].get("byzantine_flags", 0),
-                    "power": bool(u.get("power", False))}
-                   for u in USERS.db["users"].values()]
-    entries.sort(key=lambda x: x["totalTokens"], reverse=True)
-    if ORCH is None:
-        return {"source": "reported", "entries": entries}
-    return ORCH.leaderboard.legacy(entries)
-
-@app.get("/api/leaderboard")
-def get_leaderboard():
-    lb_file = BASE_DIR / "leaderboard.json"
-    if lb_file.exists():
-        try:
-            with open(lb_file, 'r', encoding='utf-8') as f: return json.load(f)
-        except Exception: pass
-    with USERS.lock:
-        users_list = [{"uuid": u["uuid"], "username": u["username"],
-            "contributions": u["stats"].get("contributions", 0),
-            "totalTokens": u["stats"].get("totalTokens", 0),
-            "totalSteps": u["stats"].get("totalSteps", 0),
-            "trustScore": trust_score(u["stats"]),
-            "byzantineFlags": u["stats"].get("byzantine_flags", 0),
-            "power": bool(u.get("power", False))} for u in USERS.db["users"].values()]
-    return sorted(users_list, key=lambda x: x["totalTokens"], reverse=True)
-
-@app.get("/api/leaderboard/daily")
-def get_daily_leaderboard(date: str = "", days: int = 1, limit: int = 100):
-    """Tokens processed per user over UTC days. `date=YYYY-MM-DD` (default: today, UTC),
-    `days=N` sums that day and the N-1 days before it (1..30), `limit` caps the rows (1..1000).
-    Counts what each user's accepted submissions claimed, same basis as the all-time leaderboard.
-    History starts when this endpoint was deployed."""
-    try: end = datetime.strptime(date, "%Y-%m-%d").replace(tzinfo=timezone.utc) if date else datetime.now(timezone.utc)
-    except ValueError: raise HTTPException(400, "date must be YYYY-MM-DD")
-    days = max(1, min(int(days), 30)); limit = max(1, min(int(limit), 1000))
-    keys = [(end - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(days)]
-    rows = []
-    with USERS.lock:
-        for u in USERS.db["users"].values():
-            d = (u.get("stats") or {}).get("daily") or {}
-            t = st = sub = 0
-            for k in keys:
-                r = d.get(k)
-                if r: t += r.get("tokens", 0); st += r.get("steps", 0); sub += r.get("submissions", 0)
-            if t > 0:
-                rows.append({"uuid": u["uuid"], "username": u["username"], "tokens": t, "steps": st,
-                             "submissions": sub, "trustScore": trust_score(u["stats"]),
-                             "byzantineFlags": u["stats"].get("byzantine_flags", 0), "power": bool(u.get("power", False))})
-    rows.sort(key=lambda r: r["tokens"], reverse=True)
-    total = sum(r["tokens"] for r in rows)
-    for i, r in enumerate(rows): r["rank"] = i + 1
-    now = datetime.now(timezone.utc)
-    nxt = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-    return {"from": keys[-1], "to": keys[0], "days": days, "timezone": "UTC",
-            "totalTokens": total, "participants": len(rows), "resetsAt": nxt.isoformat(), "leaderboard": rows[:limit]}
 
 @app.get("/api/checkpoint")
 def get_checkpoint(request: Request, format: str = "bf16"):

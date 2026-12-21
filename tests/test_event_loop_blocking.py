@@ -15,7 +15,8 @@ from crowdgpt_server.auth.store import hash_password
 from server_source import PACKAGE_DIR, SERVER_PY as SERVER
 TREE = ast.parse(SERVER.read_text(encoding="utf-8"))
 # Modules with route handlers. Each one is held to the same rules as server.py.
-HANDLER_TREES = [TREE, ast.parse((PACKAGE_DIR / "auth" / "router.py").read_text(encoding="utf-8"))]
+HANDLER_TREES = [TREE] + [ast.parse((PACKAGE_DIR / pkg / "router.py").read_text(encoding="utf-8"))
+                          for pkg in ("auth", "leaderboards")]
 THREAD_LOCKS = {"pool_lock", "uploads_lock", "USERS.lock", "users.lock", "shard_lock", "stats_lock"}
 # submit_chunk only updates byte counters under uploads_lock, and no holder of that lock does large IO.
 # startup runs once before the server accepts requests.
