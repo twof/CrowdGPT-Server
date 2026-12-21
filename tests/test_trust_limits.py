@@ -52,11 +52,10 @@ class BanUserTest(unittest.TestCase):
             "timezone": __import__("datetime").timezone,
             "HTTPException": _HTTPException, "Request": object,
             "_admin_ok": lambda s: s == "ok", "_admin_secret": lambda r, s: s,
-            "user_countries_lock": threading.Lock(),
+            "COUNTRIES": SimpleNamespace(lock=threading.Lock(), entries={"user:u1": {"last_ip": "198.51.100.9"}}),
             "USERS": SimpleNamespace(lock=threading.Lock(), save=lambda: None, db={
                 "users": {"u1": {"username": "mallory"}, "u2": {"username": "alice"}},
                 "tokens": {"t1": "u1", "t2": "u1", "t3": "u2"}}),
-            "user_countries": {"user:u1": {"last_ip": "198.51.100.9"}},
             "banned_users": {}, "banned_client_keys": {}, "subnets": [],
             "PUB": SimpleNamespace(event=lambda *a, **k: None, who=lambda u: u),
             "log": SimpleNamespace(warning=lambda *a, **k: None),
