@@ -30,6 +30,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Dict, Optional
+from unittest import mock
 
 import numpy as np
 
@@ -42,6 +43,7 @@ TREE = ast.parse(SOURCE, filename=str(SERVER_PY))
 try:
     import torch
     from crowdgpt_server import krum_stream
+    from crowdgpt_server.deltas import engram
     HAS_TORCH = True
 except ImportError:
     HAS_TORCH = False
@@ -171,22 +173,10 @@ class DiskBackedWeightSnapshotTests(unittest.TestCase):
 
 @unittest.skipUnless(HAS_TORCH, "needs torch")
 class StreamingEngramTests(unittest.TestCase):
-    def _make_ns(self, dim=4, num_buckets=20):
-        log = logging.getLogger("test_eng")
-        log.addHandler(logging.NullHandler())
-        ns = {
-            "os": os, "struct": struct, "np": np, "torch": torch, "log": log,
-            "Optional": Optional, "MODEL_SIZE": 8,
-            "_ENGRAM_IO_ROWS": 3,        # force multi-chunk I/O
-            "_ENGRAM_BAND_BUCKETS": 4,   # force multi-band processing
-        }
-        return _load_server_funcs((
-            "_write_engram_tail_from_file",
-            "_read_engram_tail_header",
-            "_accumulate_engram_band",
-            "_merge_engram_tails_streaming",
-            "_apply_engram_tails_streaming",
-        ), ns)
+    def setUp(self):
+        small = mock.patch.multiple(engram, ENGRAM_IO_ROWS=3, ENGRAM_BAND_BUCKETS=4)   # force multi-chunk I/O and multi-band processing
+        small.start()
+        self.addCleanup(small.stop)
 
     def _write_delta(self, path: Path, base_size: int, idx_list, vals_2d):
         meta = json.dumps({"tokensProcessed": 100}).encode("utf-8")
@@ -202,7 +192,6 @@ class StreamingEngramTests(unittest.TestCase):
         return SimpleNamespace(path=str(path), base_offset=4 + len(meta), base_bytes=base_size * 2)
 
     def test_write_engram_tail_from_file_multi_chunk_and_scale(self):
-        ns = self._make_ns(dim=4, num_buckets=20)
         with tempfile.TemporaryDirectory() as tmp:
             val_path = Path(tmp) / "eng.tmp"
             out_path = Path(tmp) / "out.bin"
@@ -211,7 +200,7 @@ class StreamingEngramTests(unittest.TestCase):
             val_path.write_bytes(vals.view(torch.uint16).numpy().tobytes())
 
             with open(out_path, "wb") as f:
-                ns["_write_engram_tail_from_file"](f, idx, str(val_path), 4, scale=0.5)
+                engram.write_engram_tail_from_file(f, idx, str(val_path), 4, scale=0.5)
 
             raw = out_path.read_bytes()
             cnt = struct.unpack("<I", raw[:4])[0]
@@ -223,7 +212,6 @@ class StreamingEngramTests(unittest.TestCase):
 
     def test_merge_engram_tails_streaming_matches_reference_unsorted_multiband(self):
         dim, nb = 4, 20
-        ns = self._make_ns(dim=dim, num_buckets=nb)
         torch.manual_seed(7)
         peers = [
             ([14, 1, 9, 3, 18, 0, 11], torch.randn(7, dim).tolist(), 0.25),
@@ -250,7 +238,7 @@ class StreamingEngramTests(unittest.TestCase):
                     ws.append(w)
                 out_p = Path(tmp) / "merged.bin"
                 with open(out_p, "wb") as out_f:
-                    count = ns["_merge_engram_tails_streaming"](fds, dfs, ws, dim, nb, out_f)
+                    count = engram.merge_engram_tails(fds, dfs, ws, dim, nb, out_f)
             finally:
                 for f in fds:
                     f.close()
@@ -268,7 +256,6 @@ class StreamingEngramTests(unittest.TestCase):
 
     def test_apply_engram_tails_streaming_matches_reference_with_clip_nan_and_trust(self):
         dim, nb = 4, 20
-        ns = self._make_ns(dim=dim, num_buckets=nb)
         row_lim = 1.5
         lr = 0.7
         ftw = 0.6
@@ -308,7 +295,7 @@ class StreamingEngramTests(unittest.TestCase):
                 df = self._write_delta(p, 8, idxs, vals)
                 delta_specs.append((str(p), df, weight, eff))
             got_eng = torch.zeros(nb * dim, dtype=torch.float32)
-            ns["_apply_engram_tails_streaming"](delta_specs, dim, nb, row_lim, lr, ftw, got_eng)
+            engram.apply_engram_tails(delta_specs, dim, nb, row_lim, lr, ftw, got_eng)
 
         self.assertTrue(torch.allclose(got_eng, ref_eng, atol=1e-5), (got_eng - ref_eng).abs().max())
 
