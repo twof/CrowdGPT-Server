@@ -233,6 +233,7 @@ from crowdgpt_server.status import router as status_router
 from crowdgpt_server.status.dependencies import ServerInfo
 from crowdgpt_server.uploads import objects as object_router
 from crowdgpt_server.uploads.dependencies import ObjectUploads
+from crowdgpt_server.uploads.sessions import UploadSessions, valid_upload_id
 from crowdgpt_server.proposals import router as proposals_router
 from crowdgpt_server.auth.dependencies import get_current_user
 from crowdgpt_server.auth.service import AuthLimits, ResetMail
@@ -1015,38 +1016,19 @@ def _evict_memmap(mm_obj, path) -> None:
         _drop_page_cache(path, sync=True)
 
 
-def _active_upload_bytes() -> int:
-    """Buffered/in-flight bytes of chunked uploads that have not been finalised.
-
-    Supports both legacy in-memory chunk lists (`chunks: [bytes, ...]`) and
-    disk-backed chunked upload records (`chunks: int`, `bytes_received: int`).
-    """
-    total = 0
-    for entry in list((globals().get("_active_uploads") or {}).values()):
-        try:
-            chunks = entry.get("chunks")
-            if isinstance(chunks, (list, tuple)):
-                total += sum(len(b) for b in chunks)
-            else:
-                total += int(entry.get("bytes_received", 0) or 0)
-        except Exception:
-            total += 0
-    return total
-
-
 def _memory_report(stage: str) -> float:
     """One line per round boundary: RSS, its delta, container headroom, and retainers."""
     global _RSS_MARK
     rss = _rss_mb()
     delta = rss - _RSS_MARK
     _RSS_MARK = rss
-    uploads = globals().get("_active_uploads") or {}
+    uploads = UPLOADS.by_id
     snaps = len(globals().get("_WEIGHT_SNAPSHOTS") or {})
     serving = (globals().get("_SERVING") or {}).get("n", 0)
     avail = _avail_mem_gb()
     log.info("📈 memory %s: RSS %.0f MB (delta %+.0f MB), avail=%.1f GB, uploads=%d buffered=%.0f MB, pools=%d, snaps=%d, serving=%d",
              stage, rss, delta, avail, len(uploads),
-             _active_upload_bytes() / (1024.0 * 1024.0),
+             UPLOADS.buffered_bytes() / (1024.0 * 1024.0),
              len(globals().get("pools") or {}), snaps, serving)
     return rss
 
@@ -4585,28 +4567,7 @@ def _finish_with_loss_check(step_before: int) -> bool:
     _save_loss_state(); handle_checkpoints(); return True
 
 # ============ CHUNKED UPLOAD STATE ============
-_active_uploads: Dict[str, dict] = {}
-uploads_lock = threading.RLock()
-
-def _valid_upload_id(uid) -> bool:
-    if not isinstance(uid, str) or len(uid) != 32: return False
-    return all(c in "0123456789abcdef" for c in uid.lower())
-def _cleanup_expired_uploads():
-    now = time.time()
-    with uploads_lock:
-        for uid, up in list(_active_uploads.items()):
-            if up.get("status") == "finalizing": continue
-            if now - up.get("last_activity", up.get("created", 0)) > UPLOAD_TTL_SECONDS:
-                try: shutil.rmtree(up["dir"], ignore_errors=True)
-                except Exception: pass
-                del _active_uploads[uid]
-    try:
-        for p in UPLOAD_DIR.iterdir():
-            if p.is_dir():
-                if now - p.stat().st_mtime > UPLOAD_TTL_SECONDS: shutil.rmtree(p, ignore_errors=True)
-            else:
-                if now - p.stat().st_mtime > UPLOAD_TTL_SECONDS: p.unlink(missing_ok=True)
-    except Exception: pass
+UPLOADS = UploadSessions(UPLOAD_DIR, ttl_s=UPLOAD_TTL_SECONDS, limits=HARDEN, free_bytes=lambda: _free_disk_bytes())
 
 # ============ BACKGROUND THREADS ============
 def _dir_size(p) -> int:
@@ -4629,7 +4590,7 @@ def _disk_report() -> dict:
     parts = {"pending_deltas": _dir_size(DELTA_TEMP_DIR), "pending_uploads": _dir_size(UPLOAD_DIR),
              "work_tmp": _dir_size(WORK_TMP), "checkpoints": _dir_size(CHECKPOINT_DIR) - _dir_size(DELTA_TEMP_DIR),
              "hf_cache": _dir_size(CHECKPOINT_DIR / "hf_cache")}
-    with uploads_lock: n_up = len(_active_uploads)
+    with UPLOADS.lock: n_up = len(UPLOADS.by_id)
     with pool_lock:
         n_pd = sum(len(p.get("deltas", {})) for p in pools.values()); n_rp = sum(len(e.get("deltas", [])) for e in ready_pools)
     return {"freeGB": gb(free), "totalGB": gb(tot), **{k + "GB": gb(v) for k, v in parts.items()},
@@ -4769,7 +4730,7 @@ def _cleanup_tick():
             if _age > 18000 or (_age > 1800 and str(f) not in _live): f.unlink()
         except FileNotFoundError:
             pass  # removed by aggregation between glob and stat
-    _cleanup_expired_uploads()
+    UPLOADS.expire()
     try: _sweep_orphans()
     except Exception as e: log.error(f"orphan sweep error: {e}")
     try: LIFECYCLE.tick()
@@ -5499,40 +5460,6 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
 def _free_disk_bytes() -> int:
     try: return shutil.disk_usage(str(CHECKPOINT_DIR)).free
     except Exception: return 1 << 60
-# Direct uploads in flight per sender (account id, or address for anonymous peers). Only touched
-# from submit_delta on the event loop, so it needs no lock.
-_DIRECT_UPLOADS: Dict[str, int] = {}
-
-def _take_direct_upload_slot(sender: str) -> bool:
-    cap = HARDEN["DIRECT_UPLOADS_PER_SENDER"]
-    n = _DIRECT_UPLOADS.get(sender, 0)
-    if cap > 0 and n >= cap: return False
-    _DIRECT_UPLOADS[sender] = n + 1
-    return True
-
-def _give_direct_upload_slot(sender: str) -> None:
-    n = _DIRECT_UPLOADS.get(sender, 0) - 1
-    if n > 0: _DIRECT_UPLOADS[sender] = n
-    else: _DIRECT_UPLOADS.pop(sender, None)
-
-def _check_upload_capacity():
-    if _free_disk_bytes() < HARDEN["MIN_FREE_DISK_UPLOAD_BYTES"]:
-        raise HTTPException(status_code=503, detail="Storage full, try later", headers={"Retry-After": "600"})
-def _check_upload_admission(total_bytes: int = 0):
-    """Called before an upload is accepted. With 20 clients finishing together, unbounded uploads each hold
-    ~3x their size on disk (chunks + assembled file + decompressed copy) and filled the disk."""
-    now = time.time()
-    with uploads_lock:
-        n_open = sum(1 for u in _active_uploads.values()
-                     if u.get("status") == "finalizing" or (u.get("status") == "open" and now - u.get("last_activity", 0) < 600))
-    cap = HARDEN["MAX_OPEN_UPLOADS"]
-    if cap > 0 and n_open >= cap:
-        raise HTTPException(status_code=503, detail="Upload queue full, retry shortly",
-                            headers={"Retry-After": "90", "X-Status": "wait"})
-    need = HARDEN["MIN_FREE_DISK_UPLOAD_BYTES"] + 2 * max(0, int(total_bytes or 0))   # floor + room for this one upload only
-    if _free_disk_bytes() < need:
-        raise HTTPException(status_code=503, detail="Storage low, try later", headers={"Retry-After": "300", "X-Status": "wait"})
-
 def _pending_cap_reached() -> bool:
     cap = HARDEN["MAX_PENDING_DELTAS"]
     return cap > 0 and len(round_state["pending_deltas"]) >= cap
@@ -7473,7 +7400,7 @@ async def submit_delta(request: Request):
     client_key = get_client_key(request)
     _capture_client_key(client_key, request)
     active_clients[client_key] = time.time()
-    _check_upload_capacity()
+    UPLOADS.check_space()
     # The ticket is inside the body, so it can only be checked once the whole body is on disk.
     # Admit before reading: refuse an oversized body from its Content-Length, and cap the direct
     # uploads one sender holds at once. The client switches to the chunked path on 413/429.
@@ -7482,7 +7409,7 @@ async def submit_delta(request: Request):
     if declared > MAX_DIRECT_BODY_BYTES:
         raise HTTPException(status_code=413, detail="Too large; use /fl/submit/init")
     sender = user_id_from_key(client_key) or client_ip
-    if not _take_direct_upload_slot(sender):
+    if not UPLOADS.take_direct_slot(sender):
         raise HTTPException(status_code=429, detail="Too many direct uploads at once; use /fl/submit/init",
                             headers={"Retry-After": "30"})
     temp_compressed = None
@@ -7502,7 +7429,7 @@ async def submit_delta(request: Request):
         if size == 0: raise HTTPException(status_code=400, detail="Empty upload")
         return await _run_upload(_guarded_process, temp_compressed, client_ip, client_key, request, None)
     finally:
-        _give_direct_upload_slot(sender)
+        UPLOADS.give_direct_slot(sender)
         if temp_compressed and os.path.exists(temp_compressed):
             try: os.unlink(temp_compressed)
             except Exception: pass
@@ -7519,11 +7446,11 @@ async def submit_init(request: Request):
     client_key = get_client_key(request)
     _capture_client_key(client_key, request)
     active_clients[client_key] = time.time()
-    _check_upload_capacity()
+    UPLOADS.check_space()
     try: data = await request.json()
     except ClientDisconnect: raise HTTPException(status_code=499, detail="Client disconnected before init body")
     except Exception: raise HTTPException(status_code=400, detail="Invalid JSON")
-    # Validation takes pool_lock and uploads_lock (threading locks); keep them off the event loop.
+    # Validation takes pool_lock and UPLOADS.lock (threading locks); keep them off the event loop.
     return await _run_upload(_init_upload, request, data, client_ip, client_key)
 
 def _init_upload(request: Request, data: dict, client_ip: str, client_key: str):
@@ -7571,10 +7498,10 @@ def _init_upload(request: Request, data: dict, client_ip: str, client_key: str):
             "reason": "engram_q4_required",
             "detail": "bf16 engram deltas are refused: update client.py (engramCodec=q4)",
             "requires": {"engramCodec": "q4"}})
-    _check_upload_admission(total_bytes)
+    UPLOADS.check_admission(total_bytes)
     auth_user = get_current_user(request, USERS)
     upload_id = uuid.uuid4().hex
-    up_dir = UPLOAD_DIR / upload_id
+    up_dir = UPLOADS.directory / upload_id
     up_dir.mkdir(parents=True, exist_ok=True)
     meta = {"taskId": task_id, "totalBytes": total_bytes, "chunkSize": chunk_size, "chunks": chunks,
         "checksum": checksum, "weightFormat": fmt, "hasEngram": has_engram,
@@ -7593,8 +7520,8 @@ def _init_upload(request: Request, data: dict, client_ip: str, client_key: str):
         "receipt": data.get("receipt"),
         "receiptSig": data.get("receiptSig"),
         "clientPubkey": data.get("clientPubkey") or request.headers.get("X-Client-Pubkey")}
-    with uploads_lock:
-        _active_uploads[upload_id] = {"dir": up_dir, "created": time.time(), "last_activity": time.time(),
+    with UPLOADS.lock:
+        UPLOADS.by_id[upload_id] = {"dir": up_dir, "created": time.time(), "last_activity": time.time(),
             "status": "open", "client_key": client_key, "client_ip": client_ip,
             "user_uuid": auth_user["uuid"] if auth_user else None,
             "chunks": chunks, "chunk_size": chunk_size, "total_bytes": total_bytes,
@@ -7615,8 +7542,8 @@ def _init_upload(request: Request, data: dict, client_ip: str, client_key: str):
             key = f"deltas/r{round_state['current_round']}/{client_key.replace(':', '_')}/{upload_id}.bin"
             response["object"] = OBJECT_STORE.grant_put(
                 key, checksum, expires_s=UPLOAD_TTL_SECONDS).as_dict()
-            with uploads_lock:
-                _active_uploads[upload_id]["object_key"] = key
+            with UPLOADS.lock:
+                UPLOADS.by_id[upload_id]["object_key"] = key
         except Exception as e:
             log.warning(f"⚠️ object grant failed: {e}")
     return response
@@ -7625,9 +7552,9 @@ def _init_upload(request: Request, data: dict, client_ip: str, client_key: str):
 async def submit_chunk(request: Request, uploadId: str, index: int):
     _reason = _banned_reason(request)
     if _reason: raise HTTPException(status_code=403, detail=_reason)
-    if not _valid_upload_id(uploadId): raise HTTPException(400, "Invalid uploadId")
-    with uploads_lock:
-        up = _active_uploads.get(uploadId)
+    if not valid_upload_id(uploadId): raise HTTPException(400, "Invalid uploadId")
+    with UPLOADS.lock:
+        up = UPLOADS.by_id.get(uploadId)
         if not up: raise HTTPException(404, "Unknown uploadId")
         if up.get("status") != "open": raise HTTPException(409, "Upload not open")
         if index < 0 or index >= up["chunks"]: raise HTTPException(400, "Chunk out of range")
@@ -7658,8 +7585,8 @@ async def submit_chunk(request: Request, uploadId: str, index: int):
             # request as a successful duplicate instead of a 500.
             if not (part_final.exists() and part_final.stat().st_size == size):
                 raise
-            with uploads_lock:
-                up = _active_uploads.get(uploadId)
+            with UPLOADS.lock:
+                up = UPLOADS.by_id.get(uploadId)
                 if up:
                     old = up["chunk_sizes"].get(index, 0)
                     up["chunk_sizes"][index] = size
@@ -7669,8 +7596,8 @@ async def submit_chunk(request: Request, uploadId: str, index: int):
             return {"ok": True, "index": index, "size": size, "duplicate": True,
                     "receivedChunks": len(up["received"]) if up else 0,
                     "totalChunks": up["chunks"] if up else 0}
-        with uploads_lock:
-            up = _active_uploads.get(uploadId)
+        with UPLOADS.lock:
+            up = UPLOADS.by_id.get(uploadId)
             if not up: raise HTTPException(404, "Unknown uploadId")
             old = up["chunk_sizes"].get(index, 0)
             if up["bytes_received"] - old + size > up["total_bytes"]:
@@ -7706,10 +7633,10 @@ _FINALIZE_RESULT_TTL_S = 1800
 _ASYNC_FINALIZE_SLOTS = threading.BoundedSemaphore(max(1, HARDEN["MAX_CONCURRENT_UPLOADS"]))
 
 def _purge_finalize_results():
-    """Drop finished entries past TTL. Runs under uploads_lock: callers invoke it
+    """Drop finished entries past TTL. Runs under UPLOADS.lock: callers invoke it
     outside the lock while finalize threads insert under it."""
     now = time.time()
-    with uploads_lock:
+    with UPLOADS.lock:
         for _id in [k for k, v in _FINALIZE_RESULTS.items()
                     if (v.get("done") or v.get("error_status") is not None)
                     and now - v.get("finished_at", now) > _FINALIZE_RESULT_TTL_S]:
@@ -7771,7 +7698,7 @@ def _run_async_finalize(request: Request, data: dict, upload_id: str):
             log.error(f"❌ Async finalize failed for {upload_id}: {e}")
             entry = {"done": False, "result": None, "error_status": 500,
                      "error_detail": f"Finalize failed: {e}", "finished_at": time.time()}
-        with uploads_lock:
+        with UPLOADS.lock:
             _prev = _FINALIZE_RESULTS.get(upload_id) or {}
             entry.setdefault("owner_uuid", _prev.get("owner_uuid"))
             entry.setdefault("owner_key", _prev.get("owner_key"))
@@ -7784,9 +7711,9 @@ def _start_async_finalize(request: Request, data: dict, upload_id: str):
     terminal replay when this upload already finished."""
     _purge_finalize_results()
     client_key = get_client_key(request)
-    with uploads_lock:
+    with UPLOADS.lock:
         entry = _FINALIZE_RESULTS.get(upload_id)
-        up = _active_uploads.get(upload_id)
+        up = UPLOADS.by_id.get(upload_id)
     if entry is not None:
         # The registry is not a capability: only the upload's owner may read or
         # respawn its entry (404 for anyone else — no existence oracle).
@@ -7798,10 +7725,10 @@ def _start_async_finalize(request: Request, data: dict, upload_id: str):
         if entry.get("done"): return _finalize_entry_response(entry)
         if entry.get("error_status") is None:
             return JSONResponse({"status": "finalizing"}, status_code=202)
-        with uploads_lock:  # errored entries are non-terminal: clear and respawn below
+        with UPLOADS.lock:  # errored entries are non-terminal: clear and respawn below
             _FINALIZE_RESULTS.pop(upload_id, None)
     if up is None:
-        # ORCH lookup outside uploads_lock: it runs SQLite I/O under the store lock.
+        # ORCH lookup outside UPLOADS.lock: it runs SQLite I/O under the store lock.
         if ORCH is not None:
             _replay = ORCH.submission.get_upload_result(upload_id, client_key=client_key)
             if _replay is not None: return JSONResponse(_replay)
@@ -7812,10 +7739,10 @@ def _start_async_finalize(request: Request, data: dict, upload_id: str):
     # the uploadId must not be able to poison the victim's entry (the spawn thread
     # would store its own 403 as the upload's outcome).
     _assert_upload_owner(up, request)
-    with uploads_lock:
+    with UPLOADS.lock:
         if _FINALIZE_RESULTS.get(upload_id) is not None:
             return JSONResponse({"status": "finalizing"}, status_code=202)
-        up = _active_uploads.get(upload_id)
+        up = UPLOADS.by_id.get(upload_id)
         if up is None: raise HTTPException(404, "Unknown uploadId")
         if up.get("status") == "finalizing":
             return JSONResponse({"status": "finalizing"}, status_code=202)
@@ -7834,9 +7761,9 @@ def _start_async_finalize(request: Request, data: dict, upload_id: str):
                          daemon=True, name=f"crowd-finalize-{upload_id[:8]}").start()
     except Exception:
         _ASYNC_FINALIZE_SLOTS.release()
-        with uploads_lock:
+        with UPLOADS.lock:
             _FINALIZE_RESULTS.pop(upload_id, None)
-            _cur = _active_uploads.get(upload_id)
+            _cur = UPLOADS.by_id.get(upload_id)
             if _cur is not None and _cur.get("status") == "finalizing": _cur["status"] = "open"
         raise HTTPException(503, "Server busy", headers={"Retry-After": "30"})
     return JSONResponse({"status": "finalizing"}, status_code=202)
@@ -7845,9 +7772,9 @@ def _finalize_status(upload_id: str, request: Request, task_id: Optional[str] = 
     """Poll outcome for an async finalize: stored result/error, 202 while running, else 404/replay."""
     _purge_finalize_results()
     client_key = get_client_key(request)
-    with uploads_lock:
+    with UPLOADS.lock:
         entry = _FINALIZE_RESULTS.get(upload_id)
-        up = _active_uploads.get(upload_id)
+        up = UPLOADS.by_id.get(upload_id)
     if entry is not None:
         # Only the upload's owner may read its entry — 404 for anyone else, so the
         # poll cannot be used as a cross-client read or existence oracle.
@@ -7880,7 +7807,7 @@ async def submit_finalize(request: Request):
     except ClientDisconnect: raise HTTPException(status_code=499, detail="Client disconnected before finalize body")
     except Exception: raise HTTPException(400, "Invalid JSON")
     upload_id = data.get("uploadId")
-    if not _valid_upload_id(upload_id): raise HTTPException(400, "Invalid uploadId")
+    if not valid_upload_id(upload_id): raise HTTPException(400, "Invalid uploadId")
     if data.get("async"):
         # Registering/spawning is a dict write + thread start — keep it off the bounded
         # upload executor so a burst of heavy submits cannot delay the 202.
@@ -7892,7 +7819,7 @@ async def submit_finalize(request: Request):
 async def submit_status(request: Request, uploadId: str, taskId: Optional[str] = None):
     _reason = _banned_reason(request)
     if _reason: raise HTTPException(status_code=403, detail=_reason)
-    if not _valid_upload_id(uploadId): raise HTTPException(400, "Invalid uploadId")
+    if not valid_upload_id(uploadId): raise HTTPException(400, "Invalid uploadId")
     # The poll must answer while the coordinator is busy: never queue it behind
     # whole-delta processing on the bounded upload executor.
     return await run_in_threadpool(_finalize_status, uploadId, request, taskId)
@@ -7900,7 +7827,7 @@ async def submit_status(request: Request, uploadId: str, taskId: Optional[str] =
 def _finalize_upload(request: Request, data: dict, upload_id: str, slot_wait_s: Optional[float] = None,
                      claimed: bool = False):
     # claimed=True: the async starter already flipped the upload to "finalizing"
-    # under uploads_lock when it registered the pending entry, so the open-check
+    # under UPLOADS.lock when it registered the pending entry, so the open-check
     # below must not re-refuse the starter's own thread.
     if ORCH is not None:
         _replay = ORCH.submission.get_upload_result(upload_id, client_key=get_client_key(request))
@@ -7908,8 +7835,8 @@ def _finalize_upload(request: Request, data: dict, upload_id: str, slot_wait_s: 
             log.info(f"♻️ replaying finalized upload {upload_id}")
             return JSONResponse(_replay)
     if data.get("objectKey") and OBJECT_STORE is not None:
-        with uploads_lock:
-            up = _active_uploads.get(upload_id)
+        with UPLOADS.lock:
+            up = UPLOADS.by_id.get(upload_id)
         if not up: raise HTTPException(404, "Unknown uploadId")
         if up.get("status") != "open" and not claimed: raise HTTPException(409, "Upload not open")
         _assert_upload_owner(up, request)
@@ -7931,18 +7858,18 @@ def _finalize_upload(request: Request, data: dict, upload_id: str, slot_wait_s: 
                 try: ORCH.submission.complete_upload(upload_id, result)
                 except Exception as e: log.warning(f"⚠️ finalize result persist failed: {e}")
             OBJECT_STORE.delete(str(object_key))
-            with uploads_lock:
-                _active_uploads.pop(upload_id, None)
+            with UPLOADS.lock:
+                UPLOADS.by_id.pop(upload_id, None)
             try: shutil.rmtree(up["dir"], ignore_errors=True)
             except Exception: pass
             return result
         finally:
-            with uploads_lock:
-                current = _active_uploads.get(upload_id)
+            with UPLOADS.lock:
+                current = UPLOADS.by_id.get(upload_id)
                 if current and current.get("status") == "finalizing":
                     current["status"] = "open"
-    with uploads_lock:
-        up = _active_uploads.get(upload_id)
+    with UPLOADS.lock:
+        up = UPLOADS.by_id.get(upload_id)
         if not up:
             # A retried finalize after a lost response: the upload is gone once
             # completed, so replay from the pool when the client names its task.
@@ -7957,7 +7884,7 @@ def _finalize_upload(request: Request, data: dict, upload_id: str, slot_wait_s: 
         up["status"] = "finalizing"; up["last_activity"] = time.time()
     client_ip = get_client_ip(request)
     client_key = up.get("client_key") or get_client_key(request)
-    compressed_path = UPLOAD_DIR / f"{upload_id}_compressed.bin.gz"
+    compressed_path = UPLOADS.directory / f"{upload_id}_compressed.bin.gz"
     completed = False
     try:
         h = hashlib.sha256(); total = 0
@@ -7989,13 +7916,13 @@ def _finalize_upload(request: Request, data: dict, upload_id: str, slot_wait_s: 
         try:
             if os.path.exists(compressed_path): os.unlink(compressed_path)
         except Exception: pass
-        with uploads_lock:
-            up2 = _active_uploads.get(upload_id)
+        with UPLOADS.lock:
+            up2 = UPLOADS.by_id.get(upload_id)
             if up2:
                 if completed:
                     try: shutil.rmtree(up2["dir"], ignore_errors=True)
                     except Exception: pass
-                    del _active_uploads[upload_id]
+                    del UPLOADS.by_id[upload_id]
                 else:
                     up2["status"] = "open"; up2["last_activity"] = time.time()
 

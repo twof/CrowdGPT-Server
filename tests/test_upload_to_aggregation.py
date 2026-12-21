@@ -153,10 +153,10 @@ class UploadToAggregationTest(unittest.TestCase):
     def tearDown(self):
         for k, v in self._saved.items():
             setattr(server, k, v)
-        server.MODEL_CONFIG = self._cfg
-        server.CROSS_CHECK = self._cc
-        server.FL_CONFIG = self._fl
-        server.HARDEN = self._hard
+        # In place: other services hold these same dicts.
+        for live, saved in ((server.MODEL_CONFIG, self._cfg), (server.CROSS_CHECK, self._cc),
+                            (server.FL_CONFIG, self._fl), (server.HARDEN, self._hard)):
+            live.clear(); live.update(saved)
 
     def _submit(self, vec, eng=None, **kw):
         path = os.path.join(self.tmp, "payload.bin")
@@ -228,7 +228,7 @@ class UploadToAggregationTest(unittest.TestCase):
         up_dir = Path(self.tmp) / upload_id
         up_dir.mkdir()
         (up_dir / "part_000000.bin").write_bytes(payload_gz)
-        server._active_uploads[upload_id] = {
+        server.UPLOADS.by_id[upload_id] = {
             "dir": up_dir, "created": time.time(), "last_activity": time.time(),
             "status": "open", "client_key": CLIENT_KEY, "client_ip": "127.0.0.1",
             "user_uuid": None, "chunks": 1, "chunk_size": len(payload_gz),
@@ -239,10 +239,10 @@ class UploadToAggregationTest(unittest.TestCase):
             "received": {0}, "chunk_sizes": {0: len(payload_gz)},
             "bytes_received": len(payload_gz)}
         server._FINALIZE_RESULTS.pop(upload_id, None)
-        saved = (server._EMB_SHARED_AT, server.get_client_key, server.UPLOAD_DIR)
+        saved = (server._EMB_SHARED_AT, server.get_client_key, server.UPLOADS.directory)
         server._EMB_SHARED_AT = "2999-01-01T00:00:00Z"  # dense test payloads predate the projection gate
         server.get_client_key = lambda req: CLIENT_KEY  # _Req carries no auth/IP key material
-        server.UPLOAD_DIR = Path(self.tmp)
+        server.UPLOADS.directory = Path(self.tmp)
         try:
             resp = server._start_async_finalize(
                 _Req(), {"uploadId": upload_id, "taskId": "task-1", "async": True}, upload_id)
@@ -260,8 +260,8 @@ class UploadToAggregationTest(unittest.TestCase):
             self.assertEqual(again.status_code, 200)  # replayed, not respawned
             os.remove(server.pools["p1"]["deltas"][CLIENT_KEY])
         finally:
-            server._EMB_SHARED_AT, server.get_client_key, server.UPLOAD_DIR = saved
-            server._active_uploads.pop(upload_id, None)
+            server._EMB_SHARED_AT, server.get_client_key, server.UPLOADS.directory = saved
+            server.UPLOADS.by_id.pop(upload_id, None)
             server._FINALIZE_RESULTS.pop(upload_id, None)
 
     def _seed_upload(self, upload_id, payload_gz):
@@ -269,7 +269,7 @@ class UploadToAggregationTest(unittest.TestCase):
         up_dir = Path(self.tmp) / upload_id
         up_dir.mkdir()
         (up_dir / "part_000000.bin").write_bytes(payload_gz)
-        server._active_uploads[upload_id] = {
+        server.UPLOADS.by_id[upload_id] = {
             "dir": up_dir, "created": time.time(), "last_activity": time.time(),
             "status": "open", "client_key": CLIENT_KEY, "client_ip": "127.0.0.1",
             "user_uuid": None, "chunks": 1, "chunk_size": len(payload_gz),
@@ -294,12 +294,12 @@ class UploadToAggregationTest(unittest.TestCase):
         upload_id = "b" * 32
         self._seed_upload(upload_id, client_payload(vec))
         server._FINALIZE_RESULTS.pop(upload_id, None)
-        saved = (server._EMB_SHARED_AT, server.get_client_key, server.UPLOAD_DIR,
+        saved = (server._EMB_SHARED_AT, server.get_client_key, server.UPLOADS.directory,
                  server.upload_slots, server.HARDEN["UPLOAD_SLOT_WAIT_S"],
                  server.HARDEN["UPLOAD_SLOT_WAIT_ASYNC_S"])
         server._EMB_SHARED_AT = "2999-01-01T00:00:00Z"  # dense test payloads predate the projection gate
         server.get_client_key = lambda req: CLIENT_KEY
-        server.UPLOAD_DIR = Path(self.tmp)
+        server.UPLOADS.directory = Path(self.tmp)
         server.HARDEN["UPLOAD_SLOT_WAIT_S"] = 1  # a wrongly-used sync budget would 503 within a second
         server.HARDEN["UPLOAD_SLOT_WAIT_ASYNC_S"] = 30
         server.upload_slots = threading.Semaphore(0)  # every slot busy
@@ -327,10 +327,10 @@ class UploadToAggregationTest(unittest.TestCase):
             self.assertIn(CLIENT_KEY, server.pools["p1"]["deltas"])
             dpath = server.pools["p1"]["deltas"][CLIENT_KEY]
         finally:
-            (server._EMB_SHARED_AT, server.get_client_key, server.UPLOAD_DIR,
+            (server._EMB_SHARED_AT, server.get_client_key, server.UPLOADS.directory,
              server.upload_slots, server.HARDEN["UPLOAD_SLOT_WAIT_S"],
              server.HARDEN["UPLOAD_SLOT_WAIT_ASYNC_S"]) = saved
-            server._active_uploads.pop(upload_id, None)
+            server.UPLOADS.by_id.pop(upload_id, None)
             server._FINALIZE_RESULTS.pop(upload_id, None)
             if dpath is not None and os.path.exists(dpath): os.remove(dpath)
 
@@ -348,10 +348,10 @@ class UploadToAggregationTest(unittest.TestCase):
         upload_id = "c" * 32
         self._seed_upload(upload_id, client_payload(vec))
         server._FINALIZE_RESULTS.pop(upload_id, None)
-        saved = (server._EMB_SHARED_AT, server.get_client_key, server.UPLOAD_DIR)
+        saved = (server._EMB_SHARED_AT, server.get_client_key, server.UPLOADS.directory)
         server._EMB_SHARED_AT = "2999-01-01T00:00:00Z"
         server.get_client_key = lambda req: CLIENT_KEY
-        server.UPLOAD_DIR = Path(self.tmp)
+        server.UPLOADS.directory = Path(self.tmp)
         dpath = None
         try:
             resp = server._start_async_finalize(
@@ -365,8 +365,8 @@ class UploadToAggregationTest(unittest.TestCase):
                 _Req(), {"uploadId": upload_id, "taskId": "task-1", "async": True}, upload_id)
             self.assertEqual(again.status_code, 404)
         finally:
-            server._EMB_SHARED_AT, server.get_client_key, server.UPLOAD_DIR = saved
-            server._active_uploads.pop(upload_id, None)
+            server._EMB_SHARED_AT, server.get_client_key, server.UPLOADS.directory = saved
+            server.UPLOADS.by_id.pop(upload_id, None)
             server._FINALIZE_RESULTS.pop(upload_id, None)
             if dpath is not None and os.path.exists(dpath): os.remove(dpath)
 
@@ -377,9 +377,9 @@ class UploadToAggregationTest(unittest.TestCase):
         upload_id = "d" * 32
         self._seed_upload(upload_id, client_payload(vec))
         server._FINALIZE_RESULTS.pop(upload_id, None)
-        saved = (server._EMB_SHARED_AT, server.get_client_key, server.UPLOAD_DIR)
+        saved = (server._EMB_SHARED_AT, server.get_client_key, server.UPLOADS.directory)
         server._EMB_SHARED_AT = "2999-01-01T00:00:00Z"
-        server.UPLOAD_DIR = Path(self.tmp)
+        server.UPLOADS.directory = Path(self.tmp)
         dpath = None
         try:
             server.get_client_key = lambda req: "ck-attacker"
@@ -388,7 +388,7 @@ class UploadToAggregationTest(unittest.TestCase):
                     _Req(), {"uploadId": upload_id, "taskId": "task-1", "async": True}, upload_id)
             self.assertEqual(cm.exception.status_code, 403)
             self.assertNotIn(upload_id, server._FINALIZE_RESULTS)
-            self.assertEqual(server._active_uploads[upload_id]["status"], "open")
+            self.assertEqual(server.UPLOADS.by_id[upload_id]["status"], "open")
             server.get_client_key = lambda req: CLIENT_KEY
             resp = server._start_async_finalize(
                 _Req(), {"uploadId": upload_id, "taskId": "task-1", "async": True}, upload_id)
@@ -396,8 +396,8 @@ class UploadToAggregationTest(unittest.TestCase):
             self.assertEqual(self._poll_async_done(upload_id).status_code, 200)
             dpath = server.pools["p1"]["deltas"][CLIENT_KEY]
         finally:
-            server._EMB_SHARED_AT, server.get_client_key, server.UPLOAD_DIR = saved
-            server._active_uploads.pop(upload_id, None)
+            server._EMB_SHARED_AT, server.get_client_key, server.UPLOADS.directory = saved
+            server.UPLOADS.by_id.pop(upload_id, None)
             server._FINALIZE_RESULTS.pop(upload_id, None)
             if dpath is not None and os.path.exists(dpath): os.remove(dpath)
 
@@ -411,7 +411,7 @@ class UploadToAggregationTest(unittest.TestCase):
         def fake_finalize(request, data, uid, slot_wait_s=None, claimed=False):
             calls["n"] += 1
             if calls["n"] == 1:
-                server._active_uploads[uid]["status"] = "open"  # _finalize_upload's finally does this
+                server.UPLOADS.by_id[uid]["status"] = "open"  # _finalize_upload's finally does this
                 raise server.HTTPException(status_code=503, detail="Server busy")
             return {"status": "success", "fake": True}
         saved = (server.get_client_key, server._finalize_upload)
@@ -432,7 +432,7 @@ class UploadToAggregationTest(unittest.TestCase):
             self.assertEqual(calls["n"], 2)
         finally:
             server.get_client_key, server._finalize_upload = saved
-            server._active_uploads.pop(upload_id, None)
+            server.UPLOADS.by_id.pop(upload_id, None)
             server._FINALIZE_RESULTS.pop(upload_id, None)
 
     def test_async_finalize_slots_exhausted_fails_fast(self):
@@ -452,12 +452,12 @@ class UploadToAggregationTest(unittest.TestCase):
                     _Req(), {"uploadId": upload_id, "taskId": "task-1", "async": True}, upload_id)
             self.assertEqual(cm.exception.status_code, 503)
             self.assertNotIn(upload_id, server._FINALIZE_RESULTS)
-            self.assertEqual(server._active_uploads[upload_id]["status"], "open")
+            self.assertEqual(server.UPLOADS.by_id[upload_id]["status"], "open")
         finally:
             for _ in range(acquired):
                 server._ASYNC_FINALIZE_SLOTS.release()
             server.get_client_key = saved
-            server._active_uploads.pop(upload_id, None)
+            server.UPLOADS.by_id.pop(upload_id, None)
             server._FINALIZE_RESULTS.pop(upload_id, None)
 
     def test_replay_after_pool_popped_uses_participating_clients(self):

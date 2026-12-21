@@ -44,10 +44,10 @@ def _request(body, ip=PEER_IP, length=1024, token=None, device=None):
 
 class DirectSubmitAdmission(unittest.TestCase):
     def setUp(self):
-        self.addCleanup(server._DIRECT_UPLOADS.clear)
-        server._DIRECT_UPLOADS.clear()
+        self.addCleanup(server.UPLOADS.direct.clear)
+        server.UPLOADS.direct.clear()
         for p in (mock.patch.object(server, "_run_upload", self._fake_process),
-                  mock.patch.object(server, "_check_upload_capacity", lambda: None),
+                  mock.patch.object(server.UPLOADS, "check_space", lambda: None),
                   mock.patch.dict(server.round_state, {"is_aggregating": False})):
             p.start(); self.addCleanup(p.stop)
         self.processed = 0
@@ -68,7 +68,7 @@ class DirectSubmitAdmission(unittest.TestCase):
 
     def test_one_sender_cannot_hold_more_than_its_share_of_direct_uploads(self):
         actor = PEER_IP
-        server._DIRECT_UPLOADS[actor] = server.HARDEN["DIRECT_UPLOADS_PER_SENDER"]   # already uploading
+        server.UPLOADS.direct[actor] = server.HARDEN["DIRECT_UPLOADS_PER_SENDER"]   # already uploading
         body = _Body()
         with self.assertRaises(HTTPException) as cm:
             self._submit(_request(body))
@@ -80,7 +80,7 @@ class DirectSubmitAdmission(unittest.TestCase):
         token = "tok-" + "a" * 40
         uid = "3f2b8c1e-9a4d-4e7b-8f10-2c6d5e4a1b90"
         with mock.patch.dict(server.USERS.db["tokens"], {session_key(token): uid}):
-            server._DIRECT_UPLOADS[uid] = server.HARDEN["DIRECT_UPLOADS_PER_SENDER"]
+            server.UPLOADS.direct[uid] = server.HARDEN["DIRECT_UPLOADS_PER_SENDER"]
             body = _Body()
             with self.assertRaises(HTTPException) as cm:
                 self._submit(_request(body, ip="198.51.100.20", token=token, device="another-device"))
@@ -92,14 +92,14 @@ class DirectSubmitAdmission(unittest.TestCase):
         self.assertEqual(self._submit(_request(body)), {"status": "success"})
         self.assertTrue(body.read)
         self.assertEqual(self.processed, 1)
-        self.assertEqual(server._DIRECT_UPLOADS.get(PEER_IP, 0), 0)
+        self.assertEqual(server.UPLOADS.direct.get(PEER_IP, 0), 0)
 
     def test_a_failed_upload_also_gives_its_slot_back(self):
         async def boom(*args): raise HTTPException(status_code=403, detail="ticket_missing")
         with mock.patch.object(server, "_run_upload", boom):
             with self.assertRaises(HTTPException):
                 self._submit(_request(_Body()))
-        self.assertEqual(server._DIRECT_UPLOADS.get(PEER_IP, 0), 0)
+        self.assertEqual(server.UPLOADS.direct.get(PEER_IP, 0), 0)
 
 
 if __name__ == "__main__":
