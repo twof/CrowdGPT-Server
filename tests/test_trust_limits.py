@@ -51,7 +51,6 @@ class BanUserTest(unittest.TestCase):
             "time": time, "datetime": __import__("datetime").datetime,
             "timezone": __import__("datetime").timezone,
             "HTTPException": _HTTPException, "Request": object,
-            "_admin_ok": lambda s: s == "ok", "_admin_secret": lambda r, s: s,
             "COUNTRIES": SimpleNamespace(lock=threading.Lock(), entries={"user:u1": {"last_ip": "198.51.100.9"}}),
             "USERS": SimpleNamespace(lock=threading.Lock(), save=lambda: None, db={
                 "users": {"u1": {"username": "mallory"}, "u2": {"username": "alice"}},
@@ -64,7 +63,7 @@ class BanUserTest(unittest.TestCase):
         _load(("admin_ban_user",), self.ns)
 
     def test_ban_revokes_tokens_and_bans_last_ip(self):
-        out = self.ns["admin_ban_user"](secret="ok", user_id="u1", ban_ip=True, purge_pending=False)
+        out = self.ns["admin_ban_user"](user_id="u1", ban_ip=True, purge_pending=False)
         self.assertEqual(self.ns["USERS"].db["tokens"], {"t3": "u2"})
         self.assertEqual(self.ns["subnets"], ["198.51.100.9"])
         self.assertEqual(out["ips_banned"], ["198.51.100.9"])

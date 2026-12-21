@@ -760,7 +760,7 @@ class OnlineThroughputAndStalenessTests(unittest.TestCase):
     def test_conditional_memmap_eviction_and_promote_ema_endpoint_wired(self):
         self.assertIn("OUTER_MEMMAP_EVICT_BELOW_GB", SOURCE)
         self.assertIn('if CROWDGPT_AGG_MODE != "online" or _avail_mem_gb() < _evict_below:', SOURCE)
-        self.assertIn('@app.post("/api/admin/promote_ema")', SOURCE)
+        self.assertIn('@app.post("/api/admin/promote_ema", dependencies=[Depends(require_admin)])', SOURCE)
         self.assertIn("elif _should_periodic_hf_upload(time.time()):", SOURCE)
 
 

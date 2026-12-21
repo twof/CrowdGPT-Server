@@ -1,47 +1,27 @@
-"""Regression tests for the admin secret being readable from a header.
+"""The admin secret: read from a header, and required on every admin route.
 
 `?secret=` puts the coordinator's admin credential into every proxy access log,
 the operator's browser history, any `Referer` the admin page emits, and shell
-history. `_admin_secret(request, secret)` makes a header the supported form
-while keeping the query parameter as a deprecated fallback:
+history. A header is the supported form, and the query parameter stays as a
+deprecated fallback:
 
     X-Admin-Secret: <secret>
     Authorization: Bearer <secret>
-
-The functions under test are lifted out of ``server.py`` with ``ast`` and run in
-an isolated namespace, because importing server.py pulls in torch, FastAPI
-start-up, Hugging Face and background state. Only the standard library is
-needed for the extraction tests; the FastAPI injection test skips itself when
-FastAPI is not installed.
-
-Run:  python3 -m unittest discover -s tests -v
 """
-import ast
-import secrets
 import unittest
-from pathlib import Path
-from typing import Optional
 
-from server_source import SERVER_PY
+from fastapi import Depends, FastAPI
+from fastapi.testclient import TestClient
+
+from crowdgpt_server.admin.dependencies import admin_ok, admin_secret, require_admin
+
+try:  # only the coverage test needs the whole server
+    import torch  # noqa: F401
+    from crowdgpt_server import server
+except ImportError:  # pragma: no cover
+    server = None
+
 SECRET = "unit-test-admin-secret"
-
-
-def _extract(*names):
-    """Compile the named top-level functions out of server.py verbatim."""
-    tree = ast.parse(SERVER_PY.read_text(encoding="utf-8"))
-    found = {}
-    for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names:
-            module = ast.Module(body=[node], type_ignores=[])
-            code = compile(ast.fix_missing_locations(module), str(SERVER_PY), "exec")
-            namespace = {"Optional": Optional, "Request": object, "secrets": secrets,
-                         "ADMIN_SECRET": SECRET}
-            exec(code, namespace)
-            found[node.name] = namespace[node.name]
-    missing = set(names) - set(found)
-    if missing:
-        raise AssertionError(f"server.py no longer defines: {sorted(missing)}")
-    return found
 
 
 class _Headers(dict):
@@ -60,12 +40,11 @@ class _Request:
 
 
 class AdminSecretResolutionTests(unittest.TestCase):
-    def setUp(self):
-        # Instance attributes, not class attributes: a function stored on the
-        # class would be bound as a method and receive ``self`` as ``request``.
-        fn = _extract("_admin_secret", "_admin_ok")
-        self.admin_secret = fn["_admin_secret"]
-        self.admin_ok = fn["_admin_ok"]
+    def admin_secret(self, request, secret=""):
+        return admin_secret(request, secret)
+
+    def admin_ok(self, secret):
+        return admin_ok(secret, SECRET)
 
     def test_header_secret_is_used(self):
         request = _Request(**{"X-Admin-Secret": SECRET})
@@ -101,96 +80,80 @@ class AdminSecretResolutionTests(unittest.TestCase):
     def test_no_credential_anywhere_is_falsy(self):
         self.assertEqual(self.admin_secret(_Request()), "")
         self.assertFalse(self.admin_ok(self.admin_secret(_Request())))
-        self.assertFalse(self.admin_ok(self.admin_secret(None)))
-
-    def test_direct_call_without_a_request_still_checks_the_query_parameter(self):
-        # Tests and scripts call the endpoint functions directly, with no ASGI
-        # request in hand; that path must keep authenticating on `secret=`.
-        self.assertEqual(self.admin_secret(None, SECRET), SECRET)
-        self.assertTrue(self.admin_ok(self.admin_secret(None, SECRET)))
 
     def test_wrong_secret_is_rejected(self):
         request = _Request(**{"X-Admin-Secret": "not-the-secret"})
         self.assertFalse(self.admin_ok(self.admin_secret(request)))
 
+    def test_an_unset_secret_admits_nobody(self):
+        self.assertFalse(admin_ok("", ""))
+        self.assertFalse(admin_ok("anything", ""))
 
-class AdminEndpointCoverageTests(unittest.TestCase):
-    """Every endpoint that takes a secret must resolve it through the header."""
 
+class RequireAdminTests(unittest.TestCase):
     def setUp(self):
-        self.tree = ast.parse(SERVER_PY.read_text(encoding="utf-8"))
-
-    @staticmethod
-    def _params(node):
-        return [a.arg for a in node.args.args]
-
-    def test_no_endpoint_checks_the_bare_query_parameter(self):
-        offenders = []
-        for node in ast.walk(self.tree):
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            for call in ast.walk(node):
-                if (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
-                        and call.func.id == "_admin_ok" and len(call.args) == 1
-                        and isinstance(call.args[0], ast.Name)
-                        and call.args[0].id == "secret"):
-                    offenders.append(node.name)
-        self.assertEqual(offenders, [], "these endpoints ignore the admin secret header")
-
-    def test_every_secret_endpoint_accepts_a_request(self):
-        missing = []
-        for node in ast.walk(self.tree):
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            params = self._params(node)
-            defaults = node.args.defaults
-            named = list(zip(params[len(params) - len(defaults):], defaults)) if defaults else []
-            if not any(name == "secret" and isinstance(default, ast.Constant)
-                       and default.value == "" for name, default in named):
-                continue  # a helper, not a route handler taking `?secret=`
-            if "request" not in params:
-                missing.append(node.name)
-        self.assertEqual(missing, [], "these endpoints cannot read the admin secret header")
-
-    def test_admin_secret_is_resolved_on_every_guarded_endpoint(self):
-        users = 0
-        for node in ast.walk(self.tree):
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            for call in ast.walk(node):
-                if (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
-                        and call.func.id == "_admin_secret"):
-                    users += 1
-                    break
-        self.assertGreaterEqual(users, 20, f"only {users} endpoints resolve the admin secret")
-
-
-class FastApiInjectionTests(unittest.TestCase):
-    """`request: Request = None` must still be injected by FastAPI.
-
-    The default exists only so tests and scripts can call the endpoint functions
-    directly; at runtime the request must always be provided, otherwise the
-    header path would silently never run.
-    """
-
-    def test_request_is_injected_despite_the_default(self):
-        try:
-            from fastapi import FastAPI, Request
-            from fastapi.testclient import TestClient
-        except Exception:  # pragma: no cover - fastapi is a server dependency
-            self.skipTest("fastapi[testclient] not installed")
-
         app = FastAPI()
+        app.state.admin_secret = SECRET
 
-        @app.get("/probe")
-        async def probe(request: Request = None, secret: str = ""):
-            seen = request is not None
-            return {"seen": seen, "header": request.headers.get("x-admin-secret") if seen else None}
+        @app.get("/probe", dependencies=[Depends(require_admin)])
+        def probe(n: int = 0):
+            return {"n": n}
 
-        client = TestClient(app)
-        body = client.get("/probe", headers={"X-Admin-Secret": "abc"}).json()
-        self.assertTrue(body["seen"], "FastAPI did not inject Request when it had a default")
-        self.assertEqual(body["header"], "abc")
+        self.app, self.client = app, TestClient(app)
+
+    def test_header_bearer_and_query_are_accepted(self):
+        for kw in ({"headers": {"X-Admin-Secret": SECRET}}, {"headers": {"Authorization": f"Bearer {SECRET}"}},
+                   {"params": {"secret": SECRET}}):
+            self.assertEqual(self.client.get("/probe", **kw).status_code, 200, kw)
+
+    def test_missing_or_wrong_secret_is_refused(self):
+        for kw in ({}, {"headers": {"X-Admin-Secret": "wrong"}}, {"params": {"secret": "wrong"}},
+                   {"headers": {"X-Admin-Secret": "wrong"}, "params": {"secret": SECRET}}):
+            response = self.client.get("/probe", **kw)
+            self.assertEqual((response.status_code, response.json()), (403, {"detail": "Invalid secret"}), kw)
+
+    def test_refused_before_parameters_are_validated(self):
+        self.assertEqual(self.client.get("/probe", params={"n": "x"}).status_code, 403)
+
+    def test_an_unset_secret_refuses_everyone(self):
+        self.app.state.admin_secret = ""
+        self.assertEqual(self.client.get("/probe").status_code, 403)
+        self.assertEqual(self.client.get("/probe", headers={"X-Admin-Secret": "x"}).status_code, 403)
+
+
+def _flat_routes(routes):
+    """Routes, including those of included routers: newer FastAPI versions keep those nested."""
+    for route in routes:
+        inner = getattr(route, "original_router", None)
+        if inner is not None:
+            yield from _flat_routes(inner.routes)
+        else:
+            yield route
+
+
+@unittest.skipIf(server is None, "needs torch and server")
+class AdminRouteCoverageTests(unittest.TestCase):
+    """Every admin route on the real app declares the guard."""
+
+    # The loss evaluator downloads candidates with a one-off token instead.
+    OWN_TOKEN = {"/api/admin/candidate/{part}"}
+    OUTSIDE_ADMIN_PREFIX = {"/api/checkpoints", "/api/chunk_state"}
+
+    def test_every_admin_route_requires_the_secret(self):
+        # Reads the declared dependencies and sends no request: an unguarded /api/admin/reset would run.
+        def is_admin(path):
+            return path.startswith("/api/admin/") or path in self.OUTSIDE_ADMIN_PREFIX
+
+        routes = [r for r in _flat_routes(server.app.routes) if is_admin(r.path)]
+        # The schema lists every route however FastAPI nests them, so none can be missed here.
+        self.assertEqual({r.path for r in routes}, {p for p in server.app.openapi()["paths"] if is_admin(p)})
+        self.assertGreaterEqual(len(routes), 28)
+        unguarded = {r.path for r in routes
+                     if not any(d.call is require_admin for d in r.dependant.dependencies)}
+        self.assertEqual(unguarded, self.OWN_TOKEN)
+
+    def test_the_configured_secret_reaches_the_app(self):
+        self.assertEqual(server.app.state.admin_secret, server.ADMIN_SECRET)
 
 
 if __name__ == "__main__":

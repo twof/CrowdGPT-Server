@@ -196,7 +196,7 @@ class PasswordRecoveryTests(unittest.TestCase):
 
     def test_admin_password_reset_works_without_mailer(self):
         self.use_mail(None)
-        with mock.patch.object(server, "ADMIN_SECRET", "test-secret"):
+        with mock.patch.object(server.app.state, "admin_secret", "test-secret"):
             self.assertEqual(self.client.get("/api/admin/password_reset", params={"username": "Alice"}).status_code, 403)
             first = self.client.get("/api/admin/password_reset",
                                     params={"secret": "test-secret", "username": "Alice"})
