@@ -1,6 +1,6 @@
 """Regression tests for:
 1. Online/round aggregation in-flight delta protection against `_cleanup_tick` / `_sweep_orphans`
-   (prevents 60s cleanup from unlinking >30-min-old Peer-1 deltas while queued behind `_apply_lock`).
+   (prevents 60s cleanup from unlinking >30-min-old Peer-1 deltas while queued for the aggregation).
 2. Decoupled `wte` outer momentum (`CROWDGPT_WTE_OUTER_MOMENTUM=0.0`, trunk `CROWDGPT_OUTER_MOMENTUM=0.7`)
    and updated `CROWDGPT_SPARSE_FRAC` default (`0.0625`).
 """
@@ -26,6 +26,8 @@ import numpy as np
 from crowdgpt_server.pools.waiting import WaitingClients
 from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.model.publication import PublicationState
+from crowdgpt_server.pools.state import PoolState
+from pool_services import aggregation_queue, completion
 from server_source import SERVER_PY
 SOURCE = SERVER_PY.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE, filename=str(SERVER_PY))
@@ -106,7 +108,7 @@ class InflightDeltaCleanupProtectionTests(unittest.TestCase):
             "shard_lock": threading.RLock(),
             "pools": {},
             "ready_pools": [],
-            "_inflight_agg_deltas": {},
+            "AGG_QUEUE": aggregation_queue(PoolState(), None),
             "round_state": {"is_aggregating": False},
             "AUTH_LIMITS": SimpleNamespace(prune=lambda now: None),
             "active_clients": {}, "WAITING": WaitingClients(),
@@ -123,7 +125,7 @@ class InflightDeltaCleanupProtectionTests(unittest.TestCase):
             "_trim_heap": lambda: 0.0,
         }
         return _load_server_funcs(
-            ("_protect_agg_deltas", "_release_agg_deltas", "_sweep_orphans", "_cleanup_tick"),
+            ("_sweep_orphans", "_cleanup_tick"),
             ns,
         )
 
@@ -141,15 +143,15 @@ class InflightDeltaCleanupProtectionTests(unittest.TestCase):
 
             entry = {"pool_id": "p1", "deltas": [(str(pinned), 0.5)]}
             with ns["pool_lock"]:
-                ns["_protect_agg_deltas"]([entry])
+                ns["AGG_QUEUE"].protect([entry])
 
             ns["_cleanup_tick"]()
             self.assertTrue(pinned.exists(), "in-flight delta must survive _cleanup_tick")
             self.assertFalse(orphan.exists(), "unreferenced >30m orphan must be cleaned up")
 
             with ns["pool_lock"]:
-                ns["_release_agg_deltas"]([entry])
-            self.assertEqual(ns["_inflight_agg_deltas"], {})
+                ns["AGG_QUEUE"].release([entry])
+            self.assertEqual(ns["AGG_QUEUE"].in_use, {})
 
             ns["_cleanup_tick"]()
             self.assertFalse(pinned.exists(), "released >30m delta should be cleaned up")
@@ -163,7 +165,7 @@ class InflightDeltaCleanupProtectionTests(unittest.TestCase):
             for f in (queued, orphan):
                 f.write_bytes(b"x")
                 os.utime(f, (six_hours_ago, six_hours_ago))
-            ns["_protect_agg_deltas"]([{"deltas": [(str(queued), 1.0)]}])
+            ns["AGG_QUEUE"].protect([{"deltas": [(str(queued), 1.0)]}])
             ns["_cleanup_tick"]()
             self.assertTrue(queued.exists())
             self.assertFalse(orphan.exists())
@@ -172,13 +174,13 @@ class InflightDeltaCleanupProtectionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             ns = self._make_cleanup_ns(Path(tmp))
             e = {"deltas": [("/tmp/delta_a.bin", 1.0)]}
-            ns["_protect_agg_deltas"]([e])
-            ns["_protect_agg_deltas"]([e])
-            self.assertEqual(ns["_inflight_agg_deltas"]["/tmp/delta_a.bin"], 2)
-            ns["_release_agg_deltas"]([e])
-            self.assertEqual(ns["_inflight_agg_deltas"]["/tmp/delta_a.bin"], 1)
-            ns["_release_agg_deltas"]([e])
-            self.assertNotIn("/tmp/delta_a.bin", ns["_inflight_agg_deltas"])
+            ns["AGG_QUEUE"].protect([e])
+            ns["AGG_QUEUE"].protect([e])
+            self.assertEqual(ns["AGG_QUEUE"].in_use["/tmp/delta_a.bin"], 2)
+            ns["AGG_QUEUE"].release([e])
+            self.assertEqual(ns["AGG_QUEUE"].in_use["/tmp/delta_a.bin"], 1)
+            ns["AGG_QUEUE"].release([e])
+            self.assertNotIn("/tmp/delta_a.bin", ns["AGG_QUEUE"].in_use)
 
     def test_sweep_orphans_preserves_inflight_merged_delta(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -187,14 +189,14 @@ class InflightDeltaCleanupProtectionTests(unittest.TestCase):
             m.write_bytes(b"merged")
             old_ts = time.time() - 30 * 3600  # 30 hours old (> 24h cutoff)
             os.utime(m, (old_ts, old_ts))
-            ns["_protect_agg_deltas"]([{"deltas": [(str(m), 1.0)]}])
+            ns["AGG_QUEUE"].protect([{"deltas": [(str(m), 1.0)]}])
             ns["_sweep_orphans"]()
             self.assertTrue(m.exists())
-            ns["_release_agg_deltas"]([{"deltas": [(str(m), 1.0)]}])
+            ns["AGG_QUEUE"].release([{"deltas": [(str(m), 1.0)]}])
             ns["_sweep_orphans"]()
             self.assertFalse(m.exists())
 
-    def test_complete_pool_sync_pins_before_pop_and_releases_on_error(self):
+    def test_completing_a_pool_pins_before_pop_and_releases_on_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             ns = self._make_cleanup_ns(Path(tmp))
             ddir = ns["DELTA_TEMP_DIR"]
@@ -213,36 +215,22 @@ class InflightDeltaCleanupProtectionTests(unittest.TestCase):
                 "hardware_sig": ("CUDA", 2),
                 "deltas": {"c1": str(p1), "c2": str(p2)},
             }
-            ns["pools"]["pool_race"] = pool
-            ns["CROWDGPT_AGG_MODE"] = "online"
-            ns["CROSS_CHECK"] = {"TARGET_BATCH_SIZE": 2}
-            ns["POWER"] = {"SOLO_WEIGHT": 1.0}
-            ns["POWER_POOL_ID"] = "power"
-            ns["MODEL_SIZE"] = 16
-            ns["_apply_lock"] = threading.Lock()
-            ns["PUB"] = SimpleNamespace(event=lambda *a, **kw: None)
-            ns["POOL_STORE"] = mock.Mock()
-            ns["CROSS_CHECKS"] = mock.Mock(run=lambda _p: [(str(p1), 0.5), (str(p2), 0.5)])
-            ns["VERDICTS"] = mock.Mock()
-            ns["pool_delta_stats"] = lambda _s: {"tokens": 2000, "optimizerSteps": 10}
-            ns["any_sparse"] = lambda _s, _n: True
-            ns["_wait_no_serving"] = lambda: ns["_cleanup_tick"]()  # simulate 60s sweep mid-wait!
+            pools = PoolState(by_id=ns["pools"], ready=ns["ready_pools"], lock=ns["pool_lock"])
+            pools.by_id["pool_race"] = pool
 
             seen_p1_alive = []
             def _fake_apply(entries):
                 # Pool has already been popped from `pools`, AND `_cleanup_tick` just ran!
-                self.assertNotIn("pool_race", ns["pools"])
+                self.assertNotIn("pool_race", pools.by_id)
                 seen_p1_alive.append(p1.exists())
                 raise RuntimeError("simulated agg failure")
 
-            ns["apply_round_aggregation"] = _fake_apply
-            ns.update(List=List, ORCH=None, _online_agg_queue=[], ONLINE_AGG_MAX_BATCH=8)
-            _load_server_funcs(("_persist_agg_queued", "_persist_agg_started", "_persist_agg_finished",
-                                "_drain_online_agg_queue", "_complete_pool_sync"), ns)
-            ns["_complete_pool_sync"](pool)
+            # simulate 60s sweep mid-wait!
+            queue = ns["AGG_QUEUE"] = aggregation_queue(pools, _fake_apply, wait_idle=lambda: ns["_cleanup_tick"]())
+            completion(pools, queue, lambda _p: [(str(p1), 0.5), (str(p2), 0.5)]).complete(pool)
 
             self.assertEqual(seen_p1_alive, [True], "Peer 1 >30m delta must not be deleted while queued")
-            self.assertEqual(ns["_inflight_agg_deltas"], {}, "in-flight pin must release even on exception")
+            self.assertEqual(queue.in_use, {}, "in-flight pin must release even on exception")
 
 
 @unittest.skipUnless(HAS_TORCH, "needs torch")
@@ -652,46 +640,16 @@ class OnlineThroughputAndStalenessTests(unittest.TestCase):
         self.assertTrue(fn(1000.0 + 7201.0))
 
     def test_online_queue_coalesces_concurrent_pools_into_bounded_batches(self):
-        log = logging.getLogger("test_online_coalesce")
-        log.addHandler(logging.NullHandler())
-        apply_lock = threading.Lock()
         applied_batches = []
-        pool_lock = threading.Lock()
-        inflight = {}
-        queue = []
+        pools = PoolState()
 
         def _fake_apply(batch):
             applied_batches.append([e["pool_id"] for e in batch])
 
-        ns = _load_server_funcs(
-            ("_protect_agg_deltas", "_release_agg_deltas", "_persist_agg_queued", "_persist_agg_started",
-             "_persist_agg_finished", "_drain_online_agg_queue", "_complete_pool_sync"),
-            {
-                "List": List, "ORCH": None, "os": os, "time": time, "log": log,
-                "pool_lock": pool_lock, "_apply_lock": apply_lock,
-                "pools": {}, "ready_pools": [], "client_pool_map": {},
-                "_inflight_agg_deltas": inflight,
-                "_online_agg_queue": queue,
-                "ONLINE_AGG_MAX_BATCH": 2,
-                "CROWDGPT_AGG_MODE": "online",
-                "CROSS_CHECK": {"TARGET_BATCH_SIZE": 2},
-                "POWER": {"SOLO_WEIGHT": 0.5},
-                "POWER_POOL_ID": "power_solo",
-                "MODEL_SIZE": 16,
-                "PUB": SimpleNamespace(event=lambda *a, **kw: None),
-                "POOL_STORE": mock.Mock(),
-                "VERDICTS": mock.Mock(),
-                "CROSS_CHECKS": mock.Mock(run=lambda p: [(list(p["deltas"].values())[0], 1.0)]),
-                "pool_delta_stats": lambda s: {"tokens": 1000, "optimizerSteps": 10},
-                "any_sparse": lambda s, n: True,
-                "MERGER": mock.Mock(),
-                "_merge_power_solo": lambda *a, **kw: None,
-                "_wait_no_serving": lambda: None,
-                "apply_round_aggregation": _fake_apply,
-            },
-        )
-        # Hold _apply_lock so 3 pools finish concurrently and queue up before draining
-        apply_lock.acquire()
+        queue = aggregation_queue(pools, _fake_apply, max_batch=2)
+        done = completion(pools, queue, lambda p: [(list(p["deltas"].values())[0], 1.0)])
+        # Hold the lock so 3 pools finish concurrently and queue up before draining
+        queue.lock.acquire()
         threads = []
         for idx in range(3):
             pid = f"p_{idx}"
@@ -700,23 +658,23 @@ class OnlineThroughputAndStalenessTests(unittest.TestCase):
                 "deltas": {"a": f"/tmp/d_{idx}.bin"}, "target_steps": 100,
                 "weight_step": 3050, "base_step": 3060,
             }
-            ns["pools"][pid] = pool
-            t = threading.Thread(target=ns["_complete_pool_sync"], args=(pool,))
+            pools.by_id[pid] = pool
+            t = threading.Thread(target=done.complete, args=(pool,))
             t.start()
             threads.append(t)
         deadline = time.time() + 5.0
-        while len(queue) < 3 and time.time() < deadline:
+        while len(queue.waiting) < 3 and time.time() < deadline:
             time.sleep(0.01)
-        self.assertEqual(len(queue), 3)
-        self.assertEqual(len(inflight), 3)
-        apply_lock.release()
+        self.assertEqual(len(queue.waiting), 3)
+        self.assertEqual(len(queue.in_use), 3)
+        queue.lock.release()
         for t in threads:
             t.join(timeout=5.0)
-        # ONLINE_AGG_MAX_BATCH=2 -> drained as [2 pools] + [1 pool] instead of 3 serial calls!
+        # max_batch=2 -> drained as [2 pools] + [1 pool] instead of 3 serial calls!
         self.assertEqual(sorted(len(b) for b in applied_batches), [1, 2])
         self.assertEqual(sorted(pid for b in applied_batches for pid in b), ["p_0", "p_1", "p_2"])
-        self.assertEqual(queue, [])
-        self.assertEqual(inflight, {})
+        self.assertEqual(queue.waiting, [])
+        self.assertEqual(queue.in_use, {})
 
     def test_load_ema_meta_and_stream_promote_f32_into_tensor(self):
         with tempfile.TemporaryDirectory() as tmp:

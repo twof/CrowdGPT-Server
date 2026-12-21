@@ -193,6 +193,7 @@ from crowdgpt_server.client_version import ClientVersionGate
 from crowdgpt_server.client_ip import TRUSTED_PROXY_NETS, get_client_ip, get_subnet
 from crowdgpt_server.admin import accounts as account_admin_router, geo as geo_admin_router, moderation as moderation_router, pools as pool_admin_router, rounds as round_admin_router
 from crowdgpt_server.admin.dependencies import Coordinator, require_admin
+from crowdgpt_server.aggregation.queue import AggregationQueue
 from crowdgpt_server.auth import router as auth_router
 from crowdgpt_server.auth.dependencies import banned_reason, get_client_key, remember_signing_key, user_id_from_key
 from crowdgpt_server.public_records import router as records_router
@@ -221,6 +222,7 @@ from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.model.stats import RunStats, no_lora, no_totals
 from crowdgpt_server.pools.activation import PoolActivator
 from crowdgpt_server.pools.compat import Compatibility, backend_forces_fp32, norm_opt
+from crowdgpt_server.pools.completion import PoolCompletion
 from crowdgpt_server.pools.gpu import force_fp32_arch, gpu_arch_class, gpu_card_class, infer_compute_cap, pool_hardware_breakdown
 from crowdgpt_server.pools.lag import PoolLag
 from crowdgpt_server.pools.lifecycle import PoolLifecycle
@@ -1366,54 +1368,10 @@ def _persist_round_state(state: str = "open"):
 
 POOL_STORE = PoolStore(ORCH.scheduling if ORCH is not None else None, round_state)
 
-def _persist_agg_queued(entry: dict) -> None:
-    """Record a pool waiting for its online aggregation, so a restart does not lose it."""
-    if ORCH is None: return
-    try: entry["queue_id"] = ORCH.scheduling.enqueue_aggregation(entry)
-    except Exception as e: log.warning(f"⚠️ aggregation queue persist failed: {e}")
-
-def _persist_agg_started(batch: List[dict]) -> None:
-    if ORCH is None: return
-    try: ORCH.scheduling.start_aggregation([e["queue_id"] for e in batch if "queue_id" in e])
-    except Exception as e: log.warning(f"⚠️ aggregation start persist failed: {e}")
-
-def _persist_agg_finished(batch: List[dict]) -> None:
-    if ORCH is None: return
-    try: ORCH.scheduling.finish_aggregation([e["queue_id"] for e in batch if "queue_id" in e])
-    except Exception as e: log.warning(f"⚠️ aggregation finish persist failed: {e}")
-
-def _restore_agg_queue() -> int:
-    """Put the pools that were waiting for an online aggregation back in the queue.
-
-    A batch that was running is not repeated: emergency_save() writes the resident weights without
-    waiting for it, so the checkpoint may already hold part of it, and a batch that got the process
-    killed would do it again on every boot.
-    """
-    if ORCH is None: return 0
-    try:
-        interrupted = ORCH.scheduling.load_aggregation_queue("applying")
-        ready, dropped = [], []
-        for entry in ORCH.scheduling.load_aggregation_queue("queued"):
-            # A base step ahead of the model means the run was reset or an older checkpoint loaded.
-            usable = ((entry.get("weight_step") or 0) <= MODEL.step
-                      and all(os.path.exists(path) for path, _w in entry["deltas"]))
-            (ready if usable else dropped).append(entry)
-        _persist_agg_finished(interrupted + dropped)
-        with pool_lock:
-            _protect_agg_deltas(ready)
-            _online_agg_queue.extend(ready)
-        if ready or interrupted or dropped:
-            log.info(f"🗄️ Aggregation queue: {len(ready)} pool(s) restored, {len(interrupted)} lost in "
-                     f"an interrupted batch, {len(dropped)} dropped (delta missing or other weights)")
-        return len(ready)
-    except Exception as e:
-        log.error(f"❌ Aggregation queue restore failed: {e}")
-        return 0
-
 def _clear_pending_deltas() -> None:
     """Delete the stored deltas of a round that was not restored, except the queued ones."""
     for f in DELTA_TEMP_DIR.glob("*.bin"):
-        if str(f) not in _inflight_agg_deltas: f.unlink()
+        if str(f) not in AGG_QUEUE.in_use: f.unlink()
 
 def _ticket_key(client_key: str, task_id: str) -> str:
     return f"{client_key}|{task_id}"
@@ -1954,34 +1912,8 @@ weights_lock = threading.RLock()
 # several can be in flight at once.  shard_lock only serialises individual writes: pre_norm and
 # norm are taken in separate locked blocks, so two interleaved aggregations would compare the
 # norm across each other's writes and trip the sanity gate at random.  One serialisation point.
-_apply_lock = threading.Lock()
-# Delta files currently popped out of `pools` / `ready_pools` and queued for or inside
-# `apply_round_aggregation()`. Protected by `pool_lock` so `_cleanup_tick()` (every 60s)
-# cannot unlink >30-min-old Peer-1 delta files while an online pool waits behind `_apply_lock`.
-_inflight_agg_deltas: Dict[str, int] = {}
-# Coalescing queue for online pools waiting behind `_apply_lock` (protected by `pool_lock`).
-# Drained in bounded batches of ONLINE_AGG_MAX_BATCH so bursts never build multi-hour backlogs.
-_online_agg_queue: List[dict] = []
 
 
-def _protect_agg_deltas(entries) -> None:
-    """Pin delta paths handed to apply_round_aggregation against orphan cleanup (hold pool_lock)."""
-    for entry in (entries or ()):
-        for item in entry.get("deltas", ()):
-            p = str(item[0])
-            _inflight_agg_deltas[p] = _inflight_agg_deltas.get(p, 0) + 1
-
-
-def _release_agg_deltas(entries) -> None:
-    """Unpin delta paths after apply_round_aggregation completes (hold pool_lock)."""
-    for entry in (entries or ()):
-        for item in entry.get("deltas", ()):
-            p = str(item[0])
-            cnt = _inflight_agg_deltas.get(p, 0) - 1
-            if cnt <= 0:
-                _inflight_agg_deltas.pop(p, None)
-            else:
-                _inflight_agg_deltas[p] = cnt
 # Weight streams in flight.  In round mode the base never moved during a round, so a stream
 # could not be torn; online, an update landing mid-stream would give a client half-old,
 # half-new weights.  An online update waits for this to reach zero (bounded, see below).
@@ -2338,7 +2270,6 @@ POWER = {
     # 0: only join a pool that their arrival completes; otherwise train solo right away (never waits).
     "JOIN_ANY_POOL": os.getenv("CROWDGPT_POWER_JOIN_ANY_POOL", "0") == "1",
 }
-POWER_POOL_ID = "power_solo"
 
 ACTIVATOR = PoolActivator(
     client_hardware, round_state=round_state, tasks=db["tasks"], dataset=DATASET, chunks=CHUNKS, compat=COMPAT, sizer=SIZER,
@@ -2348,35 +2279,19 @@ MATCHMAKER = Matchmaker(POOLS, LIVE_CLIENTS, waiting=WAITING, rescue=RESCUE, com
                         activate=ACTIVATOR.activate, tasks=db["tasks"], matchmaking=MATCHMAKING, power=POWER)
 
 MERGER = DeltaMerger(DELTA_TEMP_DIR, model_size=MODEL_SIZE, engram_dim=ENG_DIM, engram_buckets=ENG_NUM_BUCKETS, drop_cache=_drop_page_cache)
+GATE = CrossCheckGate(
+    GeometricCheck(tasks=db["tasks"], hardware=client_hardware, stream_steps=_STREAM_STEP, limits=HARDEN, cross_check=CROSS_CHECK,
+                   max_norm_ratio=N2_MAX_NORM_RATIO, min_cos=N2_MIN_COS),
+    publog=PUB, fallback=CROWDGPT_GATE_FALLBACK)
+CROSS_CHECKS = PoolCrossCheck(GATE, flags=ByzantineFlags(USERS, publog=PUB, ban_threshold=CROSS_CHECK["BAN_THRESHOLD"]), users=USERS,
+                              model_size=MODEL_SIZE, mem_guard=_mem_guard)
+VERDICTS = PoolVerdicts(ORCH, publog=PUB, round_state=round_state, model=MODEL)
+AGG_QUEUE = AggregationQueue(POOLS, scheduling=ORCH.scheduling if ORCH is not None else None, model=MODEL,
+                             apply=lambda batch: apply_round_aggregation(batch), wait_idle=_wait_no_serving, max_batch=ONLINE_AGG_MAX_BATCH)
+COMPLETION = PoolCompletion(POOLS, cross_checks=CROSS_CHECKS, verdicts=VERDICTS, merger=MERGER, queue=AGG_QUEUE, store=POOL_STORE,
+                            times=POOL_TIMES, publog=PUB, online=CROWDGPT_AGG_MODE == "online", model_size=MODEL_SIZE,
+                            cross_check=CROSS_CHECK, power=POWER)
 
-def _merge_power_solo(pool: dict, survivors: list):
-    entry = next((e for e in ready_pools if e.get("pool_id") == POWER_POOL_ID), None)
-    if entry is None:
-        entry = {"pool_id": POWER_POOL_ID, "chunk_idx": pool.get("chunk_idx"), "deltas": [],
-                 "_tokens": {}, "tokens": 0, "optimizerSteps": None}
-        ready_pools.append(entry)
-    for path, _w in survivors:
-        try: tok = max(1, int(open_delta(path, MODEL_SIZE).tokens))
-        except Exception: tok = 1
-        entry["_tokens"][path] = tok
-    total = sum(entry["_tokens"].values()) or 1
-    entry["tokens"] = total
-    _stats = pool_delta_stats(survivors)
-    if _stats.get("optimizerSteps") is not None:
-        entry["optimizerSteps"] = _stats["optimizerSteps"]
-    paths_weights = [(p, POWER["SOLO_WEIGHT"] * t / total) for p, t in entry["_tokens"].items()]
-    total_w = sum(w for _, w in paths_weights)
-    if len(paths_weights) > 1:
-        merged = MERGER.merge(POWER_POOL_ID, paths_weights)
-        if merged:
-            entry["deltas"] = [(merged, total_w)]
-            entry["_tokens"] = {merged: total}
-            log.info(f"📦 Power solo: merged {len(paths_weights)} deltas into 1")
-        else:
-            entry["deltas"] = paths_weights
-    else:
-        entry["deltas"] = paths_weights
-        
 def _build_task_payload(pool: dict, client_key: str) -> dict:
     _task_meta = db["tasks"].get(pool["task_id"]) or {}
     # Server-side pool creation time. Every member of the pool gets the same value, which is
@@ -2894,139 +2809,9 @@ def _pub_round_end(rnd: int, success: bool, loss_rejected: bool, n_pools: int) -
     except Exception: pass
 
 
-def _drain_online_agg_queue() -> None:
-    """Apply the queued online pools in bounded batches (<= ONLINE_AGG_MAX_BATCH).
-
-    Pools that finished while _apply_lock was busy are coalesced instead of running N serial
-    single-pool aggregations back-to-back.
-    """
-    with _apply_lock:
-        while True:
-            with pool_lock:
-                if not _online_agg_queue:
-                    break
-                batch = _online_agg_queue[:ONLINE_AGG_MAX_BATCH]
-                del _online_agg_queue[:ONLINE_AGG_MAX_BATCH]
-            _persist_agg_started(batch)
-            try:
-                _wait_no_serving()
-                apply_round_aggregation(batch)
-            finally:
-                _persist_agg_finished(batch)
-                with pool_lock:
-                    _release_agg_deltas(batch)
-
-def _drain_restored_agg_queue() -> None:
-    try: _drain_online_agg_queue()
-    except Exception as e: log.exception(f"❌ Aggregation of restored pools failed: {e}")
-
-def _complete_pool_sync(pool: dict):
-    pool_id = pool["pool_id"]
-    out_entry = None
-    pool["completing_at"] = time.time()
-    survivors = None; failed = False
-    try:
-        POOL_STORE.status(pool, "completing")
-        survivors = CROSS_CHECKS.run(pool)
-        VERDICTS.publish(pool, survivors)
-        # read the A3 metadata before taking the pool lock (it touches the delta headers on disk)
-        stats = pool_delta_stats(survivors) if survivors else {"tokens": 0, "optimizerSteps": None}
-        power_solo = bool(survivors) and pool.get("power") and len(pool["clients"]) == 1
-        online = (CROWDGPT_AGG_MODE == "online")
-        # The merge reads and writes several GB; do it before taking pool_lock so
-        # matchmaking, heartbeats and round status are not stalled behind it.
-        # Online mode never merges: apply_round_aggregation already applies each delta with its
-        # own weight, so averaging first is the same arithmetic for a third of the I/O.
-        merged = None
-        # Sparse pools are never merged: `DeltaMerger` reads each delta densely
-        # and would produce a file larger than the blocks it consumes. Keeping them separate
-        # is the same arithmetic — `eff = pool_w * weight` over deltas whose weights sum to 1.
-        sparse_pool = (bool(survivors) and not online and len(survivors) > 1
-                       and any_sparse(survivors, MODEL_SIZE))
-        if survivors and not power_solo and len(survivors) > 1 and not online and not sparse_pool:
-            merged = MERGER.merge(pool_id, survivors)
-        with pool_lock:
-            _sig = pool.get("hardware_sig")
-            _pool_bs = (
-                int(_sig[1])
-                if isinstance(_sig, (tuple, list)) and len(_sig) > 1 and _sig[1]
-                else CROSS_CHECK["TARGET_BATCH_SIZE"]
-            )
-            _pool_weight_step = pool.get("weight_step") if pool.get("weight_step") is not None else pool.get("base_step")
-            if power_solo:
-                if online:
-                    out_entry = {"pool_id": POWER_POOL_ID, "chunk_idx": pool.get("chunk_idx"),
-                                 "deltas": [(p, POWER["SOLO_WEIGHT"]) for p, _w in survivors],
-                                 "target_steps": pool.get("target_steps"),
-                                 "target_bs": _pool_bs, "weight_step": _pool_weight_step, **stats}
-                else:
-                    _merge_power_solo(pool, survivors)
-            elif survivors:
-                if online:
-                    out_entry = {"pool_id": pool_id, "chunk_idx": pool["chunk_idx"],
-                                 "deltas": survivors,
-                                 "target_steps": pool.get("target_steps"),
-                                 "target_bs": _pool_bs, "weight_step": _pool_weight_step, **stats}
-                elif len(survivors) > 1:
-                    if merged:
-                        out_entry = {"pool_id": pool_id, "chunk_idx": pool["chunk_idx"],
-                                     "deltas": [(merged, 1.0)],
-                                     "target_steps": pool.get("target_steps"),
-                                     "target_bs": _pool_bs, **stats}
-                        log.info(f"📦 Pool {pool_id}: merged {len(survivors)} deltas into 1 "
-                                 f"(tokens={stats['tokens']:,}, optSteps={stats['optimizerSteps'] or 'legacy'})")
-                    else:
-                        if sparse_pool:
-                            log.info(f"📦 Pool {pool_id}: {len(survivors)} sparse blocks kept separate "
-                                     f"— same weighted mean as a merge, at "
-                                     f"{sum(os.path.getsize(p) for p, _w in survivors) / 2**20:.0f} MB of disk")
-                        else:
-                            log.warning(f"⚠️ Pool {pool_id}: merge failed, keeping {len(survivors)} deltas")
-                        out_entry = {"pool_id": pool_id, "chunk_idx": pool["chunk_idx"],
-                                     "deltas": survivors,
-                                     "target_steps": pool.get("target_steps"),
-                                     "target_bs": _pool_bs, **stats}
-                else:
-                    out_entry = {"pool_id": pool_id, "chunk_idx": pool["chunk_idx"],
-                                 "deltas": survivors,
-                                 "target_steps": pool.get("target_steps"),
-                                 "target_bs": _pool_bs, **stats}
-            if out_entry is not None:
-                # For the pool lag apply_round_aggregation records. Set before queueing: another
-                # pool's thread may apply the entry as soon as pool_lock is released.
-                out_entry["base_step"] = _pool_weight_step
-                out_entry["activated_at"] = pool.get("activated_at")
-            if out_entry is not None and online:
-                _protect_agg_deltas([out_entry])
-                _persist_agg_queued(out_entry)
-                _online_agg_queue.append(out_entry)
-            pools.pop(pool_id, None)
-            POOL_STORE.removed(pool_id)
-        if out_entry is not None:
-            if online:
-                _drain_online_agg_queue()
-            else:
-                with pool_lock:
-                    ready_pools.append(out_entry)
-    except Exception as e:
-        failed = True
-        PUB.event("pool_completion_failed", pool=pool_id, error=str(e)[:180], kind=type(e).__name__)
-        log.error(f"❌ Pool {pool_id} completion failed: {e}")
-        import traceback; traceback.print_exc()
-        with pool_lock: pools.pop(pool_id, None)
-        POOL_STORE.removed(pool_id)
-    pool["outcome"] = ("failed" if failed else "discarded" if not survivors
-                       else "complete" if len(pool.get("deltas", {})) >= len(pool.get("clients", [])) else "partial")
-
-def _complete_pool_async(pool: dict):
-    _complete_pool_sync(pool)
-    POOL_TIMES.ended(pool, pool.get("outcome") or "failed")
-def _spawn_pool_completion(pool: dict):
-    threading.Thread(target=_complete_pool_async, args=(pool,), daemon=True).start()
-
 LIFECYCLE = PoolLifecycle(POOLS, LIVE_CLIENTS, rescue=RESCUE, activate=ACTIVATOR.activate, store=POOL_STORE, times=POOL_TIMES,
                           publog=PUB, tasks=db["tasks"], matchmaking=MATCHMAKING, cross_check=CROSS_CHECK,
-                          model_version=MODEL_VERSION, complete=_spawn_pool_completion)
+                          model_version=MODEL_VERSION, complete=COMPLETION.spawn)
 
 # ============ MODEL WEIGHTS ============
 def initialize_model():
@@ -3464,9 +3249,9 @@ def upload_to_huggingface(retries: int = 3) -> bool:
                     formats.append(("model_ema_bf16.safetensors", torch.bfloat16, "ema_model"))
                     if EMA_ENGRAM_FILE.exists() and MODEL.engram_weights is not None:
                         formats.append(("engram_ema_bf16.safetensors", torch.bfloat16, "ema_engram"))
-                # Snapshot under _apply_lock so online updates cannot tear the checkpoint
+                # Snapshot under AGG_QUEUE.lock so online updates cannot tear the checkpoint
                 # mid-serialization or desync model_bf16, engram_bf16, and globalStep.
-                with _apply_lock:
+                with AGG_QUEUE.lock:
                     step_snap = int(MODEL.step)
                     round_snap = int(round_state["current_round"])
                     for fn, dtype, kind in formats:
@@ -3906,7 +3691,7 @@ def _sweep_orphans():
         for e in ready_pools:
             for item in e.get("deltas", []):
                 live.add(str(item[0]))
-        live.update(_inflight_agg_deltas.keys())
+        live.update(AGG_QUEUE.in_use.keys())
     n = 0
     for pat in ("merged_*.bin", "tmp_*.bin"):
         for f in DELTA_TEMP_DIR.glob(pat):
@@ -4011,7 +3796,7 @@ def _cleanup_tick():
         for _e in ready_pools:
             for _it in _e.get("deltas", []):
                 _live.add(str(_it[0]))
-        _queued = set(_inflight_agg_deltas)      # can wait longer than 5 h behind a backlog
+        _queued = set(AGG_QUEUE.in_use)      # can wait longer than 5 h behind a backlog
     _tn = time.time()
     for f in DELTA_TEMP_DIR.glob("delta_*.bin"):
         try:
@@ -4092,22 +3877,22 @@ def round_watchdog():
                                 pools.pop(pid, None)
                     for p in to_force:
                         log.info(f"⏱️ Force-completing pool {p['pool_id']} ({len(p['deltas'])}/{len(p['clients'])} deltas)")
-                        _complete_pool_sync(p)
+                        COMPLETION.complete(p)
                         POOL_TIMES.ended(p, p.get("outcome") or "failed", missing="roundEnded")
                     with pool_lock:
                         ready = list(ready_pools); ready_pools.clear()
                         if ready:
-                            _protect_agg_deltas(ready)
+                            AGG_QUEUE.protect(ready)
                     success = False; loss_rejected = False
                     if ready:
                         step_before = MODEL.step
                         if HARDEN["LOSS_CHECK_MODE"] == "enforce": _ensure_rollback_point()
                         try:
-                            with _apply_lock:
+                            with AGG_QUEUE.lock:
                                 apply_round_aggregation(ready)
                         finally:
                             with pool_lock:
-                                _release_agg_deltas(ready)
+                                AGG_QUEUE.release(ready)
                         success = MODEL.step > step_before
                         if not success: log.warning("⚠️ Aggregation was a no-op; chunk will NOT advance")
                         elif HARDEN["LOSS_CHECK_MODE"] != "off":
@@ -4712,7 +4497,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                 PUB.event("submission", user=PUB.who(client_key), tokens=delta_metadata["tokensProcessed"], pool=pool_id, filled=f"{n_sub}/{n_need}", cross_check=bool(cc_used))
                 if LIFECYCLE.maybe_complete(pool): pool_for_completion = pool
                 client_last_submit[client_key] = time.time()
-            if pool_for_completion is not None: _spawn_pool_completion(pool_for_completion)
+            if pool_for_completion is not None: COMPLETION.spawn(pool_for_completion)
             with stats_lock:
                 RUN_STATS.totals["totalTokens"] += delta_metadata["tokensProcessed"]
                 RUN_STATS.totals["totalSteps"] += local_steps
@@ -5433,7 +5218,7 @@ def _update_weight_ema(step_fraction: float, step_now: int, chunk: int = 4_000_0
     In online mode, accumulates small per-pool ``step_fraction`` increments and only runs the
     full disk pass once ``pending_dt >= weight_ema_min_dt()`` (default 0.5 effective steps,
     ~25M tokens / ~10 pools), cutting SSD wear & I/O by ~10x with exact ``decay ** pending_dt``.
-    Must be called OUTSIDE ``shard_lock`` / ``weights_lock`` (serialized by ``_apply_lock``).
+    Must be called OUTSIDE ``shard_lock`` / ``weights_lock`` (serialized by ``AGG_QUEUE.lock``).
     """
     decay = weight_ema_decay()
     if decay <= 0.0:
@@ -5555,14 +5340,6 @@ def _outer_grad_buffer():
     _OUTER["grad"] = g
     _OUTER["wte_zeroed"] = bool(need_zero)
     return g
-
-GATE = CrossCheckGate(
-    GeometricCheck(tasks=db["tasks"], hardware=client_hardware, stream_steps=_STREAM_STEP, limits=HARDEN, cross_check=CROSS_CHECK,
-                   max_norm_ratio=N2_MAX_NORM_RATIO, min_cos=N2_MIN_COS),
-    publog=PUB, fallback=CROWDGPT_GATE_FALLBACK)
-CROSS_CHECKS = PoolCrossCheck(GATE, flags=ByzantineFlags(USERS, publog=PUB, ban_threshold=CROSS_CHECK["BAN_THRESHOLD"]), users=USERS,
-                              model_size=MODEL_SIZE, mem_guard=_mem_guard)
-VERDICTS = PoolVerdicts(ORCH, publog=PUB, round_state=round_state, model=MODEL)
 
 # ============ AGGREGATION (WITH ANTI-HALVING SAFEGUARDS) ============
 _prev_weight_norm = {"v": 0.0}
@@ -5917,7 +5694,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
                 # Credit round weight only once validation and the norm guard both pass.
                 _ROUND_WEIGHT["applied"] += applied_pw
         # Release stale snapshot under shard_lock (<0.1 ms, strictly AFTER releasing weights_lock),
-        # then persist state and run disk-streamed EMA outside BOTH locks (serialized by _apply_lock)
+        # then persist state and run disk-streamed EMA outside BOTH locks (serialized by AGG_QUEUE.lock)
         # so HTTP /fl/task, pool activation, and /fl/submit/finalize never stall.
         with shard_lock:
             _release_weight_snapshot()      # stale by construction; rebuilt on demand
@@ -6137,7 +5914,7 @@ def release_task(request: Request, taskId: str):
     client_key = get_client_key(request)
     active_clients[client_key] = time.time()
     status, to_complete = LIFECYCLE.release(taskId, client_key, time.time())
-    if to_complete is not None: _spawn_pool_completion(to_complete)
+    if to_complete is not None: COMPLETION.spawn(to_complete)
     if status == "already_submitted":
         raise HTTPException(status_code=409, detail="already_submitted")
     return {"status": "ok", "released": status == "released"}
@@ -6188,7 +5965,7 @@ def get_round_status(request: Request):
                       "updates": int(_EMA.get("updates", 0)), "step": int(_EMA.get("step", 0))},
         "hfStaleSteps": HF_STALE_STEPS, "hfRevisionsCached": len(PUBLISHED.recent),
         "hfUploadSteps": HF_UPLOAD_MAX_STEPS, "staleDampHalfSteps": STALE_DAMP_HALF_STEPS,
-        "onlineQueueDepth": len(_online_agg_queue),
+        "onlineQueueDepth": len(AGG_QUEUE.waiting),
         "taskFlow": {"streams": _TASK_FLOW["streams"], "metadataOnly": _TASK_FLOW["metadata_only"],
                      "bytesPerStream": (MODEL_SIZE + ENG_PARAMS) * 2,
                      "taskGB": round(_TASK_FLOW["streams"] * (MODEL_SIZE + ENG_PARAMS) * 2 / 1e9, 1),
@@ -6436,7 +6213,7 @@ def admin_promote_ema(push: int = 1):
         raise HTTPException(404, "EMA weights file missing or size mismatch")
     if MODEL.weights is None:
         raise HTTPException(400, "Model weights not loaded")
-    with _apply_lock:
+    with AGG_QUEUE.lock:
         with shard_lock:
             if round_state.get("is_aggregating"):
                 raise HTTPException(409, "Aggregation in progress, retry in a minute")
@@ -6750,7 +6527,7 @@ async def startup():
         # Never reuse a round number: records and receipts are keyed by round.
         round_state["current_round"] = max(MODEL.step + 1, (last.round + 1) if last else 0)
         _persist_round_state()
-    requeued = _restore_agg_queue()
+    requeued = AGG_QUEUE.restore()
     try:
         if not restored:
             _clear_pending_deltas()
@@ -6808,7 +6585,7 @@ async def startup():
               requeuedPools=requeued)
     log.info("=" * 60)
     if requeued:
-        threading.Thread(target=_drain_restored_agg_queue, daemon=True).start()
+        threading.Thread(target=AGG_QUEUE.drain_restored, daemon=True).start()
 
 
 @app.on_event("shutdown")

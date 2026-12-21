@@ -1,31 +1,11 @@
-"""Pool lag: how stale a pool's delta is when apply_round_aggregation applies it.
+"""Pool lag: how stale a pool's delta is when the aggregation applies it."""
 
-`_complete_pool_sync` comes from server.py (extracted with ast, side effects stubbed).
-"""
-
-import ast
-import os
-import threading
-import time
 import unittest
 from unittest import mock
 
 from crowdgpt_server.pools.lag import WINDOW, PoolLag
-from server_source import SERVER_PY as SERVER
-TREE = ast.parse(SERVER.read_text(encoding="utf-8"))
-
-
-def _extract(names):
-    body = []
-    for node in TREE.body:
-        if isinstance(node, ast.FunctionDef) and node.name in names:
-            node.decorator_list = []
-            body.append(node)
-    found = {n.name for n in body if isinstance(n, ast.FunctionDef)}
-    missing = set(names) - found
-    if missing:
-        raise AssertionError(f"not found in server.py: {sorted(missing)}")
-    return ast.Module(body=body, type_ignores=[])
+from crowdgpt_server.pools.state import PoolState
+from pool_services import aggregation_queue, completion
 
 
 def _apply(lag, step, dt, pools=()):
@@ -102,36 +82,21 @@ class _Log:
 
 
 class CompletePoolPassesBaseStep(unittest.TestCase):
-    """_complete_pool_sync hands base_step and activated_at to the aggregation."""
+    """PoolCompletion hands base_step and activated_at to the aggregation."""
 
     def _run(self, online, queue=None, **pool_extra):
-        applied, ready = [], []
-        ns = {
-            "os": os, "time": time, "log": _Log(), "PUB": _Log(),
-            "CROWDGPT_AGG_MODE": "online" if online else "round",
-            "CROSS_CHECK": {"TARGET_BATCH_SIZE": 2}, "POWER_POOL_ID": "power", "MODEL_SIZE": 16, "POWER": {"SOLO_WEIGHT": 1.0},
-            "pool_lock": threading.Lock(), "_apply_lock": threading.Lock(),
-            "pools": {}, "ready_pools": ready,
-            "POOL_STORE": mock.Mock(),
-            "CROSS_CHECKS": mock.Mock(run=lambda pool: [("/tmp/a.delta", 0.5), ("/tmp/b.delta", 0.5)]),
-            "VERDICTS": mock.Mock(),
-            "pool_delta_stats": lambda survivors: {"tokens": 100, "optimizerSteps": 500},
-            "any_sparse": lambda survivors, n: False,
-            "MERGER": mock.Mock(merge=lambda pid, survivors: "/tmp/merged.delta"),
-            "_merge_power_solo": lambda pool, survivors: None,
-            "_wait_no_serving": lambda: None,
-            "apply_round_aggregation": lambda entries: applied.extend(entries),
-            "_protect_agg_deltas": lambda entries: None, "_release_agg_deltas": lambda entries: None,
-            "_persist_agg_queued": lambda entry: None, "_persist_agg_started": lambda batch: None,
-            "_persist_agg_finished": lambda batch: None,
-            "_online_agg_queue": [] if queue is None else queue, "ONLINE_AGG_MAX_BATCH": 8,
-        }
-        exec(compile(_extract(("_complete_pool_sync", "_drain_online_agg_queue")), str(SERVER), "exec"), ns)
+        applied = []
+        pools = PoolState()
+        agg = aggregation_queue(pools, applied.extend)
+        if queue is not None: agg.waiting = queue
+        done = completion(pools, agg, lambda pool: [("/tmp/a.delta", 0.5), ("/tmp/b.delta", 0.5)], online=online,
+                          merger=mock.Mock(merge=lambda pid, survivors: "/tmp/merged.delta"))
         pool = {"pool_id": "p1", "chunk_idx": 7, "clients": ["x", "y"], "hardware_sig": ("sig", 2),
                 "target_steps": 500, "base_step": 1234, "activated_at": 99.5, **pool_extra}
-        ns["pools"]["p1"] = pool
-        ns["_complete_pool_sync"](pool)
-        return applied if online else ready
+        pools.by_id["p1"] = pool
+        with mock.patch("crowdgpt_server.pools.completion.any_sparse", return_value=False):
+            done.complete(pool)
+        return applied if online else pools.ready
 
     def test_online(self):
         entry, = self._run(online=True)

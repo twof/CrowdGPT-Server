@@ -1,37 +1,18 @@
-"""Pool times: how long clients wait for a task, how long pool members take to deliver, how pools end.
+"""Pool times: how long clients wait for a task, how long pool members take to deliver, how pools end."""
 
-`_complete_pool_sync` comes from server.py (extracted with ast, side effects stubbed).
-"""
-
-import ast
-import os
-import threading
 import time
 import unittest
 from unittest import mock
 
 from crowdgpt_server.pools import times as pool_times
+from crowdgpt_server.pools.state import PoolState
 from crowdgpt_server.pools.times import PoolTimes
-from server_source import SERVER_PY as SERVER
-TREE = ast.parse(SERVER.read_text(encoding="utf-8"))
+from pool_services import aggregation_queue, completion as pool_completion
 
 
 class _Log:
     def __getattr__(self, name):
         return lambda *a, **k: None
-
-
-def _extract(names):
-    body = []
-    for node in TREE.body:
-        if isinstance(node, ast.FunctionDef) and node.name in names:
-            node.decorator_list = []
-            body.append(node)
-    found = {n.name for n in body if isinstance(n, ast.FunctionDef)}
-    missing = set(names) - found
-    if missing:
-        raise AssertionError(f"not found in server.py: {sorted(missing)}")
-    return ast.Module(body=body, type_ignores=[])
 
 
 class TaskWaits(unittest.TestCase):
@@ -173,11 +154,11 @@ class Summary(unittest.TestCase):
 
 
 class CompletePoolOutcome(unittest.TestCase):
-    """_complete_pool_sync records how each completion ended."""
+    """PoolCompletion records how each completion ended."""
 
     def _run(self, survivors=None, deltas=2, clients=2, explode=False):
         times = PoolTimes(quiet_s=300)
-        ns = {"time": time, "log": _Log(), "POOL_TIMES": times}
+        pools = PoolState()
         applied = []
 
         def cross_check(pool):
@@ -185,54 +166,38 @@ class CompletePoolOutcome(unittest.TestCase):
                 raise RuntimeError("disk full")
             return survivors
 
-        ns.update({
-            "os": os, "PUB": _Log(), "CROWDGPT_AGG_MODE": "online",
-            "CROSS_CHECK": {"TARGET_BATCH_SIZE": 2}, "POWER_POOL_ID": "power", "POWER": {"SOLO_WEIGHT": 1.0},
-            "pool_lock": threading.Lock(), "_apply_lock": threading.Lock(), "pools": {}, "ready_pools": [],
-            "POOL_STORE": mock.Mock(),
-            "CROSS_CHECKS": mock.Mock(run=cross_check), "VERDICTS": mock.Mock(),
-            "pool_delta_stats": lambda s: {"tokens": 100, "optimizerSteps": 500},
-            "any_sparse": lambda s, n: False, "MERGER": mock.Mock(merge=lambda pid, s: "/tmp/merged.delta"),
-            "_merge_power_solo": lambda pool, s: None, "_wait_no_serving": lambda: None,
-            "apply_round_aggregation": lambda entries: applied.extend(entries),
-            "_protect_agg_deltas": lambda entries: None, "_release_agg_deltas": lambda entries: None,
-            "_persist_agg_queued": lambda entry: None, "_persist_agg_started": lambda batch: None,
-            "_persist_agg_finished": lambda batch: None,
-            "_online_agg_queue": [], "ONLINE_AGG_MAX_BATCH": 8,
-        })
-        exec(compile(_extract(("_complete_pool_sync", "_complete_pool_async", "_drain_online_agg_queue")),
-                     str(SERVER), "exec"), ns)
+        done = pool_completion(pools, aggregation_queue(pools, applied.extend), cross_check, times=times)
         names = ["x", "y", "z"][:clients]
         pool = {"pool_id": "p1", "chunk_idx": 7, "clients": names, "hardware_sig": ("sig", 2),
                 "target_steps": 500, "activated_at": time.time() - 3600,
                 "deltas": {c: f"/tmp/{c}.delta" for c in names[:deltas]},
                 "submitted_at": {c: time.time() - 60 for c in names[:deltas]}}
-        ns["pools"]["p1"] = pool
-        ns["_complete_pool_async"](pool)
+        pools.by_id["p1"] = pool
+        done.run(pool)
         (_t, outcome, _spread, completion), = times.rows["pools"]
         self.assertIsNotNone(completion)
         self.assertEqual(pool["outcome"], outcome)
-        return outcome, ns, applied
+        return outcome, done, applied
 
     def test_complete(self):
-        outcome, ns, applied = self._run(survivors=[("/tmp/x.delta", 0.5), ("/tmp/y.delta", 0.5)])
+        outcome, done, applied = self._run(survivors=[("/tmp/x.delta", 0.5), ("/tmp/y.delta", 0.5)])
         self.assertEqual(outcome, "complete")
         self.assertEqual(len(applied), 1)
-        self.assertEqual(len(ns["POOL_TIMES"].rows["members"]), 2)
+        self.assertEqual(len(done.times.rows["members"]), 2)
 
     def test_partial(self):
-        outcome, _ns, _a = self._run(survivors=[("/tmp/x.delta", 1.0)], deltas=1)
+        outcome, _done, _a = self._run(survivors=[("/tmp/x.delta", 1.0)], deltas=1)
         self.assertEqual(outcome, "partial")
 
     def test_discarded(self):
-        outcome, _ns, applied = self._run(survivors=[])
+        outcome, _done, applied = self._run(survivors=[])
         self.assertEqual(outcome, "discarded")
         self.assertEqual(applied, [])
 
     def test_failed(self):
-        outcome, ns, _a = self._run(explode=True)
+        outcome, done, _a = self._run(explode=True)
         self.assertEqual(outcome, "failed")
-        self.assertNotIn("p1", ns["pools"])
+        self.assertNotIn("p1", done.pools.by_id)
 
 
 if __name__ == "__main__":

@@ -11,7 +11,9 @@ from fastapi import HTTPException
 
 from crowdgpt_server.auth import service
 from crowdgpt_server.auth.store import hash_password
+from crowdgpt_server.pools.state import PoolState
 
+from pool_services import aggregation_queue, completion
 from server_source import PACKAGE_DIR, SERVER_PY as SERVER
 TREE = ast.parse(SERVER.read_text(encoding="utf-8"))
 # Modules with route handlers. Each one is held to the same rules as server.py.
@@ -121,11 +123,24 @@ class AsyncHandlerTest(unittest.TestCase):
 
 class PoolMergeTest(unittest.TestCase):
     def test_merge_runs_outside_pool_lock(self):
-        sync = _function("_complete_pool_sync")
-        self.assertTrue(_calls(sync, "merge"))
-        for w in ast.walk(sync):
-            if isinstance(w, ast.With) and any(getattr(i.context_expr, "id", None) == "pool_lock" for i in w.items):
-                self.assertFalse(_calls(w, "merge"))
+        pools = PoolState()
+        free = []
+
+        def merge(pool_id, survivors):
+            def try_lock():
+                free.append(pools.lock.acquire(blocking=False))
+                if free[-1]: pools.lock.release()
+            t = threading.Thread(target=try_lock)       # another thread, because the lock is reentrant
+            t.start(); t.join()
+            return "merged"
+
+        pool = {"pool_id": "p1", "chunk_idx": 1, "clients": ["a", "b"], "deltas": {"a": "x", "b": "y"}}
+        done = completion(pools, aggregation_queue(pools, None), lambda p: [("x", 0.5), ("y", 0.5)], online=False, merger=mock.Mock(merge=merge))
+        with mock.patch("crowdgpt_server.pools.completion.any_sparse", return_value=False):
+            done.complete(pool)
+        self.assertEqual(free, [True])
+        self.assertEqual(pools.ready[0]["deltas"], [("merged", 1.0)])
+
 
 
 class LoginTest(unittest.TestCase):
