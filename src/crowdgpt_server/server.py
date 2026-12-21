@@ -210,6 +210,7 @@ from crowdgpt_server.geo.store import CountryStore
 from crowdgpt_server.leaderboards import router as leaderboards_router
 from crowdgpt_server.model import router as model_router
 from crowdgpt_server.model.dependencies import ModelFiles
+from crowdgpt_server.model.publication import PublicationState
 from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.proposals import router as proposals_router
 from crowdgpt_server.auth.dependencies import get_current_user
@@ -5111,7 +5112,7 @@ def _write_nutrition(rec: dict, rnd: int, eval_result: Optional[dict]) -> None:
         contributors = len({r.get("client_key") for r in receipts if r.get("client_key")})
         nutrition = {
             "schema": "ng-nutrition-1",
-            "model": {"repo": HF_REPO_ID, "revision": current_hf_revision,
+            "model": {"repo": HF_REPO_ID, "revision": PUBLISHED.revision,
                       "globalStep": int(MODEL.step), "baseWeights": rec.get("base_weights"),
                       "aggregateWeights": rec.get("aggregate_weights")},
             "round": int(rnd), "leader": rec.get("leader"),
@@ -5592,13 +5593,9 @@ def save_latest_checkpoint():
     _LAST_SAVED_STEP = int(MODEL.step)
 
 # ============ HUGGINGFACE UPLOAD ============
-last_hf_upload_time = 0
+PUBLISHED = PublicationState()
 hf_upload_lock = threading.Lock()
-hf_info_lock = threading.Lock()
 status_upload_lock = threading.Lock()
-current_hf_revision: Optional[str] = None
-hf_revision_global_step: int = -1
-hf_files_info: Dict[str, Dict] = {}
 
 def _hf_resolve_url(revision: str, filename: str) -> str:
     return f"https://huggingface.co/{HF_REPO_ID}/resolve/{revision}/{filename}"
@@ -5654,22 +5651,20 @@ def _refresh_hf_file_info(revision: Optional[str]) -> Dict[str, Dict]:
                                 "sha256": remote_sha.get(fn)}
         except Exception as e: log.warning(f"Could not HEAD HF file {fn}: {e}")
     return info
-_HF_REVISIONS: List[dict] = []   # newest-first ring of recent HF commits so in-flight pools never miss on lag < 0
 HF_REVISION_RING_MAX = 8
 
 
 def _set_hf_revision(revision: Optional[str], step: int) -> bool:
-    global current_hf_revision, hf_revision_global_step, hf_files_info
     if not revision: return False
     info = _refresh_hf_file_info(revision)
     if len(info) < len(HF_WEIGHT_FILES):
         log.warning("HF file info incomplete; HF direct downloads disabled"); return False
     entry = {"revision": revision, "step": int(step), "files": dict(info)}
-    with hf_info_lock:
-        hf_files_info = info
-        _HF_REVISIONS[:] = [entry] + [r for r in _HF_REVISIONS if r.get("revision") != revision][:HF_REVISION_RING_MAX - 1]
-    current_hf_revision = revision; hf_revision_global_step = int(step)
-    log.info(f"🤗 HF direct weights enabled: revision={revision[:12]} step={hf_revision_global_step} (ring={len(_HF_REVISIONS)})")
+    with PUBLISHED.lock:
+        PUBLISHED.files = info
+        PUBLISHED.recent[:] = [entry] + [r for r in PUBLISHED.recent if r.get("revision") != revision][:HF_REVISION_RING_MAX - 1]
+    PUBLISHED.revision = revision; PUBLISHED.step = int(step)
+    log.info(f"🤗 HF direct weights enabled: revision={revision[:12]} step={PUBLISHED.step} (ring={len(PUBLISHED.recent)})")
     return True
 
 # Allow serving HF weights across multi-step online intervals (default 128 gives ample margin
@@ -5695,13 +5690,13 @@ def _should_periodic_hf_upload(now_ts: Optional[float] = None) -> bool:
         return False
     if int(MODEL.step) <= 0:
         return False
-    steps_behind = int(MODEL.step) - int(hf_revision_global_step)
+    steps_behind = int(MODEL.step) - int(PUBLISHED.step)
     if steps_behind <= 0:
         return False
     now = time.time() if now_ts is None else float(now_ts)
     if _last_periodic_hf_attempt > 0.0 and (now - _last_periodic_hf_attempt) < 300.0:
         return False
-    since_s = max(0.0, now - float(last_hf_upload_time))
+    since_s = max(0.0, now - float(PUBLISHED.last_upload))
     if HF_UPLOAD_MAX_STEPS > 0 and steps_behind >= HF_UPLOAD_MAX_STEPS and since_s >= HF_UPLOAD_MIN_INTERVAL_S:
         return True
     if HF_UPLOAD_INTERVAL_HOURS > 0 and since_s >= float(HF_UPLOAD_INTERVAL_HOURS) * 3600.0:
@@ -5729,10 +5724,10 @@ def _hf_metadata_from_entry(entry: dict) -> Optional[dict]:
 def _build_hf_weights_metadata(fmt: str, target_step: Optional[int] = None) -> Optional[dict]:
     if fmt != "bf16" or not HF_ENABLED: return None
     ref_step = int(MODEL.step if target_step is None else target_step)
-    with hf_info_lock:
-        candidates = list(_HF_REVISIONS)
-        if not candidates and current_hf_revision:
-            candidates = [{"revision": current_hf_revision, "step": int(hf_revision_global_step), "files": dict(hf_files_info)}]
+    with PUBLISHED.lock:
+        candidates = list(PUBLISHED.recent)
+        if not candidates and PUBLISHED.revision:
+            candidates = [{"revision": PUBLISHED.revision, "step": int(PUBLISHED.step), "files": dict(PUBLISHED.files)}]
     if not candidates:
         return None
     # Pass 1: newest cached immutable HF commit at or before ref_step within HF_STALE_STEPS.
@@ -5843,7 +5838,6 @@ def _save_flat_safetensors_from_f32_file(out_path, f32_path, n, dtype, piece=4_0
     return sz
 
 def upload_to_huggingface(retries: int = 3) -> bool:
-    global last_hf_upload_time
     if not HF_ENABLED: return False
     with hf_upload_lock:
         for attempt in range(1, retries + 1):
@@ -5929,9 +5923,9 @@ def upload_to_huggingface(retries: int = 3) -> bool:
                     commit_message=f"Update step {step_snap} round {round_snap}")
                 rev = _extract_commit_sha(commit) or _latest_hf_revision()
                 if rev and _set_hf_revision(rev, step_snap):
-                    last_hf_upload_time = time.time()
-                    if _save_fp32: _HF_UPLOAD_TIMESTAMPS["fp32"] = last_hf_upload_time
-                    if _want_ema: _HF_UPLOAD_TIMESTAMPS["ema"] = last_hf_upload_time
+                    PUBLISHED.last_upload = time.time()
+                    if _save_fp32: _HF_UPLOAD_TIMESTAMPS["fp32"] = PUBLISHED.last_upload
+                    if _want_ema: _HF_UPLOAD_TIMESTAMPS["ema"] = PUBLISHED.last_upload
                     PUB.event("hf_upload", step=step_snap, fp32=bool(_save_fp32), ema=bool(_want_ema))
                     log.info(f"✅ Uploaded to HF at step {step_snap} (fp32={_save_fp32}, ema={_want_ema})")
                     return True
@@ -5944,7 +5938,6 @@ def upload_to_huggingface(retries: int = 3) -> bool:
         return False
 
 def sync_huggingface_state():
-    global last_hf_upload_time
     if not HF_ENABLED: return
     try:
         api = HfApi(token=HF_TOKEN)
@@ -5958,8 +5951,8 @@ def sync_huggingface_state():
         cfg_step = _get_hf_config_step(rev)
         if cfg_step is None: return
         if cfg_step == MODEL.step:
-            if _set_hf_revision(rev, MODEL.step) and last_hf_upload_time == 0:
-                last_hf_upload_time = time.time()
+            if _set_hf_revision(rev, MODEL.step) and PUBLISHED.last_upload == 0:
+                PUBLISHED.last_upload = time.time()
         elif cfg_step < MODEL.step and LATEST_CHECKPOINT_FILE.exists(): upload_to_huggingface()
     except Exception as e: log.error(f"❌ HF sync failed: {e}")
 
@@ -5993,7 +5986,7 @@ def update_and_save_status(push_hf: bool = True):
         "lastLoss": global_stats["lastLoss"],
         "updatedAt": datetime.now(timezone.utc).isoformat(),
         "currentRound": round_state["current_round"],
-        "hfRevision": current_hf_revision, "hfRevisionStep": hf_revision_global_step,
+        "hfRevision": PUBLISHED.revision, "hfRevisionStep": PUBLISHED.step,
         "hfDirectDownloads": bool(_build_hf_weights_metadata("bf16")),
         "crossCheck": {"enabled": CROSS_CHECK["ENABLED"], "cohortSize": CROSS_CHECK["COHORT_SIZE"],
             "maxOverflow": CROSS_CHECK["MAX_OVERFLOW"], "threshold": CROSS_CHECK["DISTANCE_THRESHOLD_RATIO"],
@@ -6621,7 +6614,7 @@ def round_watchdog():
                         _persist_round_state()
             elif _should_periodic_hf_upload(time.time()):
                 globals()["_last_periodic_hf_attempt"] = time.time()
-                log.info(f"🤗 Triggering periodic HF bf16 sync (step={MODEL.step}, hfStep={hf_revision_global_step}, lag={MODEL.step - hf_revision_global_step})")
+                log.info(f"🤗 Triggering periodic HF bf16 sync (step={MODEL.step}, hfStep={PUBLISHED.step}, lag={MODEL.step - PUBLISHED.step})")
                 threading.Thread(target=_bg_hf_upload_and_status, daemon=True).start()
         except Exception as e:
             log.error(f"❌ round_watchdog error: {e}")
@@ -8766,6 +8759,7 @@ app.state.orch = ORCH
 app.state.nodes = NodeRegistry(ORCH.store) if ORCH is not None else None
 app.state.public_log = PUB
 app.state.model = MODEL
+app.state.published = PUBLISHED
 app.include_router(records_router.router)
 app.state.leaderboard_file = BASE_DIR / "leaderboard.json"
 app.include_router(leaderboards_router.router)
@@ -8958,13 +8952,13 @@ def get_round_status(request: Request):
         "weightEma": {"enabled": weight_ema_decay() > 0.0, "decay": weight_ema_decay(),
                       "minDt": weight_ema_min_dt(), "pendingDt": round(float(_EMA.get("pending_dt", 0.0)), 4),
                       "updates": int(_EMA.get("updates", 0)), "step": int(_EMA.get("step", 0))},
-        "hfStaleSteps": HF_STALE_STEPS, "hfRevisionsCached": len(_HF_REVISIONS),
+        "hfStaleSteps": HF_STALE_STEPS, "hfRevisionsCached": len(PUBLISHED.recent),
         "hfUploadSteps": HF_UPLOAD_MAX_STEPS, "staleDampHalfSteps": STALE_DAMP_HALF_STEPS,
         "onlineQueueDepth": len(_online_agg_queue),
         "taskFlow": {"streams": _TASK_FLOW["streams"], "metadataOnly": _TASK_FLOW["metadata_only"],
                      "bytesPerStream": (MODEL_SIZE + ENG_PARAMS) * 2,
                      "taskGB": round(_TASK_FLOW["streams"] * (MODEL_SIZE + ENG_PARAMS) * 2 / 1e9, 1),
-                     "hfLag": max(0, int(MODEL.step) - int(hf_revision_global_step)) if current_hf_revision else None,
+                     "hfLag": max(0, int(MODEL.step) - int(PUBLISHED.step)) if PUBLISHED.revision else None,
                      "hfStaleSteps": HF_STALE_STEPS},
         "minClientVersion": CLIENT_VERSIONS.minimum or None,
         "cohortSize": MATCHMAKING["POOL_SIZE"], "maxCohortSize": MATCHMAKING["POOL_SIZE"],
@@ -9872,8 +9866,7 @@ def reload_checkpoint(step: int = -1):
 
 @app.post("/api/admin/push_hf", dependencies=[Depends(require_admin)])
 def force_hf_push():
-    global last_hf_upload_time
-    last_hf_upload_time = 0
+    PUBLISHED.last_upload = 0
     ok = upload_to_huggingface()
     update_and_save_status(push_hf=True)
     return {"status": "uploaded" if ok else "failed"}
@@ -9881,7 +9874,6 @@ def force_hf_push():
 @app.post("/api/admin/promote_ema", dependencies=[Depends(require_admin)])
 def admin_promote_ema(push: int = 1):
     """Promote the smoothed disk EMA weights to live weights, reset outer momentum, and optionally push HF."""
-    global last_hf_upload_time
     if not EMA_WEIGHTS_FILE.exists() or EMA_WEIGHTS_FILE.stat().st_size != MODEL_SIZE * 4:
         raise HTTPException(404, "EMA weights file missing or size mismatch")
     if MODEL.weights is None:
@@ -9918,7 +9910,7 @@ def admin_promote_ema(push: int = 1):
         save_latest_checkpoint()
     pushed = False
     if push:
-        last_hf_upload_time = 0
+        PUBLISHED.last_upload = 0
         pushed = bool(upload_to_huggingface())
         update_and_save_status(push_hf=True)
     else:
@@ -10206,7 +10198,7 @@ def get_stats(request: Request):
         "poolLag": _pool_lag_summary(),
         "huggingface": {"repoId": HF_REPO_ID, "enabled": HF_ENABLED,
             "uploadIntervalHours": HF_UPLOAD_INTERVAL_HOURS,
-            "revision": current_hf_revision, "revisionStep": hf_revision_global_step,
+            "revision": PUBLISHED.revision, "revisionStep": PUBLISHED.step,
             "directDownloads": bool(_build_hf_weights_metadata("bf16"))} if HF_ENABLED else {}}
 
 @app.get("/api/admin/disk", dependencies=[Depends(require_admin)])
@@ -10229,8 +10221,8 @@ def get_model_info():
             "fp32SoloDissolveS": MATCHMAKING["FP32_SOLO_DISSOLVE_S"],
             "hwBsTolerance": MATCHMAKING["HW_BS_TOLERANCE"],
             "matchingRule": "v2.3: backend exact; optim normalize+wildcard+fp32/8bit mix; autocast asymmetric (fp32 pool accepts any, bf16 pool bf16 only); solo forming pools re-matched on every poll"},
-        "huggingface": {"repoId": HF_REPO_ID, "enabled": HF_ENABLED, "revision": current_hf_revision,
-            "revisionStep": hf_revision_global_step,
+        "huggingface": {"repoId": HF_REPO_ID, "enabled": HF_ENABLED, "revision": PUBLISHED.revision,
+            "revisionStep": PUBLISHED.step,
             "directDownloads": bool(_build_hf_weights_metadata("bf16"))} if HF_ENABLED else {}}
 
 @app.post("/api/admin/restore_from_hf", dependencies=[Depends(require_admin)])

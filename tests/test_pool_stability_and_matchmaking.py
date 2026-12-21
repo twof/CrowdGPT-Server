@@ -14,6 +14,7 @@ from typing import Dict, Optional
 from crowdgpt_server import pool_policy as POOL_POLICY
 
 from crowdgpt_server.model.state import ModelState
+from crowdgpt_server.model.publication import PublicationState
 from server_source import SERVER_PY as SERVER
 SOURCE = SERVER.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE)
@@ -120,17 +121,14 @@ class TaskPayloadAndHfStalenessTests(unittest.TestCase):
             "Optional": Optional,
             "HF_ENABLED": True,
             "HF_REPO_ID": "org/model",
-            "current_hf_revision": "abcdef123456",
-            "hf_revision_global_step": 100,
-            "MODEL": ModelState(step=103),
-            "HF_STALE_STEPS": 0,
-            "hf_info_lock": threading.Lock(),
-            "hf_files_info": {
+            "PUBLISHED": PublicationState(revision="abcdef123456", step=100, files={
                 "model_bf16.safetensors": {"size": 100, "sha256": "a" * 64},
                 "engram_bf16.safetensors": {"size": 50, "sha256": "b" * 64},
-            },
+            }),
+            "MODEL": ModelState(step=103),
+            "HF_STALE_STEPS": 0,
             "_hf_resolve_url": lambda rev, fn: f"https://hf/{rev}/{fn}",
-            "_HF_REVISIONS": [], "_WEIGHT_SNAPSHOTS": {},
+            "_WEIGHT_SNAPSHOTS": {},
         }
         _load(("_hf_metadata_from_entry", "_build_hf_weights_metadata"), ns)
         # Default HF_STALE_STEPS=0 requires exact step match
