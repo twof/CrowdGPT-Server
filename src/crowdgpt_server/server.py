@@ -202,6 +202,7 @@ from crowdgpt_server.admin.dependencies import Coordinator, require_admin
 from crowdgpt_server.auth import router as auth_router
 from crowdgpt_server.auth.dependencies import get_client_key, user_id_from_key
 from crowdgpt_server.public_records import router as records_router
+from crowdgpt_server.dataset.state import DatasetState
 from crowdgpt_server.geo import router as geo_router
 from crowdgpt_server.geo.dependencies import LiveClients
 from crowdgpt_server.geo.lookup import CountryLookup
@@ -696,7 +697,7 @@ _DEFAULT_FALLBACK_CHUNKS = (
 )
 DATASET_CONFIG = {
     "repoId": DATASET_REPO_ID,
-    # Offline fallback only when HF discovery, local chunks/, and cached dataset_info.json are all
+    # Offline fallback only when HF discovery, local chunks/, and cached DATASET.info.json are all
     # unavailable. For v1.7 (growing dataset), defaults to 0 so the server never fabricates guessed
     # chunk IDs unless CROWDGPT_FALLBACK_CHUNKS is explicitly configured; v1.6 keeps 5659 unchanged.
     "totalChunks": _DEFAULT_FALLBACK_CHUNKS,
@@ -1835,16 +1836,11 @@ _STREAM_STEP: Dict[str, int] = {}
 global_stats = {"totalTokens": 0, "totalSteps": 0, "lastLoss": 0.0, "lossHistory": []}
 lora_stats = {"total_submissions": 0, "rank_distribution": {}, "avg_effective_rank": 0, "last_update": None}
 
-dataset_info = {
+DATASET = DatasetState(info={
     "repoId": DATASET_CONFIG["repoId"], "totalChunks": 0, "validChunkIndices": [],
     "subChunkBytes": DATASET_CONFIG["subChunkMB"] * 1024 * 1024,
     "initialized": False, "lastChecked": None,
-}
-data_position = {"currentChunkIdx": 0, "epoch": 0, "totalSamplesSeen": 0,
-    "permutation": [], "permutationPos": 0, "consumed_through_pos": -1}
-current_data_shard = {"chunkIdx": 0, "assignedClients": [], "shardId": None,
-    "createdAt": None, "round": None, "consumed": False}
-dataset_stats = {"totalShardsProcessed": 0, "epochsCompleted": 0, "samplesProcessed": 0, "lastUpdate": None}
+})
 
 round_state = {"current_round": 1, "round_start_time": time.time(), "round_duration_hours": 4.0,
     "participating_clients": {}, "aggregations_this_round": 0,
@@ -3266,19 +3262,18 @@ def _flag_byzantine_from_delta(path: str, reason: str):
 # ============ DATASET STATE ============
 def save_dataset_state():
     try:
-        write_json_atomic(DATASET_CACHE_FILE, {"datasetInfo": dataset_info, "dataPosition": data_position,
-                                                "datasetStats": dataset_stats})
+        write_json_atomic(DATASET_CACHE_FILE, {"datasetInfo": DATASET.info, "dataPosition": DATASET.position,
+                                                "datasetStats": DATASET.stats})
     except Exception as e: log.error(f"❌ save_dataset_state: {e}")
 
 def load_dataset_state():
-    global dataset_info, data_position, dataset_stats
     try:
         if DATASET_CACHE_FILE.exists():
             with open(DATASET_CACHE_FILE, 'r', encoding='utf-8') as f: state = json.load(f)
-            dataset_info.update(state.get("datasetInfo", {}))
-            data_position.update(state.get("dataPosition", {}))
-            dataset_stats.update(state.get("datasetStats", {}))
-            log.info(f"📂 dataset state: epoch={data_position.get('epoch')} pos={data_position.get('permutationPos')} chunk={data_position.get('currentChunkIdx')}")
+            DATASET.info.update(state.get("datasetInfo", {}))
+            DATASET.position.update(state.get("dataPosition", {}))
+            DATASET.stats.update(state.get("datasetStats", {}))
+            log.info(f"📂 dataset state: epoch={DATASET.position.get('epoch')} pos={DATASET.position.get('permutationPos')} chunk={DATASET.position.get('currentChunkIdx')}")
     except Exception as e: log.error(f"❌ load_dataset_state: {e}")
 
 # ============ HF CHUNK DISCOVERY ============
@@ -3310,8 +3305,8 @@ def _reconcile_chunk_indices(hf_indices=None, local_indices=None, *, pre_fetched
     if not pre_fetched:
         hf_indices = _discover_hf_chunk_indices()
         local_indices = _discover_local_chunk_indices()
-    old_total = int(dataset_info.get("totalChunks", 0) or 0)
-    old_indices = list(dataset_info.get("validChunkIndices") or [])
+    old_total = int(DATASET.info.get("totalChunks", 0) or 0)
+    old_indices = list(DATASET.info.get("validChunkIndices") or [])
     if hf_indices is not None:
         source, indices = "HF", hf_indices
     elif local_indices is not None:
@@ -3331,17 +3326,17 @@ def _reconcile_chunk_indices(hf_indices=None, local_indices=None, *, pre_fetched
             log.warning("⚠️ Chunk discovery failed and no cached/local chunks are available; "
                         "refusing to fabricate chunk indices until HF discovery succeeds "
                         "(set CROWDGPT_FALLBACK_CHUNKS to override)")
-    dataset_info["validChunkIndices"] = indices
-    dataset_info["totalChunks"] = len(indices)
+    DATASET.info["validChunkIndices"] = indices
+    DATASET.info["totalChunks"] = len(indices)
     if not indices:
-        dataset_info["initialized"] = False
-        dataset_info["lastChecked"] = datetime.now(timezone.utc).isoformat()
+        DATASET.info["initialized"] = False
+        DATASET.info["lastChecked"] = datetime.now(timezone.utc).isoformat()
         save_dataset_state()
         return
     changed = old_total != len(indices) or (bool(old_indices) and old_indices != indices)
     if changed:
-        old_perm = list(data_position.get("permutation") or [])
-        pos = int(data_position.get("permutationPos", 0) or 0)
+        old_perm = list(DATASET.position.get("permutation") or [])
+        pos = int(DATASET.position.get("permutationPos", 0) or 0)
         new_set = set(indices)
         # Growing-dataset merge: if all existing chunks in the active permutation still exist,
         # keep already-consumed progress untouched and splice newly uploaded chunks into the
@@ -3354,19 +3349,19 @@ def _reconcile_chunk_indices(hf_indices=None, local_indices=None, *, pre_fetched
                 tail = old_perm[pos + 1:] + added
                 if FL_CONFIG.get("SHUFFLE_CHUNKS", True):
                     random.shuffle(tail)
-                data_position["permutation"] = prefix + tail
-                data_position["currentChunkIdx"] = data_position["permutation"][pos]
+                DATASET.position["permutation"] = prefix + tail
+                DATASET.position["currentChunkIdx"] = DATASET.position["permutation"][pos]
                 log.info(f"📈 Growing dataset reconciled ({source}): {old_total} → {len(indices)} "
                          f"(+{len(added)} new chunks spliced into unconsumed tail; preserved pos={pos})")
         else:
             log.warning(f"🔧 Chunk indices reconciled ({source}): {old_total} → {len(indices)}")
-            data_position["permutation"] = []; data_position["permutationPos"] = 0
-            data_position["consumed_through_pos"] = -1
-            data_position["currentChunkIdx"] = indices[0]
+            DATASET.position["permutation"] = []; DATASET.position["permutationPos"] = 0
+            DATASET.position["consumed_through_pos"] = -1
+            DATASET.position["currentChunkIdx"] = indices[0]
     else:
         log.info(f"✅ Chunk indices verified ({source}): count={len(indices)}")
-    dataset_info["initialized"] = True
-    dataset_info["lastChecked"] = datetime.now(timezone.utc).isoformat()
+    DATASET.info["initialized"] = True
+    DATASET.info["lastChecked"] = datetime.now(timezone.utc).isoformat()
     save_dataset_state()
 
 def initialize_dataset(): _reconcile_chunk_indices()
@@ -3375,18 +3370,18 @@ def _ensure_dataset_initialized() -> bool:
     """Initialize dataset chunk indices without holding ``shard_lock`` during
     HF network or disk discovery."""
     with shard_lock:
-        if dataset_info["initialized"]:
+        if DATASET.info["initialized"]:
             return True
     hf_indices = _discover_hf_chunk_indices()
     local_indices = _discover_local_chunk_indices()
     with shard_lock:
-        if not dataset_info["initialized"]:
+        if not DATASET.info["initialized"]:
             _reconcile_chunk_indices(
                 hf_indices=hf_indices,
                 local_indices=local_indices,
                 pre_fetched=True,
             )
-        return bool(dataset_info["initialized"])
+        return bool(DATASET.info["initialized"])
 
 def dataset_refresh_loop():
     """Periodically poll HF for newly uploaded chunks on growing datasets (v1.7+)
@@ -3413,63 +3408,62 @@ def dataset_refresh_loop():
 
 # ============ CHUNK SCHEDULER ============
 def _generate_epoch_permutation(n: int) -> List[int]:
-    valid = dataset_info.get("validChunkIndices") or []
+    valid = DATASET.info.get("validChunkIndices") or []
     perm = list(valid) if valid else list(range(n))
     if FL_CONFIG.get("SHUFFLE_CHUNKS", True): random.shuffle(perm)
     return perm
 
 def _ensure_permutation() -> bool:
-    valid = dataset_info.get("validChunkIndices") or []
-    expected_len = len(valid) if valid else dataset_info.get("totalChunks", 0)
+    valid = DATASET.info.get("validChunkIndices") or []
+    expected_len = len(valid) if valid else DATASET.info.get("totalChunks", 0)
     if expected_len <= 0: return False
-    perm = data_position.get("permutation") or []
+    perm = DATASET.position.get("permutation") or []
     needs_regen = len(perm) != expected_len
     if not needs_regen and valid:
         valid_set = set(valid)
         needs_regen = any(idx not in valid_set for idx in perm)
     if not needs_regen: return False
-    data_position["permutation"] = _generate_epoch_permutation(expected_len)
-    data_position["permutationPos"] = 0
-    data_position["consumed_through_pos"] = -1
-    data_position["currentChunkIdx"] = data_position["permutation"][0]
-    log.info(f"🎲 New epoch permutation ({expected_len} chunks) → first chunk {data_position['currentChunkIdx']}")
+    DATASET.position["permutation"] = _generate_epoch_permutation(expected_len)
+    DATASET.position["permutationPos"] = 0
+    DATASET.position["consumed_through_pos"] = -1
+    DATASET.position["currentChunkIdx"] = DATASET.position["permutation"][0]
+    log.info(f"🎲 New epoch permutation ({expected_len} chunks) → first chunk {DATASET.position['currentChunkIdx']}")
     return True
 
 def _advance_chunk_pointer():
-    global data_position, dataset_stats
     if _ensure_permutation():
-        dataset_stats["totalShardsProcessed"] += 1
-        dataset_stats["lastUpdate"] = datetime.now(timezone.utc).isoformat()
+        DATASET.stats["totalShardsProcessed"] += 1
+        DATASET.stats["lastUpdate"] = datetime.now(timezone.utc).isoformat()
         return
-    total = len(data_position.get("permutation", []))
+    total = len(DATASET.position.get("permutation", []))
     if total <= 0: return
-    data_position["permutationPos"] += 1
-    if data_position["permutationPos"] >= total:
-        data_position["epoch"] += 1
-        dataset_stats["epochsCompleted"] += 1
-        data_position["permutation"] = _generate_epoch_permutation(total)
-        data_position["permutationPos"] = 0
-        data_position["consumed_through_pos"] = -1
-        log.info(f"🔄 epoch {data_position['epoch']} started")
-    data_position["currentChunkIdx"] = data_position["permutation"][data_position["permutationPos"]]
-    dataset_stats["totalShardsProcessed"] += 1
-    dataset_stats["lastUpdate"] = datetime.now(timezone.utc).isoformat()
+    DATASET.position["permutationPos"] += 1
+    if DATASET.position["permutationPos"] >= total:
+        DATASET.position["epoch"] += 1
+        DATASET.stats["epochsCompleted"] += 1
+        DATASET.position["permutation"] = _generate_epoch_permutation(total)
+        DATASET.position["permutationPos"] = 0
+        DATASET.position["consumed_through_pos"] = -1
+        log.info(f"🔄 epoch {DATASET.position['epoch']} started")
+    DATASET.position["currentChunkIdx"] = DATASET.position["permutation"][DATASET.position["permutationPos"]]
+    DATASET.stats["totalShardsProcessed"] += 1
+    DATASET.stats["lastUpdate"] = datetime.now(timezone.utc).isoformat()
 
 def _crash_recovery():
-    perm = data_position.get("permutation", [])
+    perm = DATASET.position.get("permutation", [])
     if not perm: return
-    pos = data_position.get("permutationPos", 0)
-    consumed = data_position.get("consumed_through_pos", -1)
+    pos = DATASET.position.get("permutationPos", 0)
+    consumed = DATASET.position.get("consumed_through_pos", -1)
     if consumed < pos: return
     old_pos = pos
-    data_position["permutationPos"] = pos + 1
-    if data_position["permutationPos"] >= len(perm):
-        data_position["epoch"] += 1
-        data_position["permutation"] = _generate_epoch_permutation(len(perm))
-        data_position["permutationPos"] = 0
-        data_position["consumed_through_pos"] = -1
-    data_position["currentChunkIdx"] = data_position["permutation"][data_position["permutationPos"]]
-    log.info(f"🔄 Crash recovery: pos {old_pos} → {data_position['permutationPos']}")
+    DATASET.position["permutationPos"] = pos + 1
+    if DATASET.position["permutationPos"] >= len(perm):
+        DATASET.position["epoch"] += 1
+        DATASET.position["permutation"] = _generate_epoch_permutation(len(perm))
+        DATASET.position["permutationPos"] = 0
+        DATASET.position["consumed_through_pos"] = -1
+    DATASET.position["currentChunkIdx"] = DATASET.position["permutation"][DATASET.position["permutationPos"]]
+    log.info(f"🔄 Crash recovery: pos {old_pos} → {DATASET.position['permutationPos']}")
     save_dataset_state()
 
 def _active_client_count() -> int:
@@ -3920,7 +3914,6 @@ def _round_step_cap(pool_id: str, clients: list, steps: int, precision: Optional
     return fit, note
 
 def _activate_pool(pool: dict):
-    global current_data_shard
     pool_id = pool["pool_id"]
     task_id = f"round_{round_state['current_round']}_{pool_id}"
     target_seed = _cohort_seed(pool_id)
@@ -3949,12 +3942,12 @@ def _activate_pool(pool: dict):
     # Matchmaking and cleanup hold pool_lock here. Only get_task (before
     # matchmaking) or the background refresh may fetch missing indices.
     with shard_lock:
-        if not dataset_info["initialized"]:
+        if not DATASET.info["initialized"]:
             log.warning(f"⚠️ Pool {pool_id}: dataset chunks unavailable (HF discovery pending); "
                         f"not activating, clients stay waiting")
             return False
         _ensure_permutation()
-        chunk_idx = data_position["currentChunkIdx"]
+        chunk_idx = DATASET.position["currentChunkIdx"]
         _advance_chunk_pointer()
         save_dataset_state()
     pool_optimizer = _pool_target_optimizer(pool)
@@ -3996,7 +3989,7 @@ def _activate_pool(pool: dict):
         **({"baseStep": int(_gs)} if _gs is not None else {}),
     }
     with shard_lock:
-        current_data_shard.update({"chunkIdx": chunk_idx, "shardId": pool_id,
+        DATASET.current_shard.update({"chunkIdx": chunk_idx, "shardId": pool_id,
             "assignedClients": list(pool["clients"]), "createdAt": int(time.time() * 1000),
             "round": round_state["current_round"], "consumed": False})
     _persist_pool_activated(pool)
@@ -4425,8 +4418,8 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
         "modelSize": MODEL_SIZE, "engramParams": ENG_PARAMS, "modelConfig": MODEL_CONFIG,
         "weightFormat": "bf16",
         "datasetConfig": {"repoId": DATASET_CONFIG["repoId"], "chunkIdx": pool["chunk_idx"],
-            "totalChunks": dataset_info["totalChunks"], "subChunkSize": DATASET_CONFIG["subChunkMB"] * 1024 * 1024,
-            "epoch": data_position["epoch"], "tokensPerSample": DATASET_CONFIG["tokensPerSample"],
+            "totalChunks": DATASET.info["totalChunks"], "subChunkSize": DATASET_CONFIG["subChunkMB"] * 1024 * 1024,
+            "epoch": DATASET.position["epoch"], "tokensPerSample": DATASET_CONFIG["tokensPerSample"],
             "tokenBytes": DATASET_CONFIG["tokenBytes"]},
         "shardConfig": {"shardId": pool["pool_id"], "slot": pool["clients"].index(client_key),
             "total": len(pool["clients"])},
@@ -6575,10 +6568,10 @@ def round_watchdog():
                                      f"{ROUND_WEIGHT_BUDGET:.2f}; next round est="
                                      f"{_ROUND_TOKENS['est']:,.0f} tokens")
                         if success or loss_rejected:
-                            current_data_shard["consumed"] = True
-                            if data_position.get("permutation"):
-                                data_position["consumed_through_pos"] = data_position["permutationPos"] - 1
-                                log.info(f"✅ Pools consumed through pos {data_position['consumed_through_pos']}")
+                            DATASET.current_shard["consumed"] = True
+                            if DATASET.position.get("permutation"):
+                                DATASET.position["consumed_through_pos"] = DATASET.position["permutationPos"] - 1
+                                log.info(f"✅ Pools consumed through pos {DATASET.position['consumed_through_pos']}")
                         round_state["current_round"] += 1
                         round_state["round_start_time"] = time.time()
                         round_state["participating_clients"] = {}
@@ -8760,6 +8753,7 @@ app.state.nodes = NodeRegistry(ORCH.store) if ORCH is not None else None
 app.state.public_log = PUB
 app.state.model = MODEL
 app.state.published = PUBLISHED
+app.state.dataset = DATASET
 app.include_router(records_router.router)
 app.state.leaderboard_file = BASE_DIR / "leaderboard.json"
 app.include_router(leaderboards_router.router)
@@ -9114,7 +9108,7 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
             "message": f"Round {round_state['current_round']} closes in {max(0, int(_left))}s, too "
                        f"short for a task; waiting for the next round"}).encode(),
             media_type="application/json", headers={"X-Status": "wait"})
-    if not _in_active_training and not dataset_info.get("initialized") and not _ensure_dataset_initialized():
+    if not _in_active_training and not DATASET.info.get("initialized") and not _ensure_dataset_initialized():
         return Response(content=json.dumps({"status": "wait", "message": "Waiting for dataset chunks"}).encode(),
                         media_type="application/json", headers={"X-Status": "wait"})
     if _is_power_client(client_key):
@@ -9772,17 +9766,17 @@ def chunk_state():
             "targetWarmupSteps": p.get("target_warmup_steps")}
             for p in pools.values()]
         ready_count = len(ready_pools)
-    return {"epoch": data_position["epoch"], "permutationPos": data_position["permutationPos"],
-        "permutationLength": len(data_position["permutation"]),
-        "currentChunkIdx": data_position["currentChunkIdx"],
-        "consumedThroughPos": data_position.get("consumed_through_pos", -1),
-        "currentShard": {"chunkIdx": current_data_shard["chunkIdx"], "round": current_data_shard.get("round"),
-            "consumed": current_data_shard.get("consumed", False), "shardId": current_data_shard["shardId"],
-            "assignedClients": list(current_data_shard.get("assignedClients", []))},
+    return {"epoch": DATASET.position["epoch"], "permutationPos": DATASET.position["permutationPos"],
+        "permutationLength": len(DATASET.position["permutation"]),
+        "currentChunkIdx": DATASET.position["currentChunkIdx"],
+        "consumedThroughPos": DATASET.position.get("consumed_through_pos", -1),
+        "currentShard": {"chunkIdx": DATASET.current_shard["chunkIdx"], "round": DATASET.current_shard.get("round"),
+            "consumed": DATASET.current_shard.get("consumed", False), "shardId": DATASET.current_shard["shardId"],
+            "assignedClients": list(DATASET.current_shard.get("assignedClients", []))},
         "currentRound": round_state["current_round"], "globalStep": MODEL.step,
-        "totalChunks": dataset_info["totalChunks"],
-        "validChunkRange": [min(dataset_info["validChunkIndices"]), max(dataset_info["validChunkIndices"])]
-                           if dataset_info["validChunkIndices"] else None,
+        "totalChunks": DATASET.info["totalChunks"],
+        "validChunkRange": [min(DATASET.info["validChunkIndices"]), max(DATASET.info["validChunkIndices"])]
+                           if DATASET.info["validChunkIndices"] else None,
         "force_end_at": round_state.get("force_end_at"),
         "is_aggregating": round_state.get("is_aggregating", False),
         "crossCheck": {"enabled": CROSS_CHECK["ENABLED"], "cohortSize": CROSS_CHECK["COHORT_SIZE"],
@@ -9795,7 +9789,7 @@ def chunk_state():
             "activePools": pool_snapshot, "readyPoolCount": ready_count},
         "byzantineFlagCounts": dict(byzantine_flag_counts),
         "clientHardware": {k: v for k, v in client_hardware.items()
-                           if k in current_data_shard.get("assignedClients", [])}}
+                           if k in DATASET.current_shard.get("assignedClients", [])}}
 
 @app.post("/api/admin/dissolve_pool", dependencies=[Depends(require_admin)])
 def admin_dissolve_pool(pool_id: str = ""):
@@ -10008,9 +10002,9 @@ def admin_reset_run(dataset: int = 1, pools_and_round: int = 1, push: int = 0):
         finally:
             if _wl is not None: _wl.release()
         if dataset:
-            data_position.update({"currentChunkIdx": 0, "epoch": 0, "totalSamplesSeen": 0,
+            DATASET.position.update({"currentChunkIdx": 0, "epoch": 0, "totalSamplesSeen": 0,
                                   "permutation": [], "permutationPos": 0, "consumed_through_pos": -1})
-            dataset_stats.update({"totalShardsProcessed": 0, "epochsCompleted": 0, "samplesProcessed": 0, "lastUpdate": None})
+            DATASET.stats.update({"totalShardsProcessed": 0, "epochsCompleted": 0, "samplesProcessed": 0, "lastUpdate": None})
             try: save_dataset_state()
             except Exception as e: log.warning(f"save_dataset_state: {e}")
             cleared.append("dataset_position")
@@ -10180,13 +10174,13 @@ def get_stats(request: Request):
         "weightNorm": _weight_norm_for_stats(),
         "loraStats": lora_stats, "totalUsers": total_users, "activeContributors": active_gpus,
         "lossHistory": global_stats["lossHistory"][-20:],
-        "datasetStats": {"totalChunks": dataset_info["totalChunks"], "currentChunk": data_position["currentChunkIdx"],
-            "currentEpoch": data_position["epoch"], "totalShardsProcessed": dataset_stats["totalShardsProcessed"],
-            "epochsCompleted": dataset_stats["epochsCompleted"],
+        "datasetStats": {"totalChunks": DATASET.info["totalChunks"], "currentChunk": DATASET.position["currentChunkIdx"],
+            "currentEpoch": DATASET.position["epoch"], "totalShardsProcessed": DATASET.stats["totalShardsProcessed"],
+            "epochsCompleted": DATASET.stats["epochsCompleted"],
             "shuffleEnabled": FL_CONFIG.get("SHUFFLE_CHUNKS", True),
-            "permutationProgress": data_position.get("permutationPos", 0),
-            "permutationSize": len(data_position.get("permutation", [])),
-            "consumedThroughPos": data_position.get("consumed_through_pos", -1)},
+            "permutationProgress": DATASET.position.get("permutationPos", 0),
+            "permutationSize": len(DATASET.position.get("permutation", [])),
+            "consumedThroughPos": DATASET.position.get("consumed_through_pos", -1)},
         "currentRound": round_state["current_round"], "forceEndAt": round_state.get("force_end_at"),
         "crossCheck": {"enabled": CROSS_CHECK["ENABLED"], "cohortSize": CROSS_CHECK["COHORT_SIZE"],
             "maxOverflow": CROSS_CHECK["MAX_OVERFLOW"], "threshold": CROSS_CHECK["DISTANCE_THRESHOLD_RATIO"],
@@ -10365,9 +10359,9 @@ async def startup():
     log.info("=" * 60)
     log.info(f"🚀 CrowdGPT Coordinator on port {PORT} (v2.3 solo-rematch + optim-normalize)")
     log.info(f"⏱️  Round: {round_state['round_duration_hours']}h")
-    log.info(f"🎲 Shuffle: {FL_CONFIG['SHUFFLE_CHUNKS']} | epoch={data_position['epoch']} | "
-             f"pos={data_position['permutationPos']}/{len(data_position['permutation'])}")
-    log.info(f"📦 Dataset: {dataset_info['totalChunks']} chunks")
+    log.info(f"🎲 Shuffle: {FL_CONFIG['SHUFFLE_CHUNKS']} | epoch={DATASET.position['epoch']} | "
+             f"pos={DATASET.position['permutationPos']}/{len(DATASET.position['permutation'])}")
+    log.info(f"📦 Dataset: {DATASET.info['totalChunks']} chunks")
     log.info(f"🎚️ Delta codec: ask={CLIENT_CODEC} frac={CLIENT_SPARSE_FRAC}, "
              f"dense={DENSE_DELTA_POLICY}, engram={CLIENT_ENGRAM_CODEC} ({ENGRAM_CODEC_POLICY}), "
              f"min_client={CLIENT_VERSIONS.minimum or 'none'}")

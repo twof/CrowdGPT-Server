@@ -95,6 +95,7 @@ The open round, its training pools and the pools waiting to be applied are kept 
 | `src/crowdgpt_server/admin/` | `dependencies.py` (`require_admin`, the guard on every admin route), `moderation.py` (ban and unban routes), `accounts.py` (stats, flags, power users, reset links), `geo.py` (country checks), `rounds.py` (end the round, force a client update) |
 | `src/crowdgpt_server/dependencies.py` | `Depends` providers for services several routers share (orchestrator, node registry, public log) |
 | `src/crowdgpt_server/model/` | `state.py` (`ModelState`: the live weights and the step they are at), `publication.py` (what is on Hugging Face), `encoding.py` (bf16/fp16/fp8 streams), `router.py` (checkpoint downloads) |
+| `src/crowdgpt_server/dataset/` | `DatasetState`: which chunks exist, and where training is in them |
 | `src/crowdgpt_server/client_version.py` | The minimum client version, and the 426 an outdated client gets |
 | `src/crowdgpt_server/bans.py`, `client_ip.py` | Banned accounts, clients and subnets; the client address behind a trusted proxy |
 | `src/crowdgpt_server/orchestrator/` | Persistent state, admission, scheduling and audit records |

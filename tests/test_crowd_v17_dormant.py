@@ -18,6 +18,7 @@ import numpy as np
 import torch
 
 from crowdgpt_server.model.state import ModelState
+from crowdgpt_server.dataset.state import DatasetState
 from server_source import SERVER_PY as SERVER
 SOURCE = SERVER.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE)
@@ -382,11 +383,10 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
             "log": log, "random": random, "datetime": datetime, "timezone": timezone,
             "FL_CONFIG": {"SHUFFLE_CHUNKS": False},
             "DATASET_CONFIG": {"totalChunks": 0},
-            "dataset_info": {"validChunkIndices": [], "totalChunks": 0, "initialized": False},
-            "data_position": {
+            "DATASET": DatasetState(info={"validChunkIndices": [], "totalChunks": 0, "initialized": False}, position={
                 "epoch": 0, "permutation": [], "permutationPos": 0,
                 "consumed_through_pos": -1, "currentChunkIdx": 0,
-            },
+            }),
             "_discover_hf_chunk_indices": lambda: discovered["hf"],
             "_discover_local_chunk_indices": lambda: None,
             "save_dataset_state": lambda: None,
@@ -395,17 +395,17 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
 
         # Offline startup with no cache & fallback=0: must NOT fabricate chunk indices or crash
         ns["_reconcile_chunk_indices"]()
-        self.assertEqual(ns["dataset_info"]["validChunkIndices"], [])
-        self.assertEqual(ns["dataset_info"]["totalChunks"], 0)
-        self.assertFalse(ns["dataset_info"]["initialized"])
+        self.assertEqual(ns["DATASET"].info["validChunkIndices"], [])
+        self.assertEqual(ns["DATASET"].info["totalChunks"], 0)
+        self.assertFalse(ns["DATASET"].info["initialized"])
 
         # HF recovers with 12 live chunks -> initializes cleanly without restart
         discovered["hf"] = list(range(12))
         ns["_reconcile_chunk_indices"]()
-        self.assertEqual(ns["dataset_info"]["validChunkIndices"], list(range(12)))
-        self.assertEqual(ns["dataset_info"]["totalChunks"], 12)
-        self.assertTrue(ns["dataset_info"]["initialized"])
-        self.assertEqual(ns["data_position"]["currentChunkIdx"], 0)
+        self.assertEqual(ns["DATASET"].info["validChunkIndices"], list(range(12)))
+        self.assertEqual(ns["DATASET"].info["totalChunks"], 12)
+        self.assertTrue(ns["DATASET"].info["initialized"])
+        self.assertEqual(ns["DATASET"].position["currentChunkIdx"], 0)
 
     def test_growing_dataset_preserves_progress_and_splices_new_chunks(self):
         import random
@@ -418,11 +418,10 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
             "log": log, "random": random, "datetime": datetime, "timezone": timezone,
             "FL_CONFIG": {"SHUFFLE_CHUNKS": False},
             "DATASET_CONFIG": {"totalChunks": 0},
-            "dataset_info": {"validChunkIndices": [], "totalChunks": 0, "initialized": False},
-            "data_position": {
+            "DATASET": DatasetState(info={"validChunkIndices": [], "totalChunks": 0, "initialized": False}, position={
                 "epoch": 0, "permutation": [], "permutationPos": 0,
                 "consumed_through_pos": -1, "currentChunkIdx": 0,
-            },
+            }),
             "_discover_hf_chunk_indices": lambda: discovered["hf"],
             "_discover_local_chunk_indices": lambda: None,
             "save_dataset_state": lambda: saved.append(True),
@@ -431,29 +430,29 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
 
         # Initial discovery: 5 chunks, establish permutation at pos=2 (chunks 4, 2, 0 already read)
         ns["_reconcile_chunk_indices"]()
-        self.assertEqual(ns["dataset_info"]["validChunkIndices"], [0, 1, 2, 3, 4])
-        ns["data_position"]["permutation"] = [4, 2, 0, 1, 3]
-        ns["data_position"]["permutationPos"] = 2
-        ns["data_position"]["consumed_through_pos"] = 1
-        ns["data_position"]["currentChunkIdx"] = 0
+        self.assertEqual(ns["DATASET"].info["validChunkIndices"], [0, 1, 2, 3, 4])
+        ns["DATASET"].position["permutation"] = [4, 2, 0, 1, 3]
+        ns["DATASET"].position["permutationPos"] = 2
+        ns["DATASET"].position["consumed_through_pos"] = 1
+        ns["DATASET"].position["currentChunkIdx"] = 0
 
         # Dataset grows on HF: +3 new chunks (5, 6, 7)
         discovered["hf"] = [0, 1, 2, 3, 4, 5, 6, 7]
         ns["_reconcile_chunk_indices"]()
-        self.assertEqual(ns["dataset_info"]["totalChunks"], 8)
-        self.assertEqual(ns["data_position"]["permutationPos"], 2)
-        self.assertEqual(ns["data_position"]["consumed_through_pos"], 1)
-        self.assertEqual(ns["data_position"]["currentChunkIdx"], 0)
+        self.assertEqual(ns["DATASET"].info["totalChunks"], 8)
+        self.assertEqual(ns["DATASET"].position["permutationPos"], 2)
+        self.assertEqual(ns["DATASET"].position["consumed_through_pos"], 1)
+        self.assertEqual(ns["DATASET"].position["currentChunkIdx"], 0)
         # Prefix [4, 2, 0] preserved untouched; tail has [1, 3, 5, 6, 7]
-        self.assertEqual(ns["data_position"]["permutation"][:3], [4, 2, 0])
-        self.assertEqual(sorted(ns["data_position"]["permutation"][3:]), [1, 3, 5, 6, 7])
+        self.assertEqual(ns["DATASET"].position["permutation"][:3], [4, 2, 0])
+        self.assertEqual(sorted(ns["DATASET"].position["permutation"][3:]), [1, 3, 5, 6, 7])
 
         # HF becomes temporarily unreachable -> preserves cached 8 indices instead of fabricating 389!
         discovered["hf"] = None
         ns["_reconcile_chunk_indices"]()
-        self.assertEqual(ns["dataset_info"]["totalChunks"], 8)
-        self.assertEqual(ns["data_position"]["permutationPos"], 2)
-        self.assertEqual(ns["data_position"]["permutation"][:3], [4, 2, 0])
+        self.assertEqual(ns["DATASET"].info["totalChunks"], 8)
+        self.assertEqual(ns["DATASET"].position["permutationPos"], 2)
+        self.assertEqual(ns["DATASET"].position["permutation"][:3], [4, 2, 0])
 
     def test_local_chunks_dir_is_version_scoped_so_v16_chunks_never_override_v17_cache(self):
         import random
@@ -484,22 +483,21 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
                 "BASE_DIR": base_dir, "STATE_DIR": v17_state,
                 "FL_CONFIG": {"SHUFFLE_CHUNKS": False},
                 "DATASET_CONFIG": {"totalChunks": 0},
-                "dataset_info": {
+                "DATASET": DatasetState(info={
                     "validChunkIndices": list(range(20)), "totalChunks": 20, "initialized": True,
-                },
-                "data_position": {
+                }, position={
                     "epoch": 0, "permutation": list(range(20)), "permutationPos": 3,
                     "consumed_through_pos": 2, "currentChunkIdx": 3,
-                },
+                }),
                 "_discover_hf_chunk_indices": lambda: None,
                 "save_dataset_state": lambda: None,
             }
             _load(("_discover_local_chunk_indices", "_reconcile_chunk_indices"), ns_v17)
             self.assertIsNone(ns_v17["_discover_local_chunk_indices"]())
             ns_v17["_reconcile_chunk_indices"]()
-            self.assertEqual(ns_v17["dataset_info"]["validChunkIndices"], list(range(20)))
-            self.assertEqual(ns_v17["dataset_info"]["totalChunks"], 20)
-            self.assertEqual(ns_v17["data_position"]["permutationPos"], 3)
+            self.assertEqual(ns_v17["DATASET"].info["validChunkIndices"], list(range(20)))
+            self.assertEqual(ns_v17["DATASET"].info["totalChunks"], 20)
+            self.assertEqual(ns_v17["DATASET"].position["permutationPos"], 3)
 
             # If operator explicitly places v1.7 chunks under STATE_DIR/chunks, they ARE discovered
             v17_chunks = v17_state / "chunks"
@@ -725,8 +723,7 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
             "timezone": __import__("datetime").timezone,
             "Optional": Optional, "Tuple": Tuple, "List": List, "Dict": Dict,
             "shard_lock": lock,
-            "dataset_info": dataset_info,
-            "data_position": data_position,
+            "DATASET": DatasetState(info=dataset_info, position=data_position, current_shard={}),
             "DATASET_CONFIG": {"totalChunks": 0},
             "FL_CONFIG": {"SHUFFLE_CHUNKS": False},
             "MODEL_VERSION": "v1.7",
@@ -737,7 +734,6 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
             "round_state": {"current_round": 1},
             "client_hardware": {"u1": {"vram_gb": 24.0, "bs": 2, "deltanet_kernel": "fla"}},
             "db": {"tasks": {}},
-            "current_data_shard": {},
             "PUB": SimpleNamespace(event=lambda *a, **kw: None),
             "_discover_hf_chunk_indices": _fake_hf,
             "_discover_local_chunk_indices": _fake_local,
