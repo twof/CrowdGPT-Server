@@ -1,35 +1,26 @@
 """XPU clients send no compute cap; the server must infer one so bf16 XPU pools can form."""
 
-import ast
-import re
 import unittest
-from pathlib import Path
 
-from crowdgpt_server.pools.gpu import gpu_arch_class, gpu_card_class
-from server_source import SERVER_PY as SERVER
-TREE = ast.parse(SERVER.read_text(encoding="utf-8"))
-NAMES = ("_infer_compute_cap", "_infer_xpu_family", "_hw_signature", "_pools_compatible")
+from crowdgpt_server.pools.compat import Compatibility
+from crowdgpt_server.pools.gpu import infer_compute_cap, infer_xpu_family
 
 
-def _load(pool_bf16):
-    body = [n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name in NAMES]
-    ns = {"re": re, "POOL_BF16": pool_bf16, "client_hardware": {},
-          "gpu_arch_class": gpu_arch_class, "gpu_card_class": gpu_card_class}
-    exec(compile(ast.Module(body=body, type_ignores=[]), str(SERVER), "exec"), ns)
-    return ns
+def _compat(bf16):
+    return Compatibility({}, bf16=bf16, model_version="v1.6")
 
 
-def _xpu(ns, key, gpu):
-    ns["client_hardware"][key] = {
+def _xpu(compat, key, gpu):
+    compat.hardware[key] = {
         "backend": "XPU", "bs": 8, "autocast": "bf16", "optim": "adamw", "gpu": gpu,
-        "compute_cap": ns["_infer_compute_cap"](gpu, "XPU"),
+        "compute_cap": infer_compute_cap(gpu, "XPU"),
     }
-    return ns["_hw_signature"](key)
+    return compat.signature(key)
 
 
 class XpuPoolingTest(unittest.TestCase):
     def test_family_inference(self):
-        f = _load("arch")["_infer_xpu_family"]
+        f = infer_xpu_family
         self.assertEqual(f("Intel(R) Arc(TM) A770 Graphics"), "xe_hpg")
         self.assertEqual(f("Intel(R) Arc(TM) A370M Graphics"), "xe_hpg")
         self.assertEqual(f("Intel(R) Arc(TM) Pro A60 Graphics"), "xe_hpg")
@@ -42,27 +33,27 @@ class XpuPoolingTest(unittest.TestCase):
 
     def test_same_generation_xpus_share_bf16_pool(self):
         for mode in ("arch", "strict"):
-            ns = _load(mode)
-            a = _xpu(ns, "ip:a", "Intel(R) Arc(TM) A770 Graphics")
-            b = _xpu(ns, "ip:b", "Intel(R) Arc(TM) A770 Graphics")
-            self.assertTrue(ns["_pools_compatible"](b, a), mode)
+            compat = _compat(mode)
+            a = _xpu(compat, "ip:a", "Intel(R) Arc(TM) A770 Graphics")
+            b = _xpu(compat, "ip:b", "Intel(R) Arc(TM) A770 Graphics")
+            self.assertTrue(compat.compatible(b, a), mode)
 
     def test_directml_name_does_not_enter_matchmaking(self):
-        ns = _load("arch")
+        compat = _compat("arch")
         for gpu in ("AMD Radeon RX 7900 XTX", "NVIDIA GeForce RTX 4070"):
-            self.assertEqual(ns["_infer_compute_cap"](gpu, "DIRECTML"), "")
-        ns["client_hardware"]["ip:dml"] = {
+            self.assertEqual(infer_compute_cap(gpu, "DIRECTML"), "")
+        compat.hardware["ip:dml"] = {
             "backend": "DIRECTML", "bs": 8, "autocast": "fp32", "optim": "adamw",
             "gpu": "AMD Radeon RX 7900 XTX", "compute_cap": "",
         }
-        sig = ns["_hw_signature"]("ip:dml")
+        sig = compat.signature("ip:dml")
         self.assertEqual(sig[4:7], ("unknown", "unknown", ""))
 
     def test_different_generations_stay_apart_in_arch_mode(self):
-        ns = _load("arch")
-        a = _xpu(ns, "ip:a", "Intel(R) Arc(TM) A770 Graphics")
-        b = _xpu(ns, "ip:b", "Intel(R) Arc(TM) B580 Graphics")
-        self.assertFalse(ns["_pools_compatible"](b, a))
+        compat = _compat("arch")
+        a = _xpu(compat, "ip:a", "Intel(R) Arc(TM) A770 Graphics")
+        b = _xpu(compat, "ip:b", "Intel(R) Arc(TM) B580 Graphics")
+        self.assertFalse(compat.compatible(b, a))
 
 
 if __name__ == "__main__":

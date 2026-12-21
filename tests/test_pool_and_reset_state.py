@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from crowdgpt_server.model.norm import WeightNorm
 from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.model.stats import RunStats, no_lora, no_totals
+from crowdgpt_server.pools.compat import Compatibility
 from server_source import SERVER_PY as SERVER
 TREE = ast.parse(SERVER.read_text(encoding="utf-8"))
 
@@ -36,31 +37,29 @@ def _sig(engram):
 
 class EngramPoolTest(unittest.TestCase):
     def setUp(self):
-        self.ns = _load(("_pools_compatible", "_hw_signature"), {
-            "POOL_BF16": "off", "client_hardware": {},
-            "gpu_arch_class": lambda g: "ada", "gpu_card_class": lambda g: "4090",
-        })
+        self.hardware = {}
+        self.compat = Compatibility(self.hardware, bf16="off", model_version="v1.6")
 
     def test_engram_and_no_engram_clients_do_not_share_a_pool(self):
-        ok = self.ns["_pools_compatible"]
+        ok = self.compat.compatible
         self.assertTrue(ok(_sig(True), _sig(True)))
         self.assertTrue(ok(_sig(False), _sig(False)))
         self.assertFalse(ok(_sig(False), _sig(True)))
         self.assertFalse(ok(_sig(True), _sig(False)))
 
     def test_pools_saved_without_the_flag_count_as_engram_pools(self):
-        ok = self.ns["_pools_compatible"]
+        ok = self.compat.compatible
         old = _sig(True)[:7]
         self.assertTrue(ok(_sig(True), old))
         self.assertFalse(ok(_sig(False), old))
 
     def test_signature_carries_the_engram_header(self):
-        self.ns["client_hardware"].update({
+        self.hardware.update({
             "ip:a": {"backend": "cuda", "bs": 16, "gpu": "RTX 4090", "engram": False},
             "ip:b": {"backend": "cuda", "bs": 16, "gpu": "RTX 4090"},
         })
-        self.assertFalse(self.ns["_hw_signature"]("ip:a")[7])
-        self.assertTrue(self.ns["_hw_signature"]("ip:b")[7])
+        self.assertFalse(self.compat.signature("ip:a")[7])
+        self.assertTrue(self.compat.signature("ip:b")[7])
 
 
 class StarvedWaiterTest(unittest.TestCase):
@@ -70,7 +69,7 @@ class StarvedWaiterTest(unittest.TestCase):
             "time": time, "MATCHMAKING": {"STARVED_ADMIT_S": 10}, "FL_CONFIG": {"IP_TIMEOUT_S": 900},
             "_WAITERS": {"ip:w": {"since": self.now - 100, "hw": _sig(True)}},
             "active_clients": {},
-            "_pools_compatible": lambda a, b: True, "_pool_contains_same_actor": lambda p, k: False,
+            "COMPAT": SimpleNamespace(compatible=lambda a, b: True), "_pool_contains_same_actor": lambda p, k: False,
         })
         self.pool = {"clients": ["ip:a"], "hardware_sig": _sig(True)}
 

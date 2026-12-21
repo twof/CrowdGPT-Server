@@ -38,7 +38,7 @@ class HwSignatureTest(unittest.TestCase):
             "gpu": "NVIDIA GeForce RTX 4060 Ti", "autocast": "bf16", "optim": "any",
             "compute_cap": cc,
         }
-        return server._hw_signature("card")
+        return server.COMPAT.signature("card")
 
     def test_downscale_keeps_the_same_identity(self):
         self.assertEqual(self._sig(16, 16), self._sig(8, 16))

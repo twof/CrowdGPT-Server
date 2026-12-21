@@ -20,7 +20,7 @@ import torch
 from crowdgpt_server.model.norm import flat_norm
 from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.dataset.state import DatasetState
-from crowdgpt_server.pools.gpu import gpu_arch_class, gpu_card_class
+from crowdgpt_server.pools.compat import Compatibility, norm_opt
 from server_source import SERVER_PY as SERVER
 SOURCE = SERVER.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE)
@@ -168,15 +168,13 @@ class CrowdV17GateAndMatchmakingTests(unittest.TestCase):
             "Response": _FakeResponse,
             "Request": object,
             "MODEL_VERSION": model_version,
-            "POOL_BF16": "arch",
             "client_hardware": {},
             "get_client_key": lambda req: "user:test",
-            "gpu_arch_class": gpu_arch_class, "gpu_card_class": gpu_card_class,
         }
         _load((
             "_parse_client_model_versions", "_model_version_gate",
-            "_hw_signature", "_pools_compatible", "_pool_target_deltanet_kernel",
         ), ns)
+        ns["COMPAT"] = Compatibility(ns["client_hardware"], bf16="arch", model_version=model_version)
         return ns
 
     def test_v16_gate_is_dormant_and_hw_sig_is_9_tuple(self):
@@ -187,9 +185,9 @@ class CrowdV17GateAndMatchmakingTests(unittest.TestCase):
             "gpu": "RTX 4090", "compute_cap": "sm_89", "engram": True,
             "compiled": True, "deltanet_kernel": "fla",
         }
-        sig = ns["_hw_signature"]("user:a")
+        sig = ns["COMPAT"].signature("user:a")
         self.assertEqual(len(sig), 9)
-        self.assertIsNone(ns["_pool_target_deltanet_kernel"]({"clients": ["user:a"]}))
+        self.assertIsNone(ns["COMPAT"].target_deltanet_kernel({"clients": ["user:a"]}))
 
     def test_v17_gate_blocks_legacy_clients_with_426(self):
         ns = self._make_ns("v1.7")
@@ -216,27 +214,26 @@ class CrowdV17GateAndMatchmakingTests(unittest.TestCase):
         ns["client_hardware"]["user:fla2"] = {**base, "deltanet_kernel": "fla"}
         ns["client_hardware"]["user:torch1"] = {**base, "deltanet_kernel": "torch"}
 
-        sig_fla1 = ns["_hw_signature"]("user:fla1")
-        sig_fla2 = ns["_hw_signature"]("user:fla2")
-        sig_torch1 = ns["_hw_signature"]("user:torch1")
+        sig_fla1 = ns["COMPAT"].signature("user:fla1")
+        sig_fla2 = ns["COMPAT"].signature("user:fla2")
+        sig_torch1 = ns["COMPAT"].signature("user:torch1")
         self.assertEqual(len(sig_fla1), 10)
         self.assertEqual(sig_fla1[9], "fla")
         self.assertEqual(sig_torch1[9], "torch")
 
         # Strict matching keeps fla and torch in separate cohorts
-        self.assertTrue(ns["_pools_compatible"](sig_fla1, sig_fla2, allow_fallback=False))
-        self.assertFalse(ns["_pools_compatible"](sig_fla1, sig_torch1, allow_fallback=False))
+        self.assertTrue(ns["COMPAT"].compatible(sig_fla1, sig_fla2, allow_fallback=False))
+        self.assertFalse(ns["COMPAT"].compatible(sig_fla1, sig_torch1, allow_fallback=False))
         # Starvation fallback permits pairing and aligns both peers on deterministic 'torch'
-        self.assertTrue(ns["_pools_compatible"](sig_fla1, sig_torch1, allow_fallback=True))
+        self.assertTrue(ns["COMPAT"].compatible(sig_fla1, sig_torch1, allow_fallback=True))
 
-        self.assertEqual(ns["_pool_target_deltanet_kernel"]({"clients": ["user:fla1", "user:fla2"]}), "fla")
-        self.assertEqual(ns["_pool_target_deltanet_kernel"]({"clients": ["user:fla1", "user:torch1"]}), "torch")
-        self.assertEqual(ns["_pool_target_deltanet_kernel"]({"clients": ["user:torch1"]}), "torch")
+        self.assertEqual(ns["COMPAT"].target_deltanet_kernel({"clients": ["user:fla1", "user:fla2"]}), "fla")
+        self.assertEqual(ns["COMPAT"].target_deltanet_kernel({"clients": ["user:fla1", "user:torch1"]}), "torch")
+        self.assertEqual(ns["COMPAT"].target_deltanet_kernel({"clients": ["user:torch1"]}), "torch")
 
     def test_v17_fp32_forces_torch_deltanet_even_when_all_clients_support_fla(self):
         ns = self._make_ns("v1.7")
         ns["CROSS_CHECK"] = {"TARGET_AUTOCAST": "any"}
-        _load(("_compute_cap_for", "_pool_ccs", "_pool_archs", "_pool_cards", "_pool_target_autocast"), ns)
         ns["client_hardware"]["user:3090"] = {
             "backend": "CUDA", "bs": 2, "autocast": "bf16", "optim": "adamw8bit",
             "gpu": "RTX 3090", "compute_cap": "sm_86", "engram": True, "compiled": True,
@@ -252,21 +249,21 @@ class CrowdV17GateAndMatchmakingTests(unittest.TestCase):
         # Mixed GPU compute capabilities (sm_86 + sm_89): autocast drops to fp32 -> MUST force 'torch'
         mixed_pool = {
             "clients": ["user:3090", "user:4090"],
-            "hardware_sig": ns["_hw_signature"]("user:3090"),
+            "hardware_sig": ns["COMPAT"].signature("user:3090"),
         }
-        self.assertEqual(ns["_pool_target_autocast"](mixed_pool), "fp32")
-        self.assertEqual(ns["_pool_target_deltanet_kernel"](mixed_pool), "torch")
-        self.assertEqual(ns["_pool_target_deltanet_kernel"](mixed_pool, "fp32"), "torch")
+        self.assertEqual(ns["COMPAT"].target_autocast(mixed_pool), "fp32")
+        self.assertEqual(ns["COMPAT"].target_deltanet_kernel(mixed_pool), "torch")
+        self.assertEqual(ns["COMPAT"].target_deltanet_kernel(mixed_pool, "fp32"), "torch")
 
         # Homogeneous bf16 + fla peers stay on 'fla', unless explicitly forced to fp32
         homo_pool = {
             "clients": ["user:4090", "user:4090_b"],
-            "hardware_sig": ns["_hw_signature"]("user:4090"),
+            "hardware_sig": ns["COMPAT"].signature("user:4090"),
         }
-        self.assertEqual(ns["_pool_target_autocast"](homo_pool), "bf16")
-        self.assertEqual(ns["_pool_target_deltanet_kernel"](homo_pool, "bf16"), "fla")
-        self.assertEqual(ns["_pool_target_deltanet_kernel"](homo_pool, "fp32"), "torch")
-        self.assertEqual(ns["_pool_target_deltanet_kernel"]({**homo_pool, "target_autocast": "fp32"}), "torch")
+        self.assertEqual(ns["COMPAT"].target_autocast(homo_pool), "bf16")
+        self.assertEqual(ns["COMPAT"].target_deltanet_kernel(homo_pool, "bf16"), "fla")
+        self.assertEqual(ns["COMPAT"].target_deltanet_kernel(homo_pool, "fp32"), "torch")
+        self.assertEqual(ns["COMPAT"].target_deltanet_kernel({**homo_pool, "target_autocast": "fp32"}), "torch")
 
 
 class CrowdV17Engram512PipelineTests(unittest.TestCase):
@@ -589,7 +586,8 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
                     "active_clients": {}, "client_hardware": {}, "task_tickets": {},
                     "db": {"tasks": {}}, "round_state": {},
                 }
-                _load(("_restore_orchestrator_state", "_pool_target_deltanet_kernel"), restore_ns)
+                _load(("_restore_orchestrator_state",), restore_ns)
+                restore_ns["COMPAT"] = Compatibility(restore_ns["client_hardware"], bf16="arch", model_version="v1.7")
                 self.assertTrue(restore_ns["_restore_orchestrator_state"]())
 
                 p = restore_ns["pools"]["p_fla"]
@@ -599,8 +597,8 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
                 # Even for a restored forming pool before member 1 re-polls, hardware_sig[9] keeps 'fla'
                 forming_pool = {"clients": ["user:a", "user:b"], "hardware_sig": sig10}
                 restore_ns["client_hardware"]["user:b"] = {"deltanet_kernel": "fla"}
-                self.assertEqual(restore_ns["_pool_target_deltanet_kernel"](forming_pool, "bf16"), "fla")
-                self.assertEqual(restore_ns["_pool_target_deltanet_kernel"](forming_pool, "fp32"), "torch")
+                self.assertEqual(restore_ns["COMPAT"].target_deltanet_kernel(forming_pool, "bf16"), "fla")
+                self.assertEqual(restore_ns["COMPAT"].target_deltanet_kernel(forming_pool, "fp32"), "torch")
             finally:
                 store.close()
 
@@ -729,7 +727,6 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
             "DATASET_CONFIG": {"totalChunks": 0},
             "FL_CONFIG": {"SHUFFLE_CHUNKS": False},
             "MODEL_VERSION": "v1.7",
-            "POOL_BF16": "strict",
             "MODEL_CONFIG": {"maxSeqLen": 4096},
             "CROSS_CHECK": {"TARGET_LOCAL_STEPS": 100, "TARGET_BATCH_SIZE": 2, "TARGET_ACCUM_STEPS": 8},
             "MATCHMAKING": {"POOL_COMPLETE_S": 3600},
@@ -743,11 +740,10 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
             "_ensure_permutation": lambda: data_position.update({"permutation": [0, 1], "currentChunkIdx": 0}),
             "_advance_chunk_pointer": lambda: None,
             "_cohort_seed": lambda pid: 42,
-            "_pool_target_autocast": lambda pool: "bf16",
-            "_pool_target_optimizer": lambda pool: "adamw8bit",
+            "COMPAT": SimpleNamespace(target_autocast=lambda pool: "bf16", target_optimizer=lambda pool: "adamw8bit",
+                                      target_deltanet_kernel=lambda pool, ac=None: "fla"),
             "_pool_target_warmup_steps": lambda pool: 0,
             "_pool_target_lr": lambda pool: 3e-4,
-            "_pool_target_deltanet_kernel": lambda pool, ac=None: "fla",
             "_throughput_step_cap": lambda pid, clients, steps, precision=None: (steps, 4000.0, False, ""),
             "_round_step_cap": lambda pid, clients, steps, precision=None: (steps, ""),
             "_round_time_left_s": lambda: 3600.0,
@@ -841,7 +837,6 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
             "time": time, "log": log,
             "Optional": Optional, "Tuple": Tuple, "List": List, "Dict": Dict,
             "MODEL_VERSION": "v1.7",
-            "POOL_BF16": "strict",
             "MODEL_CONFIG": {"maxSeqLen": 4096},
             "CROSS_CHECK": {"TARGET_BATCH_SIZE": 2},
             "MATCHMAKING": {"RESCUE_DL_MARGIN_S": 300},
@@ -858,12 +853,12 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
             "POOL_TIMES": SimpleNamespace(ended=lambda *a, **kw: None),
             "_persist_pool_removed": lambda *a, **kw: None,
             "_after_member_left": lambda pool, why, now: False,
-            "_client_opt_caps": lambda ck: (True, True),
-            "_norm_opt": lambda s: s,
+            "COMPAT": Compatibility(client_hardware, bf16="strict", model_version="v1.7"),
+            "norm_opt": norm_opt,
             "_pool_contains_same_actor": lambda pool, ck: False,
             "_measured_tok_s": lambda hw, ac=None: 4000.0,
         }
-        _load(("_pools_compatible", "_release_task", "_rescue_seat_fits"), ns)
+        _load(("_release_task", "_rescue_seat_fits"), ns)
 
         # 1. user:a releases the incompatible fla task after CohortKernelAbort
         status, to_complete = ns["_release_task"]("round_1_p_fla", "user:a", time.time())

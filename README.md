@@ -95,7 +95,7 @@ The open round, its training pools and the pools waiting to be applied are kept 
 | `src/crowdgpt_server/admin/` | `dependencies.py` (`require_admin`, the guard on every admin route), `moderation.py` (ban and unban routes), `accounts.py` (stats, flags, power users, reset links), `geo.py` (country checks), `rounds.py` (end the round, force a client update), `pools.py` (connected clients, dissolve a pool) |
 | `src/crowdgpt_server/dependencies.py` | `Depends` providers for services several routers share (orchestrator, node registry, public log) |
 | `src/crowdgpt_server/model/` | `state.py` (`ModelState`: the live weights and the step they are at), `publication.py` (what is on Hugging Face), `stats.py` (run totals), `encoding.py` (bf16/fp16/fp8 streams), `norm.py` (norm of the weights), `router.py` (checkpoint downloads) |
-| `src/crowdgpt_server/pools/` | `state.py` (`PoolState`: the live pools and who is in them), `gpu.py` (card classes from a GPU name), `lag.py` (how stale applied deltas are), `times.py` (waits, deliveries and how pools end) |
+| `src/crowdgpt_server/pools/` | `state.py` (`PoolState`: the live pools and who is in them), `gpu.py` (card classes from a GPU name), `compat.py` (who may share a pool, and what it trains with), `lag.py` (how stale applied deltas are), `times.py` (waits, deliveries and how pools end) |
 | `src/crowdgpt_server/status/` | `/health`, `/api/stats` and `/api/model_info` |
 | `src/crowdgpt_server/uploads/` | `objects.py` (`PUT /fl/object`, when there is no external object storage) |
 | `src/crowdgpt_server/dataset/` | `DatasetState`: which chunks exist, and where training is in them |

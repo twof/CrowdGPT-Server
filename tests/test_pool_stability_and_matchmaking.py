@@ -15,7 +15,7 @@ from crowdgpt_server import pool_policy as POOL_POLICY
 
 from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.model.publication import PublicationState
-from crowdgpt_server.pools.gpu import gpu_arch_class, gpu_card_class
+from crowdgpt_server.pools.compat import Compatibility, autocast_rank
 from server_source import SERVER_PY as SERVER
 SOURCE = SERVER.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE)
@@ -154,7 +154,7 @@ class SafeMatchmakingFallbackTests(unittest.TestCase):
         activated = []
         ns = {
             "Optional": Optional, "Dict": Dict, "time": time, "secrets": secrets, "log": log,
-            "POOL_BF16": pool_bf16,
+            "autocast_rank": autocast_rank,
             "POOL_POLICY": POOL_POLICY,
             "ORCH": None,
             "pool_lock": threading.Lock(),
@@ -177,14 +177,10 @@ class SafeMatchmakingFallbackTests(unittest.TestCase):
             "_persist_pool_removed": lambda pid: None,
             "_starved_peer_waiting": lambda p: False,
             "_activated": activated,
-            "gpu_arch_class": gpu_arch_class, "gpu_card_class": gpu_card_class,
         }
+        ns["COMPAT"] = Compatibility(ns["client_hardware"], bf16=pool_bf16, model_version="v1.6")
         _load((
-            "_compute_cap_for",
-            "_pool_ccs", "_pool_archs", "_pool_cards",
-            "_client_opt_caps", "_norm_opt", "_pool_target_optimizer",
-            "_hw_signature", "_pools_compatible", "_autocast_rank",
-            "_pool_target_autocast", "_mark_waiting", "_clear_waiting", "_waited_s",
+            "_mark_waiting", "_clear_waiting", "_waited_s",
             "_matchmake",
         ), ns)
 
@@ -199,8 +195,8 @@ class SafeMatchmakingFallbackTests(unittest.TestCase):
 
         def activate(pool):
             pool["status"] = "training"
-            pool["target_autocast"] = ns["_pool_target_autocast"](pool)
-            pool["target_optimizer"] = ns["_pool_target_optimizer"](pool)
+            pool["target_autocast"] = ns["COMPAT"].target_autocast(pool)
+            pool["target_optimizer"] = ns["COMPAT"].target_optimizer(pool)
             pool["task_id"] = f"t_{pool['pool_id']}"
             ns["db"]["tasks"][pool["task_id"]] = {"round": 1}
             activated.append(pool)
@@ -289,19 +285,19 @@ class SafeMatchmakingFallbackTests(unittest.TestCase):
         now = time.time()
         p_3090 = {
             "pool_id": "p_3090", "clients": ["user:old3090"],
-            "hardware_sig": ns["_hw_signature"]("user:old3090"),
+            "hardware_sig": ns["COMPAT"].signature("user:old3090"),
             "status": "forming", "created_at": now - 500, "last_activity": now,
             "round": 1, "deltas": {},
         }
         p_old4090 = {
             "pool_id": "p_old4090", "clients": ["user:old4090"],
-            "hardware_sig": ns["_hw_signature"]("user:old4090"),
+            "hardware_sig": ns["COMPAT"].signature("user:old4090"),
             "status": "forming", "created_at": now - 200, "last_activity": now,
             "round": 1, "deltas": {},
         }
         p_new4090 = {
             "pool_id": "p_new4090", "clients": ["user:new4090"],
-            "hardware_sig": ns["_hw_signature"]("user:new4090"),
+            "hardware_sig": ns["COMPAT"].signature("user:new4090"),
             "status": "forming", "created_at": now - 10, "last_activity": now,
             "round": 1, "deltas": {},
         }
@@ -316,7 +312,7 @@ class SafeMatchmakingFallbackTests(unittest.TestCase):
 
     def test_cross_backend_and_engram_mismatch_never_fallback(self):
         ns = self._make_mm_ns(pool_bf16="arch", fallback_wait_s=10)
-        ok = ns["_pools_compatible"]
+        ok = ns["COMPAT"].compatible
         cuda_engram = ("CUDA", 2, "bf16", "adamw8bit", "ada", "4090", "sm_89", True)
         rocm_engram = ("ROCM", 2, "bf16", "adamw_fp32", "rocm", "rocm", "gfx", True)
         cuda_noeng  = ("CUDA", 2, "bf16", "adamw8bit", "ada", "4090", "sm_89", False)

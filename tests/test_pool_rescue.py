@@ -14,7 +14,7 @@ from typing import Optional, Tuple
 from crowdgpt_server.auth.dependencies import user_id_from_key
 from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.dataset.state import DatasetState
-from crowdgpt_server.pools.gpu import gpu_arch_class, gpu_card_class
+from crowdgpt_server.pools.compat import Compatibility, norm_opt
 from server_source import SERVER_PY as SERVER
 SOURCE = SERVER.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE)
@@ -55,7 +55,7 @@ def _ns(**over):
         "_round_time_left_s": lambda: 7200.0,
         "PUB": _Pub(),
         "_persist_pool_weight_step": lambda pool: None,
-        "gpu_arch_class": gpu_arch_class, "gpu_card_class": gpu_card_class,
+        "norm_opt": norm_opt,
     }
     ns.update(over)
     return ns
@@ -181,9 +181,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_pool_stability_and_matchmaking as _mm_tests  # noqa: E402
 
 A, B, C = "user:aaa:dev:x", "user:bbb:dev:y", "user:ccc:dev:y"
-TAKE = ("_measured_tok_s", "_rescue_seat_fits", "_take_rescue_seat", "_pools_compatible", "_norm_opt",
-        "_client_opt_caps", "_pool_contains_same_actor", "_client_ip_for",
-        "_hw_signature")
+TAKE = ("_measured_tok_s", "_rescue_seat_fits", "_take_rescue_seat", "_pool_contains_same_actor", "_client_ip_for")
 
 
 def _hw(ip, backend="CUDA", tok_s=800.0, can_8bit=True, optim="adamw8bit"):
@@ -198,10 +196,11 @@ class TakeSeatTests(unittest.TestCase):
         ns = _ns(pools={}, client_pool_map={}, client_hardware={},
                  round_state={"current_round": 7}, CROSS_CHECK={"TARGET_BATCH_SIZE": 2},
                  user_id_from_key=user_id_from_key,
-                 MODEL_CONFIG={"maxSeqLen": 2048}, POOL_BF16="arch", ORCH=None,
+                 MODEL_CONFIG={"maxSeqLen": 2048}, ORCH=None,
                  LEGACY_CLIENT_LR=1e-4,
                  _persist_pool_join=lambda p, c: None, _persist_pool_removed=lambda pid: None,
                  _clear_waiting=lambda c: None)
+        ns["COMPAT"] = Compatibility(ns["client_hardware"], bf16="arch", model_version="v1.6")
         self.ns = _load(TAKE, ns)
         ns["client_hardware"][A] = _hw("1.1.1.1")
         ns["client_hardware"][C] = _hw("3.3.3.3")
@@ -211,7 +210,7 @@ class TakeSeatTests(unittest.TestCase):
 
     def _seat_pool(self, pid, opened_at, deadline_in=3600):
         return {"pool_id": pid, "status": "training", "round": 7, "base_step": 100,
-                "hardware_sig": self.ns["_hw_signature"](A), "target_autocast": "fp32",
+                "hardware_sig": self.ns["COMPAT"].signature(A), "target_autocast": "fp32",
                 "target_optimizer": "adamw8bit", "target_steps": 232, "clients": [A],
                 "deltas": {A: "pa"}, "left": [B],
                 "rescue": {"reason": "silent", "opened_at": opened_at,
@@ -219,7 +218,7 @@ class TakeSeatTests(unittest.TestCase):
                            "taken_at": None}}
 
     def _take(self, key=C, existing_solo=None):
-        sig = self.ns["_hw_signature"](key)
+        sig = self.ns["COMPAT"].signature(key)
         return self.ns["_take_rescue_seat"](key, sig, existing_solo)
 
     def test_takes_open_seat(self):
@@ -276,7 +275,7 @@ class TakeSeatTests(unittest.TestCase):
         # bf16 seat: bf16=5000 fits even though legacy tok_s / fp32=800 would not.
         for k in (A, C):
             self.ns["client_hardware"][k].update(autocast="bf16", gpu="RTX 4080", compute_cap="sm_89")
-        self.p1["hardware_sig"] = self.ns["_hw_signature"](A)
+        self.p1["hardware_sig"] = self.ns["COMPAT"].signature(A)
         self.p1["target_autocast"] = "bf16"
         self.ns["client_hardware"][C].update(tok_s=800.0, tok_s_bf16=5000.0, tok_s_fp32=800.0)
         self.assertIs(self._take(), self.p1)
@@ -344,7 +343,7 @@ class MatchmakeHookTests(unittest.TestCase):
             "test_cross_gen_bf16_waits_then_falls_back_to_fp32")._make_mm_ns()
         ns["round_state"]["current_round"] = 7
         if with_helper:
-            ns.update(PUB=_Pub(), CROSS_CHECK={"TARGET_BATCH_SIZE": 2},
+            ns.update(PUB=_Pub(), norm_opt=norm_opt, CROSS_CHECK={"TARGET_BATCH_SIZE": 2},
                       MODEL_CONFIG={"maxSeqLen": 2048}, math=math, MODEL=ModelState(step=100),
                       CROWDGPT_MAX_STALE_STEPS=64, LEGACY_CLIENT_LR=1e-4)
             ns["MATCHMAKING"].update(RESCUE_ENABLED=True, RESCUE_DL_MARGIN_S=300)
@@ -354,7 +353,7 @@ class MatchmakeHookTests(unittest.TestCase):
         ns["client_hardware"][C] = _hw("3.3.3.3")
         ns["pools"]["p1"] = {
             "pool_id": "p1", "status": "training", "round": 7, "base_step": 100,
-            "hardware_sig": ns["_hw_signature"](A), "target_autocast": "fp32",
+            "hardware_sig": ns["COMPAT"].signature(A), "target_autocast": "fp32",
             "target_optimizer": "adamw8bit", "target_steps": 232, "clients": [A],
             "deltas": {A: "pa"}, "task_id": "t_p1",
             "rescue": {"reason": "silent", "opened_at": now - 60, "deadline": now + 3600,
