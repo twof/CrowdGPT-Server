@@ -15,9 +15,15 @@ import numpy as np
 import torch
 
 from crowdgpt_server import krum_stream as K  # noqa: E402
-from crowdgpt_server import server  # noqa: E402
+from crowdgpt_server.crosschecks import geometric
+from crowdgpt_server.crosschecks.geometric import GeometricCheck
 
 N = 4096
+
+
+def _geometric_check(ram_bytes):
+    return GeometricCheck(tasks={}, hardware={}, stream_steps={}, limits={"KRUM_RAM_BYTES": ram_bytes},
+                          cross_check={"DISTANCE_THRESHOLD_RATIO": 5.0}, max_norm_ratio=4.0, min_cos=0.5)
 
 
 class CrossCheckAlwaysComparesTest(unittest.TestCase):
@@ -40,8 +46,7 @@ class CrossCheckAlwaysComparesTest(unittest.TestCase):
         return path
 
     def _check(self, *paths, entries_that_fit):
-        with patch.dict(server.HARDEN, {"KRUM_RAM_BYTES": entries_that_fit * 12}):
-            return server._legacy_cross_check_cohort(list(paths), N)
+        return _geometric_check(entries_that_fit * 12).check(list(paths), N)
 
     def test_a_pair_too_big_for_the_budget_is_not_merged_unchecked(self):
         honest = self._delta("a", self.update, 0.0625)
@@ -70,8 +75,8 @@ class CrossCheckAlwaysComparesTest(unittest.TestCase):
         for size in (2, 3):
             paths = [self._delta(f"d{i}", self.update, 0.0625) for i in range(size)]
             with self.subTest(size=size), \
-                    patch.object(server, "streaming_pairwise_sq_l2", side_effect=OSError("disk")):
-                kept, weights, flagged, discarded = server._legacy_cross_check_cohort(paths, N)
+                    patch.object(geometric, "streaming_pairwise_sq_l2", side_effect=OSError("disk")):
+                kept, weights, flagged, discarded = _geometric_check(1 << 20).check(paths, N)
             self.assertEqual((kept, weights, flagged), ([], [], []))
             self.assertEqual(discarded, paths)
 

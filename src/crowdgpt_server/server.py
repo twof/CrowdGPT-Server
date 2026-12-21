@@ -175,7 +175,7 @@ def read_exact(file_obj, num_bytes):
     return bytes(data)
 
 from crowdgpt_server.krum_stream import (plan_round, stream_add_base_delta, stream_add_base_delta_pair,
-                          read_engram_tail, open_delta, streaming_pairwise_sq_l2,
+                          read_engram_tail, open_delta,
                           _parse_sparse as _parse_sparse_block)
 try:
     from crowdgpt_server.krum_stream import open_base_delta_band_reader as _open_base_delta_band_reader
@@ -186,9 +186,7 @@ from crowdgpt_server.anchor_step import (anchor_state as _anchor_state, resolve_
 from crowdgpt_server.outer_step import nesterov_update as _outer_nesterov_update, resolve_momentum as _resolve_outer_momentum, \
     streaming_scales as _outer_scales, buffer_bytes as _outer_buffer_bytes
 from crowdgpt_server import pool_policy as POOL_POLICY
-from crowdgpt_server.solo_check import (DEFAULT_FLOOR, accept_unmeasured, check_round_modules,
-                        check_round_paradigms, gate_state, select_by_objective,
-                        summarise, verdict_by_replay)
+from crowdgpt_server.solo_check import check_round_modules, check_round_paradigms
 from crowdgpt_server.public_log import PUB, PublicLog   # public event log + loss history
 from crowdgpt_server import bans
 from crowdgpt_server.bans import byzantine_flag_counts, expire as expire_bans
@@ -199,6 +197,8 @@ from crowdgpt_server.admin.dependencies import Coordinator, require_admin
 from crowdgpt_server.auth import router as auth_router
 from crowdgpt_server.auth.dependencies import banned_reason, get_client_key, remember_signing_key, user_id_from_key
 from crowdgpt_server.public_records import router as records_router
+from crowdgpt_server.crosschecks.gate import CrossCheckGate
+from crowdgpt_server.crosschecks.geometric import GeometricCheck
 from crowdgpt_server.dataset.chunks import ChunkSchedule, find_hf_chunks, find_local_chunks
 from crowdgpt_server.dataset.state import DatasetState
 from crowdgpt_server.deltas.files import any_sparse, delta_opt_steps, pool_delta_stats, pool_token_count, read_metadata, stored_norm
@@ -3304,7 +3304,7 @@ def _run_pool_cross_check(pool: dict) -> Optional[list]:
     decls = [_SOLO_DECL[k] for k, _ in client_paths if k in _SOLO_DECL]
     if decls:
         modules = check_round_modules(decls)
-        _LAST_OBJECTIVE_CHECK["modules"] = modules
+        GATE.last["modules"] = modules
         if modules["problems"]:
             log.warning("🧩 Pool %s: SOLO module declarations inconsistent — %s",
                         pool_id, "; ".join(modules["problems"]))
@@ -3314,7 +3314,7 @@ def _run_pool_cross_check(pool: dict) -> Optional[list]:
     pdecls = [_PARADIGM_DECL[k] for k, _ in client_paths if k in _PARADIGM_DECL]
     if pdecls:
         paradigms = check_round_paradigms(pdecls)
-        _LAST_OBJECTIVE_CHECK["paradigms"] = paradigms
+        GATE.last["paradigms"] = paradigms
         if paradigms["problems"]:
             log.warning("🧠 Pool %s: training declarations inconsistent — %s",
                         pool_id, "; ".join(paradigms["problems"]))
@@ -3338,7 +3338,7 @@ def _run_pool_cross_check(pool: dict) -> Optional[list]:
                 try: os.remove(p)
                 except Exception: pass
             return None
-        kept, weights, flagged, discarded = _cross_check_cohort(paths, MODEL_SIZE)
+        kept, weights, flagged, discarded = GATE.check(paths, MODEL_SIZE)
 
     for fp in flagged:
         _flag_byzantine_from_delta(fp, f"cross-check outlier in pool {pool_id}")
@@ -5586,9 +5586,6 @@ def process_compressed_payload(compressed_path: str, client_ip: str, client_key:
             try: os.unlink(temp_decompressed)
             except Exception: pass
 
-# ============ CROSS-CHECK COHORT ============
-_REPLAY = {"evaluate": None, "base_loss": None, "margin": None,
-           "base_windows": None, "bf16_band": 0.0}
 # DiLoCo's carried gradient: momentum * (grad_t - grad_{t-1}) needs grad_{t-1},
 # and the server never materialises a mean, so it keeps sum(eff * delta) here.
 _OUTER = {"grad": None, "momentum": None, "rounds": 0}
@@ -6221,7 +6218,6 @@ def _outer_grad_buffer():
     _OUTER["grad"] = g
     _OUTER["wte_zeroed"] = bool(need_zero)
     return g
-_LAST_OBJECTIVE_CHECK = {}
 # SOLO module declarations per client, so a round can be checked as a whole
 # ("every module covered exactly once, one shared split"). Advisory only: a delta
 # is a single flat vector, so the server cannot prove which module a peer trained.
@@ -6233,280 +6229,10 @@ _SOLO_DECL = {}
 # and the round record carries the caveat so nobody reads agreement as assurance.
 _PARADIGM_DECL = {}
 
-
-def _cross_check_mode() -> str:
-    return (os.environ.get("CROWDGPT_CROSS_CHECK", "objective") or "objective").strip().lower()
-
-
-def _cross_check_path() -> str:
-    """The gate ``_cross_check_cohort`` runs for the next pool: "legacy" or "objective"."""
-    if _cross_check_mode() == "legacy":
-        return "legacy"
-    if _REPLAY.get("evaluate") is None and CROWDGPT_GATE_FALLBACK == "legacy":
-        return "legacy"
-    return "objective"
-
-
-def objective_gate_state() -> dict:
-    """What the objective gate can prove right now (see ``solo_check.gate_state``), plus
-    ``crossCheck``: the gate the next pool actually goes through."""
-    path = _cross_check_path()
-    state = gate_state(evaluate=_REPLAY.get("evaluate"),
-                       base_windows=_REPLAY.get("base_windows"),
-                       bf16_band=_REPLAY.get("bf16_band", 0.0),
-                       fallback="legacy" if path == "legacy" else "accept")
-    state["crossCheck"] = path
-    return state
-
-
-def _announce_gate() -> dict:
-    """Log the gate's capability loudly enough that it cannot be missed.
-
-    A gate with no evaluator accepts every delta, so a misconfigured production
-    server looks exactly like a healthy one from the outside — the round fills
-    with "accepted" and nobody learns that nothing was measured. This runs at
-    configuration time and again every round.
-    """
-    state = objective_gate_state()
-    level = state["level"]
-    if level == "unmeasured" and state.get("fallback") == "legacy":
-        log.warning(f"⚠️ OBJECTIVE GATE UNMEASURED — {state['warning']}")
-    elif level == "unmeasured":
-        log.error("🚨 OBJECTIVE GATE UNMEASURED — no replay evaluator is registered, so "
-                  "every delta in every round is ACCEPTED without being measured. "
-                  "Call set_replay_evaluator(evaluate, base_windows=[...], bf16_band=...) "
-                  "before running a production round.")
-    elif level == "degraded":
-        log.warning(f"⚠️ OBJECTIVE GATE DEGRADED — {state['warning']}")
-    else:
-        log.info(f"✅ Objective gate: paired on {state['windows']} windows, "
-                 f"bf16 band {state['bf16Band']:.2e}")
-    try:
-        PUB.event("objective_gate", level=level, windows=state["windows"],
-                  measured=state["measured"], paired=state["paired"],
-                  bf16Band=state["bf16Band"])
-    except Exception:
-        pass
-    return state
-
-
-def set_replay_evaluator(evaluate=None, *, base_loss=None, margin=None,
-                         base_windows=None, bf16_band=0.0):
-    """Register the held-out replay used to accept or reject a round's deltas.
-
-    ``evaluate(path)`` applies that delta to the base weights and returns the
-    held-out loss; if it returns a **sequence of per-window losses** and
-    ``base_windows`` holds the same number of base-weight losses, the gate judges
-    with the paired rule (``solo_check.judge_paired``). That is the fix for the
-    false positives the author reported from v1: a fixed 1e-4 floor has no
-    notion of window noise (measured 3-sigma is exactly 1e-4 at one window,
-    2.1e-3 at four, 3.9e-3 at eight), so honest peers were rejected for
-    variation that is indistinguishable from a regression.
-
-    ``bf16_band`` is the measured cost of shipping the delta as bf16
-    (``solo_check.bf16_band_from_replay``); it widens the margin instead of
-    silently deciding the verdict. Left unset, the gate still accepts what it
-    cannot measure (``accept_unmeasured``) — a server that cannot replay must not
-    reject, which is what made the old distance gate invent false positives.
-    """
-    _REPLAY["evaluate"] = evaluate
-    _REPLAY["base_loss"] = base_loss
-    _REPLAY["margin"] = margin
-    _REPLAY["base_windows"] = list(base_windows) if base_windows else None
-    _REPLAY["bf16_band"] = float(bf16_band)
-    _announce_gate()
-
-
-def objective_check_summary() -> dict:
-    """The last round's per-delta verdicts, advisory for the round record."""
-    return dict(_LAST_OBJECTIVE_CHECK)
-
-
-def _objective_cross_check_cohort(paths: List[str], model_size: int):
-    """Accept deltas unless they measurably raise held-out loss.
-
-    The decision lives in ``solo_check.select_by_objective`` so it can be tested
-    without importing this module (which binds a port). The old Krum gate judged
-    the *geometry* of stochastic deltas, which differs between honest clients
-    that trained on different shards or for different token counts; at n=2 it
-    discarded both of them on a 10% disagreement. Accepting on the objective
-    means the only way to be rejected is to be measured as harmful, and a server
-    with no replay evaluator accepts what it cannot measure.
-    """
-    global _LAST_OBJECTIVE_CHECK
-    if not paths:
-        _LAST_OBJECTIVE_CHECK = {}
-        return [], [], [], []
-    evaluate = _REPLAY["evaluate"]; base_loss = _REPLAY["base_loss"]
-    margin = _REPLAY["margin"] if _REPLAY["margin"] is not None else DEFAULT_FLOOR
-    kept, weights, rejected, unreadable, verdicts = select_by_objective(
-        paths, open_delta=open_delta, model_size=model_size,
-        evaluate=evaluate, base_loss=base_loss, margin=margin,
-        base_windows=_REPLAY.get("base_windows"),
-        bf16_band=_REPLAY.get("bf16_band", 0.0))
-    summary = summarise(verdicts)
-    summary["gate"] = _announce_gate()
-    _LAST_OBJECTIVE_CHECK = summary
-    if summary["gate"]["level"] == "unmeasured" and summary["accepted"]:
-        log.error(f"🚨 {summary['accepted']} delta(s) ACCEPTED WITHOUT MEASUREMENT this round "
-                  f"(gate level '{summary['gate']['level']}'). Any peer can submit any delta.")
-    for p in unreadable:
-        log.error(f"Cannot open delta {p}")
-    if rejected:
-        log.warning(f"⚠️ Cross-check: {len(rejected)} delta(s) rejected on a measured "
-                    f"held-out regression (max {summary['max_regression']}, margin {margin})")
-    if kept:
-        if evaluate is None:
-            # "PASSED" used to be printed here even though nothing was measured, which made a
-            # no-op gate look exactly like a healthy one in the operator's log. Say what happened.
-            log.warning(f"⚠️ Cross-check: {summary['accepted']}/{summary['submissions']} kept — "
-                        f"UNVERIFIED, no replay evaluator is wired, nothing was measured "
-                        f"(CROWDGPT_GATE_FALLBACK={CROWDGPT_GATE_FALLBACK})")
-        else:
-            log.info(f"✅ Cross-check: {summary['accepted']}/{summary['submissions']} accepted by replay"
-                     f", margin {margin}")
-    return kept, weights, rejected, unreadable
-
-
-def _cross_check_cohort(paths: List[str], model_size: int):
-    """Dispatch: objective acceptance, the legacy geometry gate, or the configured fallback.
-
-    ``CROWDGPT_GATE_FALLBACK`` decides what an *unmeasured* round does. "accept" keeps the
-    historical behaviour (every delta in, nothing rejected) and only renames the log line;
-    "legacy" runs the geometric Krum-style gate instead, which rejects no-op / colluding
-    deltas without needing a model. It is a module constant, not an env var: this deployment
-    has no shell, so the file is the configuration.
-    """
-    if _cross_check_path() == "legacy":
-        if _cross_check_mode() != "legacy":
-            log.info("🔍 Objective gate has no evaluator → using the geometric gate for this pool")
-        return _legacy_cross_check_cohort(paths, model_size)
-    return _objective_cross_check_cohort(paths, model_size)
-
-
-def _legacy_cross_check_cohort(paths: List[str], model_size: int):
-    n = len(paths)
-    if n == 0: return [], [], [], []
-    if n == 1: return paths, [1.0], [], []
-    dfs = []
-    unreadable = []
-    for p in paths:
-        try: dfs.append(open_delta(p, model_size))
-        except Exception as e: log.error(f"Cannot open delta {p}: {e}"); unreadable.append(p)
-    if len(dfs) < 2:
-        if len(dfs) == 1:
-            log.warning(f"📥 Cross-check: only 1 readable delta — keeping it, discarding {len(unreadable)}")
-            return [dfs[0].path], [1.0], [], unreadable
-        return [], [], [], paths
-    if len(dfs) == 2:
-        toks = [max(1, d.tokens) for d in dfs]
-        total = sum(toks)
-        weights = [t/total for t in toks]
-        log.info(f"📥 Cross-check: 2 deltas (no 3-way possible, no trust)")
-        md0 = read_metadata(dfs[0].path) or {}
-        md1 = read_metadata(dfs[1].path) or {}
-        sc0 = str(md0.get("deltaSchema") or "missing")
-        sc1 = str(md1.get("deltaSchema") or "missing")
-        if sc0 != sc1:
-            log.warning(f"⚠️ Cross-check: mixed delta schema {sc0}/{sc1} — a projected and an "
-                        f"unprojected delta can never be merged, DISCARDING BOTH")
-            return [], [], [], [d.path for d in dfs] + unreadable
-        try:
-            dist_sq, bad, sq_norms = streaming_pairwise_sq_l2(dfs, max_ram_bytes=HARDEN["KRUM_RAM_BYTES"])
-            if bad[0] or bad[1]:
-                log.warning(f"⚠️ Cross-check: NaN/Inf in n=2 cohort — discarding both")
-                return [], [], [], [d.path for d in dfs] + unreadable
-            d = math.sqrt(max(0.0, float(dist_sq[0, 1].item())))
-            n0 = math.sqrt(max(0.0, float(sq_norms[0].item())))
-            n1 = math.sqrt(max(0.0, float(sq_norms[1].item())))
-            lo = max(1e-9, min(n0, n1)); hi = max(n0, n1)
-            cos = ((n0 * n0 + n1 * n1 - d * d) / (2.0 * n0 * n1)) if n0 * n1 > 0 else 0.0
-            s0 = delta_opt_steps(md0) or 0
-            s1 = delta_opt_steps(md1) or 0
-            # Normalise the magnitude by the optimizer steps each client actually ran. A delta
-            # from 4x the steps is legitimately ~2x larger; comparing raw norms would call that
-            # divergence. With both step counts known, compare the per-step rates instead, so a
-            # version mismatch (same steps, ~5x norm) still fails and a step-count difference
-            # does not.
-            if s0 > 0 and s1 > 0:
-                r0 = n0 / math.sqrt(s0); r1 = n1 / math.sqrt(s1)
-                norm_ratio = max(r0, r1) / max(1e-9, min(r0, r1))
-            else:
-                norm_ratio = hi / lo
-            def _seed_pair(md):
-                t = db["tasks"].get(md.get("taskId") or "") or {}
-                return (f"{md.get('actualSeed')}/{t.get('targetSeed')} "
-                        f"chunk={t.get('chunkIdx')}")
-            def _hw_brief(md):
-                hw = client_hardware.get(md.get("nodeKey") or "") or {}
-                return f"{hw.get('backend','?')}/{hw.get('autocast','?')}/{hw.get('optim','?')}"
-            log.info(f"🔍 Cross-check n=2: norms=[{n0:.2e}, {n1:.2e}], steps=[{s0},{s1}], "
-                     f"norm_ratio={norm_ratio:.3f}, cos={cos:.3f}, distance={d:.3e}; "
-                     f"wstep=[{_STREAM_STEP.get(md0.get('nodeKey'))},"
-                     f"{_STREAM_STEP.get(md1.get('nodeKey'))}]; "
-                     f"schema=[{sc0},{sc1}] hw=[{_hw_brief(md0)},{_hw_brief(md1)}]; "
-                     f"a: bs={md0.get('actualBatchSize')} opt={md0.get('actualOptimizer')} "
-                     f"asteps={md0.get('actualSteps')} seed={_seed_pair(md0)} "
-                     f"tok={md0.get('tokensProcessed')}; "
-                     f"b: bs={md1.get('actualBatchSize')} opt={md1.get('actualOptimizer')} "
-                     f"asteps={md1.get('actualSteps')} seed={_seed_pair(md1)} "
-                     f"tok={md1.get('tokensProcessed')}")
-            # A raw L2 distance mixes two different failures: a delta with a much smaller
-            # norm (a client that ran far fewer steps, or a non-projecting 4.12 next to a
-            # projected 4.13) and a delta pointing elsewhere. The first is a scale problem,
-            # the second a direction problem. Judge them separately: the step-normalised norm
-            # ratio catches the scale mismatch, and the cosine catches divergence without
-            # caring about step count or hardware.
-            if norm_ratio > N2_MAX_NORM_RATIO or cos < N2_MIN_COS:
-                log.warning(f"⚠️ Cross-check: 2-client mismatch (norms {n0:.2f}/{n1:.2f}, "
-                            f"ratio {norm_ratio:.2f} > {N2_MAX_NORM_RATIO:.1f} or "
-                            f"cos {cos:.3f} < {N2_MIN_COS:.2f}) — DISCARDING BOTH")
-                return [], [], [], [d.path for d in dfs] + unreadable
-        except Exception as e:
-            log.error(f"n=2 distance check failed: {e}")
-            return [], [], [], [d.path for d in dfs] + unreadable
-        return [d.path for d in dfs], weights, [], unreadable
-    try:
-        dist_sq, bad, sq_norms = streaming_pairwise_sq_l2(dfs, max_ram_bytes=HARDEN["KRUM_RAM_BYTES"])
-    except Exception as e:
-        log.error(f"Cross-check distance computation failed: {e}, discarding all {len(dfs)}")
-        return [], [], [], [d.path for d in dfs] + unreadable
-    good = [i for i in range(len(dfs)) if not bad[i]]
-    bad_idx = [i for i in range(len(dfs)) if bad[i]]
-    for i in bad_idx: log.warning(f"🚩 Cross-check: NaN/Inf in delta {dfs[i].path}")
-    if len(good) < 2:
-        log.warning(f"🚩 Cross-check: only {len(good)}/{len(dfs)} good — flagging bad, discarding good")
-        return [], [], [dfs[i].path for i in bad_idx] + unreadable, [dfs[i].path for i in good]
-    core_i, core_j, core_dist_sq = None, None, float('inf')
-    for ai in range(len(good)):
-        for bi in range(ai + 1, len(good)):
-            i, j = good[ai], good[bi]
-            d = float(dist_sq[i, j].item())
-            if d < core_dist_sq: core_dist_sq = d; core_i, core_j = i, j
-    core_dist = math.sqrt(max(0.0, core_dist_sq))
-    min_norm = math.sqrt(max(1.0, min(float(sq_norms[i].item()) for i in good)))
-    abs_floor = 0.02 * min_norm
-    ratio = CROSS_CHECK["DISTANCE_THRESHOLD_RATIO"]
-    threshold = max(ratio * core_dist, abs_floor)
-    kept_idx = [core_i, core_j]
-    flagged_idx = list(bad_idx)
-    for k in good:
-        if k == core_i or k == core_j: continue
-        d_ik = math.sqrt(max(0.0, float(dist_sq[core_i, k].item())))
-        d_jk = math.sqrt(max(0.0, float(dist_sq[core_j, k].item())))
-        min_k = min(d_ik, d_jk)
-        if min_k > threshold:
-            flagged_idx.append(k)
-            log.warning(f"🚩 Cross-check outlier: {dfs[k].path} (min_dist_to_core={min_k:.4e} > threshold={threshold:.4e}, core_dist={core_dist:.4e}, floor={abs_floor:.4e})")
-        else: kept_idx.append(k)
-    if not any(f not in bad_idx for f in flagged_idx):
-        log.info(f"✅ Cross-check: all {len(kept_idx)} kept (core_dist={core_dist:.4e}, threshold={threshold:.4e})")
-    kept_paths = [dfs[i].path for i in kept_idx]
-    flagged_paths = [dfs[i].path for i in flagged_idx]
-    toks = [max(1, dfs[i].tokens) for i in kept_idx]
-    total = sum(toks)
-    weights = [t/total for t in toks] if total > 0 else [1.0/len(kept_idx)]*len(kept_idx)
-    return kept_paths, weights, flagged_paths, unreadable
+GATE = CrossCheckGate(
+    GeometricCheck(tasks=db["tasks"], hardware=client_hardware, stream_steps=_STREAM_STEP, limits=HARDEN, cross_check=CROSS_CHECK,
+                   max_norm_ratio=N2_MAX_NORM_RATIO, min_cos=N2_MIN_COS),
+    publog=PUB, fallback=CROWDGPT_GATE_FALLBACK)
 
 # ============ AGGREGATION (WITH ANTI-HALVING SAFEGUARDS) ============
 _prev_weight_norm = {"v": 0.0}
@@ -7142,7 +6868,7 @@ def get_round_status(request: Request):
         "cohortSize": MATCHMAKING["POOL_SIZE"], "maxCohortSize": MATCHMAKING["POOL_SIZE"],
         "matchmaking": mm, "controlPlane": dict(CONTROL_PLANE),
         "refusals": refusals, "denseDeltaPolicy": DENSE_DELTA_POLICY, "denseDeltas": dense_senders,
-        "objectiveGate": objective_gate_state(), "anchor": anchor_state_now()}
+        "objectiveGate": GATE.state(), "anchor": anchor_state_now()}
 
 def _parse_client_batch_sizes(headers, model_version: str = "v1.6") -> Tuple[int, int]:
     """Return ``(bs, bs_declared)`` from client headers.
