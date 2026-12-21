@@ -193,9 +193,11 @@ from crowdgpt_server.solo_check import (DEFAULT_FLOOR, accept_unmeasured, check_
                         check_round_paradigms, gate_state, select_by_objective,
                         summarise, verdict_by_replay)
 from crowdgpt_server.public_log import PUB, PublicLog   # public event log + loss history
-from crowdgpt_server.bans import banned_client_keys, banned_users, expire as expire_bans, is_client_banned, is_user_banned
-from crowdgpt_server.client_ip import TRUSTED_PROXY_NETS, get_client_ip, peer_in_trusted
-from crowdgpt_server.admin.dependencies import require_admin
+from crowdgpt_server import bans
+from crowdgpt_server.bans import byzantine_flag_counts, expire as expire_bans, is_blacklisted, is_client_banned, is_user_banned
+from crowdgpt_server.client_ip import TRUSTED_PROXY_NETS, get_client_ip, get_subnet, peer_in_trusted
+from crowdgpt_server.admin import moderation as moderation_router
+from crowdgpt_server.admin.dependencies import Coordinator, require_admin
 from crowdgpt_server.auth import router as auth_router
 from crowdgpt_server.auth.dependencies import get_client_key, user_id_from_key
 from crowdgpt_server.public_records import router as records_router
@@ -1817,8 +1819,6 @@ def _pool_contains_same_actor(pool: dict, client_key: str) -> bool:
 # ============ GLOBAL STATE ============
 db = {"tasks": {}, "pendingSubmissions": {}, "shardMeta": {}}
 active_clients: Dict[str, float] = {}
-blacklisted_subnets: Dict[str, float] = {}
-byzantine_flag_counts: Dict[str, int] = {}
 client_hardware: Dict[str, dict] = {}
 
 global_weights: Optional[torch.Tensor] = None
@@ -3207,22 +3207,8 @@ def _model_version_gate(request: Request):
         headers={"X-Status": "update", "X-Required-Model-Version": active})
 
 # ============ SUBNET HELPERS ============
-def get_subnet(ip: str) -> str:
-    if not ip or ip == "unknown": return "unknown"
-    parts = ip.split(".")
-    if len(parts) == 4: return ".".join(parts[:3]) + ".0/24"
-    return ip
-def is_blacklisted(ip: str) -> bool:
-    subnet = get_subnet(ip)
-    if subnet in blacklisted_subnets:
-        if time.time() < blacklisted_subnets[subnet]: return True
-        del blacklisted_subnets[subnet]
-    return False
 def ban_subnet(ip: str, reason: str, hours: int = 24):
-    PUB.event("subnet_ban", hours=hours, reason=reason)
-    subnet = get_subnet(ip)
-    blacklisted_subnets[subnet] = time.time() + hours * 3600
-    log.warning(f"🔨 BANNED {subnet} for {hours}h — {reason}")
+    bans.ban_subnet(PUB, ip, reason, hours)
 
 def _flag_byzantine(client_key: str, client_ip: str, reason: str):
     PUB.event("flag", user=PUB.who(client_key), reason=reason)
@@ -3240,6 +3226,38 @@ def _flag_byzantine(client_key: str, client_ip: str, reason: str):
         byzantine_flag_counts[subnet] = byzantine_flag_counts.get(subnet, 0) + 1
         if byzantine_flag_counts[subnet] >= CROSS_CHECK["BAN_THRESHOLD"]:
             ban_subnet(client_ip, f"subnet has {byzantine_flag_counts[subnet]} byzantine flags")
+
+def _purge_user_work(user_id: str) -> int:
+    """Drop a banned user's pending deltas and pool seats. Returns how many deltas were dropped."""
+    purged = 0
+    with shard_lock:
+        kept = []
+        for p in round_state["pending_deltas"]:
+            m = _delta_metadata(p)
+            if m and user_id_from_key(m.get("nodeKey", "")) == user_id:
+                try: os.remove(p)
+                except Exception: pass
+                purged += 1
+            else: kept.append(p)
+        round_state["pending_deltas"] = kept
+    with pool_lock:
+        for pid, pool in list(pools.items()):
+            if pool["status"] == "forming":
+                gone = [c for c in pool["clients"] if user_id_from_key(c) == user_id]
+                for c in gone:
+                    pool["clients"].remove(c)
+                    if client_pool_map.get(c) == pid: client_pool_map.pop(c, None)
+                if gone and not pool["clients"]:
+                    pools.pop(pid, None); _persist_pool_removed(pid)
+                elif gone:
+                    _persist_pool_join(pool, pool["clients"][0])
+            for ck in list(pool["deltas"].keys()):
+                if user_id_from_key(ck) == user_id:
+                    try: os.remove(pool["deltas"][ck])
+                    except Exception: pass
+                    del pool["deltas"][ck]
+                    purged += 1
+    return purged
 
 # Deltas whose client declared an OOM-driven batch reduction. They are still
 # judged by the objective gate; they are only spared the byzantine flag, because a
@@ -6439,8 +6457,6 @@ def _cleanup_tick():
         if now - hw_ls > 24 * 3600: del client_hardware[k]
     for k in list(client_last_submit.keys()):
         if now - client_last_submit[k] > 24 * 3600: del client_last_submit[k]
-    for sn in list(blacklisted_subnets.keys()):
-        if now > blacklisted_subnets[sn]: del blacklisted_subnets[sn]
     expire_bans(now)
     task_timeout_ms = 72 * 60 * 60 * 1000
     expired_tasks = [tid for tid, meta in list(db["tasks"].items()) if now_ms - meta.get("createdAt", now_ms) > task_timeout_ms]
@@ -8812,6 +8828,9 @@ app.state.countries = COUNTRIES
 app.state.live_clients = LiveClients(active=active_clients, hardware=client_hardware,
                                      round_state=round_state, config=FL_CONFIG)
 app.include_router(geo_router.router)
+app.state.coordinator = Coordinator(round_state=round_state, pool_lock=pool_lock, purge_user_work=_purge_user_work,
+                                    refresh_status=lambda: update_and_save_status(push_hf=False))
+app.include_router(moderation_router.router)
 @app.middleware("http")
 async def _measure_control_plane(request: Request, call_next):
     """Count control-plane bytes; bulk object PUTs are deliberately excluded."""
@@ -10365,102 +10384,6 @@ def admin_list_power_users():
         out = [{"user_id": u["uuid"], "username": u["username"], "since": u.get("power_since"),
                 "note": u.get("power_note", "")} for u in USERS.db["users"].values() if u.get("power")]
     return {"count": len(out), "soloWeight": POWER["SOLO_WEIGHT"], "soloEnabled": POWER["SOLO_ENABLED"], "joinAnyPool": POWER["JOIN_ANY_POOL"], "powerUsers": out}
-
-@app.post("/api/admin/ban_user", dependencies=[Depends(require_admin)])
-def admin_ban_user(user_id: str = "", reason: str = "",
-    hours: int = 0, ban_ip: bool = False, purge_pending: bool = True):
-    if not user_id: raise HTTPException(400, "user_id required")
-    until = time.time() + hours * 3600 if hours > 0 else 0.0
-    purged = 0
-    with USERS.lock:
-        user = USERS.db["users"].get(user_id)
-        if not user: raise HTTPException(404, "User not found")
-        # Tasks never record the requester's IP; the country tracker keeps the last one seen.
-        with COUNTRIES.lock:
-            last_ip = (COUNTRIES.entries.get(f"user:{user_id}") or {}).get("last_ip")
-        ips = {last_ip} if last_ip else set()
-        banned_users[user_id] = {"username": user["username"], "reason": reason,
-            "bannedAt": time.time(), "until": until, "ips": list(ips)}
-        banned_client_keys[f"user:{user_id}"] = until
-        for token, owner in list(USERS.db["tokens"].items()):
-            if owner == user_id:
-                del USERS.db["tokens"][token]
-        if ban_ip:
-            for ip in ips: ban_subnet(ip, f"user {user['username']} banned", hours or 24)
-        USERS.save()
-    if purge_pending:
-        with shard_lock:
-            kept = []
-            for p in round_state["pending_deltas"]:
-                m = _delta_metadata(p)
-                if m and user_id_from_key(m.get("nodeKey", "")) == user_id:
-                    try: os.remove(p)
-                    except Exception: pass
-                    purged += 1
-                else: kept.append(p)
-            round_state["pending_deltas"] = kept
-        with pool_lock:
-            for pid, pool in list(pools.items()):
-                if pool["status"] == "forming":
-                    gone = [c for c in pool["clients"] if user_id_from_key(c) == user_id]
-                    for c in gone:
-                        pool["clients"].remove(c)
-                        if client_pool_map.get(c) == pid: client_pool_map.pop(c, None)
-                    if gone and not pool["clients"]:
-                        pools.pop(pid, None); _persist_pool_removed(pid)
-                    elif gone:
-                        _persist_pool_join(pool, pool["clients"][0])
-                for ck in list(pool["deltas"].keys()):
-                    if user_id_from_key(ck) == user_id:
-                        try: os.remove(pool["deltas"][ck])
-                        except Exception: pass
-                        del pool["deltas"][ck]
-                        purged += 1
-    PUB.event("admin_ban", user=PUB.who(user_id), hours=hours, reason=reason)
-    log.warning(f"🔨 Admin banned {user['username']} ({user_id}) for {hours or 'permanent'}h — {reason} (ips={list(ips)}, purged={purged})")
-    return {"status": "banned", "user_id": user_id, "username": user["username"],
-        "until": datetime.fromtimestamp(until, tz=timezone.utc).isoformat() if until else "permanent",
-        "ips_banned": list(ips) if ban_ip else [], "pending_deltas_purged": purged}
-
-@app.post("/api/admin/unban_user", dependencies=[Depends(require_admin)])
-def admin_unban_user(user_id: str = ""):
-    if not user_id: raise HTTPException(400, "user_id required")
-    with USERS.lock:
-        had = banned_users.pop(user_id, None)
-        banned_client_keys.pop(f"user:{user_id}", None)
-    if had: PUB.event("admin_unban", user=PUB.who(user_id))
-    return {"status": "unbanned" if had else "not_banned", "user_id": user_id}
-
-@app.post("/api/admin/ban_ip", dependencies=[Depends(require_admin)])
-def admin_ban_ip(ip: str = "", reason: str = "", hours: int = 24):
-    if not ip: raise HTTPException(400, "ip required")
-    ban_subnet(ip, reason or "admin", hours)
-    return {"status": "banned", "ip": ip, "subnet": get_subnet(ip), "hours": hours}
-
-@app.post("/api/admin/clear_subnet_bans", dependencies=[Depends(require_admin)])
-def admin_clear_subnet_bans(subnet: str = ""):
-    with pool_lock:
-        if subnet:
-            n = 1 if blacklisted_subnets.pop(subnet, None) else 0
-            byzantine_flag_counts.pop(subnet, None)
-            return {"status": "cleared_one" if n else "not_found", "subnet": subnet}
-        count = len(blacklisted_subnets)
-        blacklisted_subnets.clear()
-        byzantine_flag_counts.clear()
-    log.warning(f"🔧 Admin cleared {count} subnet ban(s) + all flag counters")
-    try: update_and_save_status(push_hf=False)
-    except Exception: pass
-    return {"status": "cleared", "subnets_cleared": count}
-
-@app.get("/api/admin/bans", dependencies=[Depends(require_admin)])
-def admin_list_bans():
-    now = time.time()
-    return {"users": [{"user_id": uid, **b} for uid, b in banned_users.items() if not b.get("until") or b["until"] > now],
-        "client_keys": [{"client_key": k, "expires_in_s": int(v - now) if v else None}
-                        for k, v in banned_client_keys.items() if not v or v > now],
-        "subnets": [{"subnet": k, "expires_in_s": int(v - now)} for k, v in blacklisted_subnets.items() if v > now],
-        "force_end_at": round_state.get("force_end_at"), "current_round": round_state["current_round"],
-        "is_aggregating": round_state.get("is_aggregating", False)}
 
 # ============ PUBLIC STATS ============
 _STARTED_AT = time.time()

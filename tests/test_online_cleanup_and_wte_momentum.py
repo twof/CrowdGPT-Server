@@ -108,7 +108,7 @@ class InflightDeltaCleanupProtectionTests(unittest.TestCase):
             "AUTH_LIMITS": SimpleNamespace(prune=lambda now: None),
             "active_clients": {}, "_WAITERS": {},
             "client_hardware": {}, "client_last_submit": {},
-            "blacklisted_subnets": {}, "expire_bans": lambda now: None,
+            "expire_bans": lambda now: None,
             "db": {"tasks": {}, "shardMeta": {}, "pendingSubmissions": {}},
             "FL_CONFIG": {"IP_TIMEOUT_S": 900, "SHARD_TIMEOUT_S": 1800},
             "HARDEN": {"MIN_FREE_DISK_TASK_BYTES": 1},
