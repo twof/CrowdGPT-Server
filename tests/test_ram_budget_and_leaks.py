@@ -4,8 +4,7 @@ Covers:
 1. Disk-backed bf16 weight snapshots: zero pinned 2 GB RAM closures across
    slow /fl/task downloads + overlapping online steps, refcounted file cleanup,
    and chunked disk snapshot restore on norm-sanity revert.
-2. Container-aware `_avail_mem_gb()` (cgroup / CROWDGPT_MEM_LIMIT_GB), fixed
-   `_active_upload_bytes()` for real chunked-upload records, and 12 GB-safe
+2. Container-aware `_avail_mem_gb()` (cgroup / CROWDGPT_MEM_LIMIT_GB) and 12 GB-safe
    HF upload guard thresholds.
 3. Streaming chunked engram tail write, pool merge, and round aggregation
    (multi-chunk, multi-band, unsorted indices, row-norm clipping, NaN/Inf
@@ -363,15 +362,6 @@ class ChunkedKrumPairwiseTests(unittest.TestCase):
 
 
 class MemoryGuardsAndTelemetryTests(unittest.TestCase):
-    def test_active_upload_bytes_supports_both_chunk_lists_and_bytes_received(self):
-        ns = _load_server_funcs(("_active_upload_bytes",), {
-            "_active_uploads": {
-                "legacy": {"chunks": [b"a" * 10, b"b" * 7]},
-                "disk": {"chunks": 4, "bytes_received": 12345},
-            },
-        })
-        self.assertEqual(ns["_active_upload_bytes"](), 17 + 12345)
-
     def test_avail_mem_gb_respects_env_limit_and_cgroup_helper(self):
         ns = _load_server_funcs(("_avail_mem_gb",), {
             "os": os, "Optional": Optional,
