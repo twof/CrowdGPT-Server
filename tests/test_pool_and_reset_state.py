@@ -1,6 +1,7 @@
 """Pool matching and reset state: who may share a pool, and what a reset must clear."""
 
 import ast
+import os
 import tempfile
 import threading
 import time
@@ -128,26 +129,25 @@ class BanFreesPoolSeatTest(unittest.TestCase):
             "pair": {"status": "forming", "clients": ["user:u2", "user:u1"], "deltas": {}},
             "busy": {"status": "training", "clients": ["user:u3"], "deltas": {}},
         }
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        mine, other, in_pool = tmp / "mine", tmp / "other", tmp / "in_pool"
+        for f in (mine, other, in_pool): f.write_text("delta")
+        pools["busy"]["deltas"]["user:u1"] = str(in_pool)
+        round_state = {"pending_deltas": [str(mine), str(other)]}
         ns = {
-            "time": time, "datetime": __import__("datetime").datetime,
-            "timezone": __import__("datetime").timezone,
-            "HTTPException": Exception, "Request": object,
-            "COUNTRIES": SimpleNamespace(lock=threading.Lock(), entries={}),
-            "shard_lock": threading.Lock(), "pool_lock": threading.Lock(),
-            "USERS": SimpleNamespace(lock=threading.Lock(), save=lambda: None,
-                                     db={"users": {"u1": {"username": "mallory"}}, "tokens": {}}),
-            "banned_users": {}, "banned_client_keys": {},
-            "ban_subnet": lambda *a: None,
-            "round_state": {"pending_deltas": []}, "_delta_metadata": lambda p: None,
+            "os": os, "shard_lock": threading.Lock(), "pool_lock": threading.Lock(),
+            "round_state": round_state,
+            "_delta_metadata": lambda p: {"nodeKey": "user:u1" if p == str(mine) else "user:u2"},
             "pools": pools, "client_pool_map": {"user:u1": "pair", "user:u2": "pair"},
             "user_id_from_key": lambda k: k.split(":", 1)[1],
             "_persist_pool_removed": removed.append,
             "_persist_pool_join": lambda pool, c: joined.append(c),
-            "PUB": SimpleNamespace(event=lambda *a, **k: None, who=lambda u: u),
-            "log": SimpleNamespace(warning=lambda *a, **k: None),
         }
-        _load(("admin_ban_user",), ns)
-        ns["admin_ban_user"](user_id="u1")
+        _load(("_purge_user_work",), ns)
+        self.assertEqual(ns["_purge_user_work"]("u1"), 2)
+        self.assertEqual(round_state["pending_deltas"], [str(other)])
+        self.assertEqual([f.exists() for f in (mine, other, in_pool)], [False, True, False])
+        self.assertEqual(pools["busy"]["deltas"], {})
         self.assertNotIn("solo", pools)
         self.assertEqual(removed, ["solo"])
         self.assertEqual(pools["pair"]["clients"], ["user:u2"])

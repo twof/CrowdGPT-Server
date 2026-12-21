@@ -99,7 +99,7 @@ class CleanupTest(unittest.TestCase):
             "time": time, "_trim_heap": noop, "gc": type("G", (), {"collect": staticmethod(noop)}),
             "log": logging.getLogger("test"), "AUTH_LIMITS": SimpleNamespace(prune=lambda now: None),
             "active_clients": {}, "_WAITERS": {},
-            "client_hardware": {}, "client_last_submit": {}, "blacklisted_subnets": {},
+            "client_hardware": {}, "client_last_submit": {},
             "expire_bans": lambda now: self.expired.append(now),
             "db": {"tasks": {}, "shardMeta": {}, "pendingSubmissions": {}},
             "FL_CONFIG": {"IP_TIMEOUT_S": 60, "SHARD_TIMEOUT_S": 60, "CLEANUP_INTERVAL_S": 0},

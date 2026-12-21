@@ -1,10 +1,14 @@
-"""The admin guard. An admin route declares it in its decorator:
+"""The admin guard, and what admin routes ask FastAPI for.
 
-    @router.post("/api/admin/...", dependencies=[Depends(require_admin)])
+A router declares the guard once for all its routes:
+
+    router = APIRouter(dependencies=[Depends(require_admin)])
 """
 import secrets
+from dataclasses import dataclass
+from typing import Annotated, Any, Callable, Dict
 
-from fastapi import HTTPException, Request
+from fastapi import Depends, HTTPException, Request
 
 
 def admin_ok(secret: str, expected: str) -> bool:
@@ -37,3 +41,19 @@ def require_admin(request: Request, secret: str = "") -> None:
     """403 unless the request carries the admin secret (`app.state.admin_secret`). Unset refuses everyone."""
     if not admin_ok(admin_secret(request, secret), request.app.state.admin_secret):
         raise HTTPException(403, "Invalid secret")
+
+
+@dataclass(frozen=True)
+class Coordinator:
+    """The live training state admin routes act on. It still belongs to server.py, which passes it in."""
+    round_state: Dict[str, Any]
+    pool_lock: Any
+    purge_user_work: Callable[[str], int]   # drops a user's deltas and pool seats, returns the delta count
+    refresh_status: Callable[[], Any]       # rewrites status.json and leaderboard.json, without a push
+
+
+def get_coordinator(request: Request) -> Coordinator:
+    return request.app.state.coordinator
+
+
+Coord = Annotated[Coordinator, Depends(get_coordinator)]

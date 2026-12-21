@@ -40,3 +40,10 @@ def get_client_ip(request: Request) -> str:
                     if not any(ipaddress.ip_address(hop) in n for n in TRUSTED_PROXY_NETS): return hop
                 except Exception: continue
     return request.client.host if request.client else "unknown"
+
+
+def get_subnet(ip: str) -> str:
+    if not ip or ip == "unknown": return "unknown"
+    parts = ip.split(".")
+    if len(parts) == 4: return ".".join(parts[:3]) + ".0/24"
+    return ip
