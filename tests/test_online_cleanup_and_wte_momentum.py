@@ -24,6 +24,7 @@ from unittest import mock
 import numpy as np
 
 from crowdgpt_server.model.state import ModelState
+from crowdgpt_server.model.publication import PublicationState
 from server_source import SERVER_PY
 SOURCE = SERVER_PY.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE, filename=str(SERVER_PY))
@@ -551,11 +552,7 @@ class HfOutboundRingBufferTests(unittest.TestCase):
             "HF_WEIGHT_FILES": ["model_bf16.safetensors", "engram_bf16.safetensors"],
             "HF_STALE_STEPS": stale_steps,
             "HF_REVISION_RING_MAX": 4,
-            "hf_info_lock": threading.Lock(),
-            "current_hf_revision": None,
-            "hf_revision_global_step": 0,
-            "hf_files_info": {},
-            "_HF_REVISIONS": [],
+            "PUBLISHED": PublicationState(step=0),
             "_WEIGHT_SNAPSHOTS": {},
             "MODEL": ModelState(step=2670),
             "_hf_resolve_url": lambda rev, fn: f"https://hf.co/{rev}/{fn}",
@@ -573,7 +570,7 @@ class HfOutboundRingBufferTests(unittest.TestCase):
         ns = self._make_hf_ns(stale_steps=128)
         self.assertTrue(ns["_set_hf_revision"]("rev2626", 2626))
         self.assertTrue(ns["_set_hf_revision"]("rev2666", 2666))
-        self.assertEqual(len(ns["_HF_REVISIONS"]), 2)
+        self.assertEqual(len(ns["PUBLISHED"].recent), 2)
 
         # New pool at step 2670 gets latest HF commit rev2666 (lag = 4)
         md_new = ns["_build_hf_weights_metadata"]("bf16", target_step=2670)
@@ -631,8 +628,7 @@ class OnlineThroughputAndStalenessTests(unittest.TestCase):
             "round_state": {"is_aggregating": False},
             "hf_upload_lock": lock,
             "MODEL": ModelState(step=3100),
-            "hf_revision_global_step": 3075,  # 25 steps behind (>= 20)
-            "last_hf_upload_time": 1000.0,
+            "PUBLISHED": PublicationState(step=3075, last_upload=1000.0),  # 25 steps behind (>= 20)
             "_last_periodic_hf_attempt": 0.0,
             "HF_UPLOAD_MAX_STEPS": 20,
             "HF_UPLOAD_MIN_INTERVAL_S": 1500.0,  # 25 min
@@ -651,7 +647,7 @@ class OnlineThroughputAndStalenessTests(unittest.TestCase):
         self.assertFalse(fn(2600.0))
         ns["_last_periodic_hf_attempt"] = 0.0
         # Lag < 20 -> does not trigger at 30 min, DOES trigger after HF_UPLOAD_INTERVAL_HOURS (2h)
-        ns["hf_revision_global_step"] = 3095
+        ns["PUBLISHED"].step = 3095
         self.assertFalse(fn(2600.0))
         self.assertTrue(fn(1000.0 + 7201.0))
 
