@@ -1,9 +1,10 @@
-"""What the geo route asks FastAPI for."""
+"""What the geo routes ask FastAPI for."""
 from dataclasses import dataclass
 from typing import Annotated, Any, Dict
 
 from fastapi import Depends, Request
 
+from crowdgpt_server.geo.lookup import CountryLookup
 from crowdgpt_server.geo.store import CountryStore
 
 
@@ -20,9 +21,14 @@ def get_countries(request: Request) -> CountryStore:
     return request.app.state.countries
 
 
+def get_country_lookup(request: Request) -> CountryLookup:
+    return request.app.state.country_lookup
+
+
 def get_live_clients(request: Request) -> LiveClients:
     return request.app.state.live_clients
 
 
 Countries = Annotated[CountryStore, Depends(get_countries)]
 Live = Annotated[LiveClients, Depends(get_live_clients)]
+Lookup = Annotated[CountryLookup, Depends(get_country_lookup)]

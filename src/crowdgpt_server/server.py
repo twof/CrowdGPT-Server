@@ -195,8 +195,8 @@ from crowdgpt_server.solo_check import (DEFAULT_FLOOR, accept_unmeasured, check_
 from crowdgpt_server.public_log import PUB, PublicLog   # public event log + loss history
 from crowdgpt_server import bans
 from crowdgpt_server.bans import byzantine_flag_counts, expire as expire_bans, is_blacklisted, is_client_banned, is_user_banned
-from crowdgpt_server.client_ip import TRUSTED_PROXY_NETS, get_client_ip, get_subnet, peer_in_trusted
-from crowdgpt_server.admin import accounts as account_admin_router, moderation as moderation_router
+from crowdgpt_server.client_ip import TRUSTED_PROXY_NETS, get_client_ip, get_subnet
+from crowdgpt_server.admin import accounts as account_admin_router, geo as geo_admin_router, moderation as moderation_router
 from crowdgpt_server.admin.dependencies import Coordinator, require_admin
 from crowdgpt_server.auth import router as auth_router
 from crowdgpt_server.auth.dependencies import get_client_key, user_id_from_key
@@ -8825,6 +8825,7 @@ app.state.leaderboard_file = BASE_DIR / "leaderboard.json"
 app.include_router(leaderboards_router.router)
 app.include_router(proposals_router.router)
 app.state.countries = COUNTRIES
+app.state.country_lookup = COUNTRY_LOOKUP
 app.state.live_clients = LiveClients(active=active_clients, hardware=client_hardware,
                                      round_state=round_state, config=FL_CONFIG)
 app.include_router(geo_router.router)
@@ -8833,6 +8834,7 @@ app.state.coordinator = Coordinator(round_state=round_state, pool_lock=pool_lock
 app.state.public_url = HARDEN["PUBLIC_URL"]
 app.include_router(moderation_router.router)
 app.include_router(account_admin_router.router)
+app.include_router(geo_admin_router.router)
 @app.middleware("http")
 async def _measure_control_plane(request: Request, call_next):
     """Count control-plane bytes; bulk object PUTs are deliberately excluded."""
@@ -8914,49 +8916,6 @@ async def _stamp_country_middleware(request: Request, call_next):
     response = await call_next(request)
     stamp_client_country(request, COUNTRY_LOOKUP, COUNTRIES, client_hardware)
     return response
-
-@app.get("/api/admin/geo_debug", dependencies=[Depends(require_admin)])
-def admin_geo_debug(request: Request):
-    """One-shot diagnostic: tells you exactly what the server sees."""
-    now = time.time()
-    peer = request.client.host if request.client else "?"
-    return {
-        "backend": COUNTRY_LOOKUP.backend or "disabled",
-        "self": {
-            "peer_ip":          peer,
-            "is_trusted":       peer_in_trusted(request),
-            "trusted_nets":     [str(n) for n in TRUSTED_PROXY_NETS],
-            "cf_ipcountry":     request.headers.get("cf-ipcountry"),
-            "cf_connecting":    request.headers.get("cf-connecting-ip"),
-            "resolved_ip":      get_client_ip(request),
-            "resolved_country": COUNTRY_LOOKUP.for_request(request),
-        },
-        "counts": {
-            "active_clients":           len(active_clients),
-            "client_hardware":          len(client_hardware),
-            "hardware_with_country":    sum(1 for hw in client_hardware.values() if hw.get("country")),
-            "user_countries_persisted": len(COUNTRIES.entries),
-        },
-        "sample_hardware": [
-            {"ck": ck[:40], "country": hw.get("country"),
-             "age_s": int(now - hw.get("last_seen", now))}
-            for ck, hw in list(client_hardware.items())[:10]
-        ],
-    }
-
-
-@app.post("/api/admin/test_country", dependencies=[Depends(require_admin)])
-def admin_test_country(client_key: str = "", country: str = ""):
-    """Inject a fake country for a fake client — proves the map works."""
-    cc = (country or "").upper()
-    if len(cc) != 2: raise HTTPException(400, "country must be 2 letters")
-    if not client_key: raise HTTPException(400, "client_key required")
-    hw = client_hardware.setdefault(client_key, {})
-    hw["country"] = cc
-    hw["last_seen"] = time.time()
-    active_clients[client_key] = time.time()
-    COUNTRIES.record(client_key, cc, "0.0.0.0")
-    return {"ok": True, "client_key": client_key, "country": cc}
 
 # Auth is a Bearer header, never a cookie, so cross-origin requests never need credentials. With
 # allow_credentials=True Starlette echoed each site's origin back with Allow-Credentials: true.
