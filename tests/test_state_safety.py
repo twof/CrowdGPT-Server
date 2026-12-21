@@ -22,6 +22,7 @@ from pathlib import Path
 
 import numpy as np
 
+from crowdgpt_server.model.state import ModelState
 from server_source import SERVER_PY
 TREE = ast.parse(SERVER_PY.read_text(encoding="utf-8"))
 
@@ -137,7 +138,7 @@ class LoadWeightsTest(unittest.TestCase):
         self.path = Path(self.tmp.name) / "model_latest.bin"
         self.ns = _load(("load_model_weights",), {
             "np": np, "torch": _FakeTorch, "log": logging.getLogger("test"),
-            "LATEST_CHECKPOINT_FILE": self.path, "MODEL_SIZE": 4, "global_weights": None,
+            "LATEST_CHECKPOINT_FILE": self.path, "MODEL_SIZE": 4, "MODEL": ModelState(weights=None),
         })
 
     def tearDown(self):
@@ -149,12 +150,12 @@ class LoadWeightsTest(unittest.TestCase):
     def test_short_file_returns_false(self):
         np.zeros(3, dtype=np.float32).tofile(self.path)
         self.assertFalse(self.ns["load_model_weights"]())
-        self.assertIsNone(self.ns["global_weights"])
+        self.assertIsNone(self.ns["MODEL"].weights)
 
     def test_good_file_returns_true(self):
         np.arange(4, dtype=np.float32).tofile(self.path)
         self.assertTrue(self.ns["load_model_weights"]())
-        self.assertEqual(list(self.ns["global_weights"]), [0, 1, 2, 3])
+        self.assertEqual(list(self.ns["MODEL"].weights), [0, 1, 2, 3])
 
 
 class _Weights:
@@ -184,8 +185,7 @@ class StepCheckpointTest(unittest.TestCase):
             ns = _load(("_link_latest", "handle_checkpoints"), {
                 "os": os, "json": json, "Path": Path, "gc": gc, "datetime": datetime, "timezone": timezone,
                 "_trim_heap": lambda: 0.0, "log": logging.getLogger("test"),
-                "CHECKPOINT_DIR": ckpt, "global_step": 7, "MODEL_SIZE": 4, "ENG_PARAMS": 3,
-                "global_weights": _Weights([1, 2, 3, 4]), "global_engram_weights": _Weights([5, 6, 7]),
+                "CHECKPOINT_DIR": ckpt, "MODEL": ModelState(step=7, weights=_Weights([1, 2, 3, 4]), engram_weights=_Weights([5, 6, 7])), "MODEL_SIZE": 4, "ENG_PARAMS": 3,
                 "LATEST_CHECKPOINT_FILE": ckpt / "model_latest.bin",
                 "ENGRAM_CHECKPOINT_FILE": ckpt / "engram_latest.bin",
                 "save_model_weights": lambda: fallback.append("model"),

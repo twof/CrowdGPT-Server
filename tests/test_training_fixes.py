@@ -118,7 +118,7 @@ class ServerSourceContractTests(unittest.TestCase):
 
     def test_outer_momentum_decays_velocity_instead_of_zeroing(self):
         self.assertIn('grad_buf.mul_(oscale["decay"])', self.server_src)
-        self.assertNotIn("global_weights.add_(grad_buf, alpha=oscale[\"carry\"])\n            grad_buf.zero_()",
+        self.assertNotIn("MODEL.weights.add_(grad_buf, alpha=oscale[\"carry\"])\n            grad_buf.zero_()",
                          self.server_src)
 
     def test_clipped_deltas_update_delta_norm_metadata(self):

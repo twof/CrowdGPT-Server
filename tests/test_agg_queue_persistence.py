@@ -19,6 +19,7 @@ import pytest
 
 from crowdgpt_server.orchestrator import Orchestrator  # noqa: E402
 
+from crowdgpt_server.model.state import ModelState
 from server_source import SERVER_PY
 TREE = ast.parse(SERVER_PY.read_text(encoding="utf-8"))
 FUNCS = ("_protect_agg_deltas", "_release_agg_deltas", "_persist_agg_queued", "_persist_agg_started",
@@ -41,7 +42,7 @@ class Server:
             "os": os, "time": time, "threading": threading, "Path": Path,
             "Dict": Dict, "List": List, "Optional": Optional,
             "log": logging.getLogger("test_agg_queue"),
-            "ORCH": self.orch, "DELTA_TEMP_DIR": self.deltas, "global_step": step,
+            "ORCH": self.orch, "DELTA_TEMP_DIR": self.deltas, "MODEL": ModelState(step=step),
             "pool_lock": threading.Lock(), "_apply_lock": threading.Lock(),
             "pools": {}, "ready_pools": [], "client_pool_map": {},
             "_inflight_agg_deltas": {}, "_online_agg_queue": [],

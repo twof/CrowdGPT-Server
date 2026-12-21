@@ -13,6 +13,7 @@ from typing import Dict, Optional
 
 from crowdgpt_server import pool_policy as POOL_POLICY
 
+from crowdgpt_server.model.state import ModelState
 from server_source import SERVER_PY as SERVER
 SOURCE = SERVER.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE)
@@ -45,9 +46,7 @@ class SnapshotRingBufferTests(unittest.TestCase):
             "Optional": Optional, "Dict": Dict, "gc": gc, "log": log,
             "shard_lock": threading.Lock(),
             "torch": SimpleNamespace(bfloat16="bf16"),
-            "global_weights": _FakeTensor("w0"),
-            "global_engram_weights": _FakeTensor("e0"),
-            "global_step": 100,
+            "MODEL": ModelState(weights=_FakeTensor("w0"), engram_weights=_FakeTensor("e0"), step=100),
             "_WEIGHT_SNAPSHOT": {"model": None, "engram": None, "step": None},
             "_WEIGHT_SNAPSHOTS": {},
             "SNAPSHOT_RING_MAX": ring_max,
@@ -59,11 +58,11 @@ class SnapshotRingBufferTests(unittest.TestCase):
     def test_pinned_pool_snapshot_survives_online_step_advances(self):
         ns = self._make_ns(ring_max=3)
         self.assertTrue(ns["_publish_weight_snapshot"]())
-        ns["global_weights"] = _FakeTensor("w1")
-        ns["global_step"] = 101
+        ns["MODEL"].weights = _FakeTensor("w1")
+        ns["MODEL"].step = 101
         self.assertTrue(ns["_publish_weight_snapshot"]())
-        ns["global_weights"] = _FakeTensor("w2")
-        ns["global_step"] = 102
+        ns["MODEL"].weights = _FakeTensor("w2")
+        ns["MODEL"].step = 102
         self.assertTrue(ns["_publish_weight_snapshot"]())
 
         # Peer B downloading for a pool activated at step 100 still gets step 100!
@@ -72,8 +71,8 @@ class SnapshotRingBufferTests(unittest.TestCase):
         self.assertEqual(s100["model"].tag[0], "w0")
 
         # Advancing to step 103 evicts step 100 and falls back to latest (103)
-        ns["global_weights"] = _FakeTensor("w3")
-        ns["global_step"] = 103
+        ns["MODEL"].weights = _FakeTensor("w3")
+        ns["MODEL"].step = 103
         self.assertTrue(ns["_publish_weight_snapshot"]())
         self.assertNotIn(100, ns["_WEIGHT_SNAPSHOTS"])
         self.assertEqual(sorted(ns["_WEIGHT_SNAPSHOTS"].keys()), [101, 102, 103])
@@ -83,10 +82,10 @@ class SnapshotRingBufferTests(unittest.TestCase):
     def test_reset_clears_stale_higher_step_snapshots(self):
         ns = self._make_ns(ring_max=3)
         ns["_publish_weight_snapshot"]()
-        ns["global_step"] = 101
+        ns["MODEL"].step = 101
         ns["_publish_weight_snapshot"]()
-        ns["global_step"] = 0
-        ns["global_weights"] = _FakeTensor("w_reset")
+        ns["MODEL"].step = 0
+        ns["MODEL"].weights = _FakeTensor("w_reset")
         ns["_publish_weight_snapshot"]()
         self.assertEqual(list(ns["_WEIGHT_SNAPSHOTS"].keys()), [0])
         self.assertEqual(ns["_weight_snapshot_for"]("bf16", target_step=0)["model"].tag[0], "w_reset")
@@ -94,7 +93,7 @@ class SnapshotRingBufferTests(unittest.TestCase):
     def test_low_ram_evicts_old_snapshots_before_failing(self):
         ns = self._make_ns(ring_max=3, mem_gb=16.0)
         ns["_publish_weight_snapshot"]()
-        ns["global_step"] = 101
+        ns["MODEL"].step = 101
         # Simulate tight RAM until old snapshot is evicted
         calls = {"n": 0}
 
@@ -123,7 +122,7 @@ class TaskPayloadAndHfStalenessTests(unittest.TestCase):
             "HF_REPO_ID": "org/model",
             "current_hf_revision": "abcdef123456",
             "hf_revision_global_step": 100,
-            "global_step": 103,
+            "MODEL": ModelState(step=103),
             "HF_STALE_STEPS": 0,
             "hf_info_lock": threading.Lock(),
             "hf_files_info": {
@@ -145,7 +144,7 @@ class TaskPayloadAndHfStalenessTests(unittest.TestCase):
         self.assertEqual(meta["step"], 100)
 
         # Lag beyond window still returns None
-        ns["global_step"] = 106
+        ns["MODEL"].step = 106
         self.assertIsNone(ns["_build_hf_weights_metadata"]("bf16"))
 
 

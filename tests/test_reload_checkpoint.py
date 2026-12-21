@@ -12,12 +12,12 @@ import ast
 import logging
 import os
 import tempfile
-import textwrap
 import unittest
 from pathlib import Path
 
 import numpy as np
 
+from crowdgpt_server.model.state import ModelState
 from server_source import SERVER_PY
 
 # Real functions taken verbatim from server.py.
@@ -110,9 +110,7 @@ class ReloadCheckpointTest(unittest.TestCase):
             "ENGRAM_CHECKPOINT_FILE": self.dir / "engram_latest.bin",
             "MODEL_SIZE": MODEL_SIZE, "ENG_PARAMS": ENG_PARAMS,
             # in-memory module state that is "already loaded" before the reload
-            "global_weights": _FakeTensor(self.old_model.copy()),
-            "global_engram_weights": _FakeTensor(self.old_engram.copy()),
-            "global_step": 500,
+            "MODEL": ModelState(weights=_FakeTensor(self.old_model.copy()), engram_weights=_FakeTensor(self.old_engram.copy()), step=500),
             "loss_ratchet_state": {"lastAcceptedLoss": 1.0, "lastAcceptedStep": 500},
             "_trim_heap": lambda: 0.0,
             "round_state": {"is_aggregating": False},
@@ -153,9 +151,9 @@ class ReloadCheckpointTest(unittest.TestCase):
         res = self._reload(100)
 
         self.assertEqual(res, {"status": "reloaded", "step": 100})
-        self.assertEqual(self.ns["global_step"], 100)
-        np.testing.assert_array_equal(self.ns["global_weights"].arr, model)
-        np.testing.assert_array_equal(self.ns["global_engram_weights"].arr, engram)
+        self.assertEqual(self.ns["MODEL"].step, 100)
+        np.testing.assert_array_equal(self.ns["MODEL"].weights.arr, model)
+        np.testing.assert_array_equal(self.ns["MODEL"].engram_weights.arr, engram)
 
     def test_reload_with_engram_saves_reloaded_engram_to_latest(self):
         model = np.arange(MODEL_SIZE, dtype=np.float32)
@@ -193,13 +191,13 @@ class ReloadCheckpointTest(unittest.TestCase):
         self._step_files(100, model, engram)
         self._reload(100)
         # simulate a restart-style reload of the latest files written above
-        self.ns["global_weights"] = _FakeTensor(self.old_model.copy())
-        self.ns["global_engram_weights"] = _FakeTensor(self.old_engram.copy())
+        self.ns["MODEL"].weights = _FakeTensor(self.old_model.copy())
+        self.ns["MODEL"].engram_weights = _FakeTensor(self.old_engram.copy())
 
         self._reload(-1)
 
-        np.testing.assert_array_equal(self.ns["global_weights"].arr, model)
-        np.testing.assert_array_equal(self.ns["global_engram_weights"].arr, engram)
+        np.testing.assert_array_equal(self.ns["MODEL"].weights.arr, model)
+        np.testing.assert_array_equal(self.ns["MODEL"].engram_weights.arr, engram)
 
     # --- unchanged behaviour on the other paths --------------------------------
 
@@ -209,9 +207,9 @@ class ReloadCheckpointTest(unittest.TestCase):
 
         self._reload(100)
 
-        self.assertEqual(self.ns["global_step"], 100)
-        np.testing.assert_array_equal(self.ns["global_weights"].arr, model)
-        np.testing.assert_array_equal(self.ns["global_engram_weights"].arr, self.old_engram)
+        self.assertEqual(self.ns["MODEL"].step, 100)
+        np.testing.assert_array_equal(self.ns["MODEL"].weights.arr, model)
+        np.testing.assert_array_equal(self.ns["MODEL"].engram_weights.arr, self.old_engram)
         np.testing.assert_array_equal(_read_f32(self.dir / "engram_latest.bin"), self.old_engram)
 
     def test_reload_with_wrong_size_engram_keeps_current_engram(self):
@@ -222,8 +220,8 @@ class ReloadCheckpointTest(unittest.TestCase):
         res = self._reload(100)
 
         self.assertEqual(res["step"], 100)
-        np.testing.assert_array_equal(self.ns["global_weights"].arr, model)
-        np.testing.assert_array_equal(self.ns["global_engram_weights"].arr, self.old_engram)
+        np.testing.assert_array_equal(self.ns["MODEL"].weights.arr, model)
+        np.testing.assert_array_equal(self.ns["MODEL"].engram_weights.arr, self.old_engram)
         np.testing.assert_array_equal(_read_f32(self.dir / "engram_latest.bin"), self.old_engram)
         np.testing.assert_array_equal(_read_f32(self.dir / "engram_step_100.bin"), bad_engram)
 
@@ -234,9 +232,9 @@ class ReloadCheckpointTest(unittest.TestCase):
             self._reload(100)
 
         self.assertEqual(cm.exception.status_code, 400)
-        self.assertEqual(self.ns["global_step"], 500)
-        np.testing.assert_array_equal(self.ns["global_weights"].arr, self.old_model)
-        np.testing.assert_array_equal(self.ns["global_engram_weights"].arr, self.old_engram)
+        self.assertEqual(self.ns["MODEL"].step, 500)
+        np.testing.assert_array_equal(self.ns["MODEL"].weights.arr, self.old_model)
+        np.testing.assert_array_equal(self.ns["MODEL"].engram_weights.arr, self.old_engram)
         self.assertFalse((self.dir / "engram_latest.bin").exists())
         self.assertEqual(self.calls, [])
 
@@ -252,8 +250,8 @@ class ReloadCheckpointTest(unittest.TestCase):
         with self.assertRaises(_HTTPException) as cm:
             self._reload(100)
         self.assertEqual(cm.exception.status_code, 409)
-        self.assertEqual(self.ns["global_step"], 500)
-        np.testing.assert_array_equal(self.ns["global_weights"].arr, self.old_model)
+        self.assertEqual(self.ns["MODEL"].step, 500)
+        np.testing.assert_array_equal(self.ns["MODEL"].weights.arr, self.old_model)
         self.assertEqual(self.calls, [])
 
     def test_reload_latest_loads_engram_from_latest_file(self):
@@ -264,8 +262,8 @@ class ReloadCheckpointTest(unittest.TestCase):
 
         self._reload(-1)
 
-        np.testing.assert_array_equal(self.ns["global_weights"].arr, model)
-        np.testing.assert_array_equal(self.ns["global_engram_weights"].arr, engram)
+        np.testing.assert_array_equal(self.ns["MODEL"].weights.arr, model)
+        np.testing.assert_array_equal(self.ns["MODEL"].engram_weights.arr, engram)
 
     def test_reload_resets_ratchet_and_runs_post_reload_hooks(self):
         self._step_files(100, np.zeros(MODEL_SIZE), np.zeros(ENG_PARAMS))
@@ -278,131 +276,13 @@ class ReloadCheckpointTest(unittest.TestCase):
                                       "sync_huggingface_state", ("update_and_save_status", True)])
 
 
-_FUNCTION_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
-_NESTED_SCOPES = _FUNCTION_SCOPES + (ast.ClassDef,)
-
-
-def _own_scope_nodes(fn):
-    """Yield the nodes evaluated in fn's own scope, not in scopes nested inside it.
-
-    A nested def/lambda/class body is a separate scope, so its `global` statements
-    and assignments must not be attributed to fn.  Only the parts of a nested
-    definition that Python evaluates in the enclosing scope (decorators, default
-    values, class bases/keywords) are kept.  Comprehensions are treated as part of
-    fn: that is conservative (it can only add offenders, never hide one).
-    """
-    stack = [fn.body] if isinstance(fn, ast.Lambda) else list(fn.body)
-    while stack:
-        node = stack.pop()
-        yield node
-        if isinstance(node, ast.ClassDef):
-            stack.extend(node.decorator_list + node.bases + node.keywords)
-        elif isinstance(node, _FUNCTION_SCOPES):
-            if not isinstance(node, ast.Lambda):
-                stack.extend(node.decorator_list)
-            stack.extend(node.args.defaults)
-            stack.extend(d for d in node.args.kw_defaults if d is not None)
-        else:
-            stack.extend(ast.iter_child_nodes(node))
-
-
-def _undeclared_global_assignments(tree, names):
-    """Return "func:line:name" for every function that assigns a name from `names`
-    in its own scope without declaring it `global` in that same scope."""
-    offenders = []
-    for fn in ast.walk(tree):
-        if not isinstance(fn, _FUNCTION_SCOPES):
-            continue
-        own = list(_own_scope_nodes(fn))
-        declared = {n for g in own if isinstance(g, ast.Global) for n in g.names}
-        hits = sorted(
-            (node.lineno, node.id) for node in own
-            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
-            and node.id in names and node.id not in declared
-        )
-        fn_name = getattr(fn, "name", "<lambda>")
-        offenders.extend(f"{fn_name}:{line}:{name}" for line, name in hits)
-    return offenders
-
-
-class GlobalDeclarationTest(unittest.TestCase):
-    """Static guard: no function may rebind the global model state without `global`."""
-
-    STATE = {"global_weights", "global_engram_weights", "global_step"}
-
-    def _scan(self, source):
-        source = textwrap.dedent(source)
-        compile(source, "<snippet>", "exec")  # the snippet must be valid Python
-        return _undeclared_global_assignments(ast.parse(source), self.STATE)
-
-    def test_state_assignments_are_declared_global(self):
+class ModelStateBindingTest(unittest.TestCase):
+    def test_server_never_rebinds_the_model_state(self):
+        # A second ModelState would leave app.state.model, and every reader of it, on the old one.
         tree = ast.parse(SERVER_PY.read_text(encoding="utf-8"))
-        self.assertEqual(_undeclared_global_assignments(tree, self.STATE), [])
-
-    def test_guard_detects_original_reload_bug(self):
-        # server.py as it was before the fix, rebuilt in memory only.
-        head = ('@app.post("/api/admin/reload", dependencies=[Depends(require_admin)])\n'
-                'def reload_checkpoint(step: int = -1):\n')
-        fixed = head + "    global global_weights, global_engram_weights, global_step\n"
-        source = SERVER_PY.read_text(encoding="utf-8")
-        self.assertEqual(source.count(fixed), 1)
-        old = source.replace(fixed, head + "    global global_weights, global_step\n")
-
-        offenders = _undeclared_global_assignments(ast.parse(old), self.STATE)
-
-        self.assertEqual(len(offenders), 1)
-        self.assertRegex(offenders[0], r"^reload_checkpoint:\d+:global_engram_weights$")
-
-    def test_global_in_nested_function_does_not_cover_outer(self):
-        # Reviewer's false green: only `inner` declares the global, so `outer`
-        # still binds a local name.
-        offenders = self._scan("""
-            def outer():
-                global_engram_weights = 1
-                def inner():
-                    global global_engram_weights
-                    global_engram_weights = 2
-                return inner
-        """)
-        self.assertEqual(offenders, ["outer:3:global_engram_weights"])
-
-    def test_global_declared_in_own_scope_passes(self):
-        offenders = self._scan("""
-            def outer():
-                global global_engram_weights, global_step
-                global_engram_weights = 1
-                global_step += 1
-                def inner():
-                    global global_engram_weights
-                    global_engram_weights = 2
-                class Helper:
-                    def method(self):
-                        global global_step
-                        global_step = 3
-                return inner, Helper
-        """)
-        self.assertEqual(offenders, [])
-
-    def test_global_in_outer_does_not_cover_nested_function(self):
-        offenders = self._scan("""
-            def outer():
-                global global_step
-                global_step = 1
-                def inner():
-                    global_step = 2
-                f = lambda: (global_step := 3)
-                return inner, f
-        """)
-        self.assertEqual(offenders, ["inner:6:global_step", "<lambda>:7:global_step"])
-
-    def test_nested_default_values_belong_to_enclosing_scope(self):
-        offenders = self._scan("""
-            def outer():
-                def inner(x=(global_step := 1)):
-                    global global_step
-                return inner
-        """)
-        self.assertEqual(offenders, ["outer:3:global_step"])
+        binds = [n.lineno for n in ast.walk(tree)
+                 if isinstance(n, ast.Name) and n.id == "MODEL" and not isinstance(n.ctx, ast.Load)]
+        self.assertEqual(len(binds), 1)
 
 
 if __name__ == "__main__":
