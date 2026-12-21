@@ -14,6 +14,7 @@ import threading
 import unittest
 from pathlib import Path
 from typing import Optional
+from unittest import mock
 
 import numpy as np
 import torch
@@ -21,6 +22,7 @@ import torch
 
 from crowdgpt_server import krum_stream as K
 from crowdgpt_server import outer_step
+from crowdgpt_server.deltas import engram
 
 from server_source import SERVER_PY
 _SERVER_SRC = SERVER_PY.read_text(encoding="utf-8")
@@ -289,22 +291,9 @@ class BandedAggregationParityTests(unittest.TestCase):
                         del got_g, mm
 
     def test_single_pass_engram_tail_matches_banded_with_unsorted_clip_nan_and_oob(self):
-        ns = {
-            "torch": torch,
-            "np": np,
-            "struct": struct,
-            "os": __import__("os"),
-            "Optional": Optional,
-            "log": logging.getLogger("test_eng"),
-            "MODEL_SIZE": 8,
-            "_ENGRAM_IO_ROWS": 3,
-            "_ENGRAM_BAND_BUCKETS": 4,
-        }
-        want = {"_read_engram_tail_header", "_accumulate_engram_band", "_apply_engram_tails_streaming"}
-        body = [n for n in _SERVER_TREE.body if isinstance(n, ast.FunctionDef) and n.name in want]
-        mod = ast.Module(body=body, type_ignores=[])
-        ast.fix_missing_locations(mod)
-        exec(compile(mod, str(SERVER_PY), "exec"), ns)
+        small = mock.patch.multiple(engram, ENGRAM_IO_ROWS=3, ENGRAM_BAND_BUCKETS=4)
+        small.start()
+        self.addCleanup(small.stop)
 
         dim, nb, row_lim, lr = 4, 20, 1.5, 0.7
         # Unsorted indices (magnitude order like client.py), over-norm clip, NaN row, out-of-bounds idx
@@ -331,7 +320,7 @@ class BandedAggregationParityTests(unittest.TestCase):
 
             # Single-pass fast path (ftw=0.2 <= min(weight)=0.5) vs banded path (ftw=0.0 forced via reference)
             fast_eng = torch.zeros(nb * dim, dtype=torch.float32)
-            ns["_apply_engram_tails_streaming"](delta_specs, dim, nb, row_lim, lr, 0.2, fast_eng)
+            engram.apply_engram_tails(delta_specs, dim, nb, row_lim, lr, 0.2, fast_eng)
 
             # Force banded path by giving a tiny dummy delta or comparing against analytical reference
             ref_eng = torch.zeros(nb * dim, dtype=torch.float32)

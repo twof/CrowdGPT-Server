@@ -19,6 +19,7 @@ from unittest import mock
 import numpy as np
 import torch
 
+from crowdgpt_server.deltas import engram
 from crowdgpt_server.model.norm import flat_norm
 from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.dataset.chunks import ChunkSchedule, find_local_chunks
@@ -281,32 +282,19 @@ class CrowdV17GateAndMatchmakingTests(unittest.TestCase):
 
 class CrowdV17Engram512PipelineTests(unittest.TestCase):
     def test_engram_q4_and_streaming_apply_at_dim_512(self):
-        log = logging.getLogger("test_eng512")
-        log.addHandler(logging.NullHandler())
-        ns = {
-            "os": os, "struct": struct, "math": math, "np": np, "torch": torch,
-            "Optional": Optional, "Tuple": Tuple, "log": log,
-            "ENGRAM_Q4_BLOCK": 128,
-            "ENGRAM_Q4_LEVELS": 7,
-            "_ENGRAM_IO_ROWS": 64,
-            "_ENGRAM_BAND_BUCKETS": 128,
-            "MODEL_SIZE": 16,
-        }
-        _load((
-            "_engram_q4_row_bytes", "_encode_engram_q4_rows", "_decode_engram_q4_rows",
-            "_read_engram_tail_header", "_accumulate_engram_band",
-            "_merge_engram_tails_streaming", "_apply_engram_tails_streaming",
-        ), ns)
+        small = mock.patch.multiple(engram, ENGRAM_IO_ROWS=64, ENGRAM_BAND_BUCKETS=128)
+        small.start()
+        self.addCleanup(small.stop)
 
         dim = 512
         num_buckets = 2048
-        self.assertEqual(ns["_engram_q4_row_bytes"](dim), (dim // 2) + (dim // 128) * 2)  # 256 + 8 = 264 B
+        self.assertEqual(engram.engram_q4_row_bytes(dim), (dim // 2) + (dim // 128) * 2)  # 256 + 8 = 264 B
 
         torch.manual_seed(7)
         rows = torch.randn(32, dim, dtype=torch.float32) * 0.25
-        encoded = ns["_encode_engram_q4_rows"](rows)
+        encoded = engram.encode_engram_q4_rows(rows)
         self.assertEqual(len(encoded), 32 * 264)
-        decoded = ns["_decode_engram_q4_rows"](encoded, 32, dim)
+        decoded = engram.decode_engram_q4_rows(encoded, 32, dim)
         self.assertEqual(tuple(decoded.shape), (32, dim))
         cos = float(torch.nn.functional.cosine_similarity(rows.reshape(-1), decoded.reshape(-1), dim=0))
         self.assertGreater(cos, 0.985)
@@ -324,7 +312,7 @@ class CrowdV17Engram512PipelineTests(unittest.TestCase):
         try:
             target = torch.zeros(num_buckets * dim, dtype=torch.float32)
             df = SimpleNamespace(base_offset=0, base_bytes=32)
-            updated = ns["_apply_engram_tails_streaming"](
+            updated = engram.apply_engram_tails(
                 [(tmp_path, df, 1.0, 1.0)], dim, num_buckets, 8.0, 0.5, 0.2, target,
             )
             self.assertEqual(updated, 4)

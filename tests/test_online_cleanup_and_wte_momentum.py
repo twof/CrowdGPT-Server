@@ -531,7 +531,7 @@ class DiskBackedWeightEmaTests(unittest.TestCase):
                 if "shard_lock" in lock_names:
                     for forbidden in (
                         "_update_weight_ema", "save_global_state", "stream_add_base_delta",
-                        "_scatter_base_delta_decoupled", "_apply_engram_tails_streaming",
+                        "_scatter_base_delta_decoupled", "apply_engram_tails",
                         "grad_buf",
                     ):
                         self.assertNotIn(forbidden, body_src)

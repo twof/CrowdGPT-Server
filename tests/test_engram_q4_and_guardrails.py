@@ -1,8 +1,8 @@
 """Unit tests for 4-bit (q4) engram delta codec and old-client rolling-upgrade guardrails.
 
 Covers:
-1. Row-major per-128-block symmetric q4 codec (`_engram_q4_row_bytes`,
-   `_encode_engram_q4_rows`, `_decode_engram_q4_rows`): wire size, accuracy
+1. Row-major per-128-block symmetric q4 codec (`engram_q4_row_bytes`,
+   `encode_engram_q4_rows`, `decode_engram_q4_rows`): wire size, accuracy
    (cosine > 0.99), odd/non-multiple-of-128 widths, zero/extreme values,
    chunked streaming equivalence, and malformed/NaN/negative-scale rejection.
 2. Rolling-upgrade guardrails:
@@ -39,6 +39,7 @@ TREE = ast.parse(SOURCE, filename=str(SERVER_PY))
 
 try:
     import torch
+    from crowdgpt_server.deltas import engram
     HAS_TORCH = True
 except ImportError:
     HAS_TORCH = False
@@ -76,21 +77,13 @@ def _load_server_funcs(names, ns):
 
 @unittest.skipUnless(HAS_TORCH, "needs torch")
 class EngramQ4CodecTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.ns = _load_server_funcs(
-            ("_engram_q4_row_bytes", "_encode_engram_q4_rows", "_decode_engram_q4_rows"),
-            {
-                "np": np,
-                "torch": torch,
-                "_ENGRAM_IO_ROWS": 16,
-                "ENGRAM_Q4_BLOCK": 128,
-                "ENGRAM_Q4_LEVELS": 7,
-            },
-        )
+    def setUp(self):
+        small = mock.patch.object(engram, "ENGRAM_IO_ROWS", 16)
+        small.start()
+        self.addCleanup(small.stop)
 
     def test_row_bytes_formula(self):
-        fn = self.ns["_engram_q4_row_bytes"]
+        fn = engram.engram_q4_row_bytes
         # Production dim=1536: 12 * 2B scales + 768B packed nibbles = 792 B (vs 3072 B bf16 = 3.88x)
         self.assertEqual(fn(1536), 792)
         self.assertEqual(fn(128), 66)
@@ -111,9 +104,9 @@ class EngramQ4CodecTests(unittest.TestCase):
         rows[1, 17] = 0.25
         rows[1, 1535] = -0.18
         rows[2].fill_(1e-12)
-        raw = self.ns["_encode_engram_q4_rows"](rows)
+        raw = engram.encode_engram_q4_rows(rows)
         self.assertEqual(len(raw), 40 * 792)
-        dec = self.ns["_decode_engram_q4_rows"](raw, 40, 1536)
+        dec = engram.decode_engram_q4_rows(raw, 40, 1536)
         self.assertEqual(tuple(dec.shape), (40, 1536))
         self.assertTrue(bool(torch.isfinite(dec).all()))
         # Zero row stays exact zero
@@ -131,9 +124,9 @@ class EngramQ4CodecTests(unittest.TestCase):
         torch.manual_seed(7)
         for dim in (1, 3, 4, 7, 127, 128, 129, 255, 257):
             rows = torch.randn(5, dim, dtype=torch.float32) * 0.05
-            raw = self.ns["_encode_engram_q4_rows"](rows)
-            self.assertEqual(len(raw), 5 * self.ns["_engram_q4_row_bytes"](dim))
-            dec = self.ns["_decode_engram_q4_rows"](raw, 5, dim)
+            raw = engram.encode_engram_q4_rows(rows)
+            self.assertEqual(len(raw), 5 * engram.engram_q4_row_bytes(dim))
+            dec = engram.decode_engram_q4_rows(raw, 5, dim)
             self.assertEqual(tuple(dec.shape), (5, dim))
             self.assertTrue(bool(torch.isfinite(dec).all()))
             cos = float(torch.nn.functional.cosine_similarity(
@@ -142,46 +135,46 @@ class EngramQ4CodecTests(unittest.TestCase):
             self.assertGreater(cos, 0.985, f"low cosine for dim={dim}: {cos}")
 
     def test_empty_zero_rows(self):
-        raw = self.ns["_encode_engram_q4_rows"](torch.empty((0, 1536), dtype=torch.float32))
+        raw = engram.encode_engram_q4_rows(torch.empty((0, 1536), dtype=torch.float32))
         self.assertEqual(raw, b"")
-        dec = self.ns["_decode_engram_q4_rows"](b"", 0, 1536)
+        dec = engram.decode_engram_q4_rows(b"", 0, 1536)
         self.assertEqual(tuple(dec.shape), (0, 1536))
 
     def test_chunked_streaming_matches_full_decode(self):
         torch.manual_seed(123)
         n_rows, dim = 50, 1536
         rows = torch.randn(n_rows, dim, dtype=torch.float32) * 0.02
-        raw = self.ns["_encode_engram_q4_rows"](rows)
-        full = self.ns["_decode_engram_q4_rows"](raw, n_rows, dim)
-        rb = self.ns["_engram_q4_row_bytes"](dim)
+        raw = engram.encode_engram_q4_rows(rows)
+        full = engram.decode_engram_q4_rows(raw, n_rows, dim)
+        rb = engram.engram_q4_row_bytes(dim)
         chunks = []
         for start in range(0, n_rows, 16):
             take = min(16, n_rows - start)
             piece = raw[start * rb:(start + take) * rb]
-            chunks.append(self.ns["_decode_engram_q4_rows"](piece, take, dim))
+            chunks.append(engram.decode_engram_q4_rows(piece, take, dim))
         streamed = torch.cat(chunks, dim=0)
         self.assertTrue(torch.equal(full, streamed))
 
     def test_malformed_payloads_and_nibble_clamp(self):
         dim = 128
-        rb = self.ns["_engram_q4_row_bytes"](dim)
+        rb = engram.engram_q4_row_bytes(dim)
         # Wrong length
         with self.assertRaises(ValueError):
-            self.ns["_decode_engram_q4_rows"](b"\x00" * (rb - 1), 1, dim)
+            engram.decode_engram_q4_rows(b"\x00" * (rb - 1), 1, dim)
         with self.assertRaises(ValueError):
-            self.ns["_decode_engram_q4_rows"](b"\x00" * (rb + 1), 1, dim)
+            engram.decode_engram_q4_rows(b"\x00" * (rb + 1), 1, dim)
         # Negative scale rejected
         neg_scale = np.array([-1.0], dtype="<f2").tobytes() + bytes([0x88] * (dim // 2))
         with self.assertRaises(ValueError):
-            self.ns["_decode_engram_q4_rows"](neg_scale, 1, dim)
+            engram.decode_engram_q4_rows(neg_scale, 1, dim)
         # NaN / Inf scale yields non-finite output (caught by server isfinite guard)
         for bad_val in (float("nan"), float("inf")):
             bad_scale = np.array([bad_val], dtype="<f2").tobytes() + bytes([0x88] * (dim // 2))
-            dec = self.ns["_decode_engram_q4_rows"](bad_scale, 1, dim)
+            dec = engram.decode_engram_q4_rows(bad_scale, 1, dim)
             self.assertFalse(bool(torch.isfinite(dec).all()))
         # Corrupted nibble 0 (0 - 8 = -8) is clamped symmetrically to -7
         one_scale = np.array([1.0], dtype="<f2").tobytes() + bytes([0x00] * (dim // 2))
-        dec = self.ns["_decode_engram_q4_rows"](one_scale, 1, dim)
+        dec = engram.decode_engram_q4_rows(one_scale, 1, dim)
         self.assertTrue(torch.allclose(dec, torch.full((1, dim), -7.0)))
 
 
@@ -304,9 +297,10 @@ class StreamingEngramSubmitTests(unittest.TestCase):
             "MAX_SUBMIT_HEADER_BYTES": 4 * 1024 * 1024,   # process_decompressed_payload refuses oversized headers before reading
             "MODEL_CONFIG": {"dim": dim},
             "ENG_NUM_BUCKETS": 1000,
-            "_ENGRAM_IO_ROWS": 8,
-            "ENGRAM_Q4_BLOCK": 128,
-            "ENGRAM_Q4_LEVELS": 7,
+            "ENGRAM_IO_ROWS": 8,
+            "engram_q4_row_bytes": engram.engram_q4_row_bytes,
+            "decode_engram_q4_rows": engram.decode_engram_q4_rows,
+            "write_engram_tail_from_file": engram.write_engram_tail_from_file,
             "WORK_TMP": work_tmp,
             "DELTA_TEMP_DIR": delta_dir,
             "HARDEN": {"ENGRAM_ROW_NORM_MAX": 10.0, "MAX_LOCAL_STEPS": 5000},
@@ -336,8 +330,7 @@ class StreamingEngramSubmitTests(unittest.TestCase):
             "_EMB_SHARED_AT": "2026-12-05T18:00:00Z",
         }
         _load_server_funcs(
-            ("_engram_q4_row_bytes", "_encode_engram_q4_rows", "_decode_engram_q4_rows",
-             "_write_engram_tail_from_file", "process_decompressed_payload"),
+            ("process_decompressed_payload",),
             ns,
         )
         # We want to verify everything up to writing the final delta file; intercept
@@ -367,15 +360,11 @@ class StreamingEngramSubmitTests(unittest.TestCase):
             tpath = Path(tmp)
             torch.manual_seed(99)
             base_bf16 = (torch.randn(16) * 0.1).to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
-            n_rows, dim = 20, 128   # > _ENGRAM_IO_ROWS=8 -> tests 3 streaming chunks!
+            n_rows, dim = 20, 128   # > ENGRAM_IO_ROWS=8 -> tests 3 streaming chunks!
             rows = torch.randn(n_rows, dim, dtype=torch.float32) * 0.05
             rows[0] = torch.full((dim,), 2.0)   # norm = 2 * sqrt(128) = 22.6 > ENGRAM_ROW_NORM_MAX=10.0 -> clipped!
             idx = np.arange(10, 10 + n_rows, dtype=np.uint32)
-            ns_enc = _load_server_funcs(
-                ("_engram_q4_row_bytes", "_encode_engram_q4_rows", "_decode_engram_q4_rows"),
-                {"np": np, "torch": torch, "_ENGRAM_IO_ROWS": 8, "ENGRAM_Q4_BLOCK": 128, "ENGRAM_Q4_LEVELS": 7},
-            )
-            q4_bytes = ns_enc["_encode_engram_q4_rows"](rows)
+            q4_bytes = engram.encode_engram_q4_rows(rows)
             body = {
                 "taskId": "t1", "weightFormat": "bf16", "hasEngram": True,
                 "engramSparseCount": n_rows, "engramCodec": "q4",
