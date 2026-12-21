@@ -77,9 +77,9 @@ def _patch_server():
     server.MODEL_SIZE = BENCH_MODEL_SIZE
     server.MODEL_CONFIG["dim"] = BENCH_DIM
     server.ENG_NUM_BUCKETS = BENCH_BUCKETS
-    server.global_weights = torch.zeros(BENCH_MODEL_SIZE, dtype=torch.float32)
-    server.global_engram_weights = torch.zeros(BENCH_BUCKETS * BENCH_DIM, dtype=torch.float32)
-    server.global_step = 0
+    server.MODEL.weights = torch.zeros(BENCH_MODEL_SIZE, dtype=torch.float32)
+    server.MODEL.engram_weights = torch.zeros(BENCH_BUCKETS * BENCH_DIM, dtype=torch.float32)
+    server.MODEL.step = 0
     server.get_current_user = lambda req: None
     server.handle_checkpoints = lambda: None
     server.save_global_state = lambda: None
@@ -155,17 +155,17 @@ def part1_real_path():
     spath = server.pools["p1"]["deltas"][CLIENT_KEY]
     sparse_stored = os.path.getsize(spath)
     df = server.open_delta(spath, n)
-    md = server._delta_metadata(spath)
+    md = server.read_metadata(spath)
     _aggregate(spath, tokens=1)
-    w_sparse = server.global_weights.clone()
+    w_sparse = server.MODEL.weights.clone()
     md_norm = float(md["delta_norm"])
     norm_ok = abs(md_norm - math.sqrt(float((vals.astype(np.float64) ** 2).sum()))) \
         <= 1e-3 * max(1.0, md_norm)
 
     # ---- dense, same numbers
     _reset_pool()
-    server.global_weights = torch.zeros(n, dtype=torch.float32)
-    server.global_step = 0
+    server.MODEL.weights = torch.zeros(n, dtype=torch.float32)
+    server.MODEL.step = 0
     dv = torch.tensor(dense_vec, dtype=torch.float32).to(torch.bfloat16)
     t0 = time.perf_counter()
     _submit(_payload(dv.view(torch.int16).numpy().astype(np.uint16).tobytes(),
@@ -174,7 +174,7 @@ def part1_real_path():
     dpath = server.pools["p1"]["deltas"][CLIENT_KEY]
     dense_stored = os.path.getsize(dpath)
     _aggregate(dpath, tokens=1)
-    w_dense = server.global_weights.clone()
+    w_dense = server.MODEL.weights.clone()
 
     max_diff = float((w_sparse - w_dense).abs().max())
     ref = torch.tensor(dense_vec, dtype=torch.float32).to(torch.bfloat16).float()

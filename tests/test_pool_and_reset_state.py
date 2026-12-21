@@ -145,7 +145,7 @@ class BanFreesPoolSeatTest(unittest.TestCase):
         ns = {
             "os": os, "shard_lock": threading.Lock(), "pool_lock": threading.Lock(),
             "round_state": round_state,
-            "_delta_metadata": lambda p: {"nodeKey": "user:u1" if p == str(mine) else "user:u2"},
+            "read_metadata": lambda p: {"nodeKey": "user:u1" if p == str(mine) else "user:u2"},
             "pools": pools, "client_pool_map": {"user:u1": "pair", "user:u2": "pair"},
             "user_id_from_key": lambda k: k.split(":", 1)[1],
             "POOL_STORE": SimpleNamespace(removed=removed.append, joined=lambda pool, c: joined.append(c)),

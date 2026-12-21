@@ -360,9 +360,9 @@ class AggregationV2Test(unittest.TestCase):
         self.assertAlmostEqual(server._step_scale(4, {"optimizerSteps": 1}), 2.0)      # 4 -> clamp
         # a legacy delta (no optimizerSteps) must be applied unscaled, NOT as if it took 1 step
         self.assertEqual(server._step_scale(n_ref, {"tokensProcessed": 5}), 1.0)
-        self.assertIsNone(server._delta_opt_steps({"tokensProcessed": 5}))
-        self.assertIsNone(server._delta_opt_steps({"optimizerSteps": 0}))
-        self.assertIsNone(server._delta_opt_steps({"optimizerSteps": "bad"}))
+        self.assertIsNone(server.delta_opt_steps({"tokensProcessed": 5}))
+        self.assertIsNone(server.delta_opt_steps({"optimizerSteps": 0}))
+        self.assertIsNone(server.delta_opt_steps({"optimizerSteps": "bad"}))
         # no target configured -> nothing is scaled
         self.assertEqual(server._step_scale(0, {"optimizerSteps": 1}), 1.0)
 
@@ -447,7 +447,7 @@ class AggregationV2Test(unittest.TestCase):
         write_delta(b, [2.0] * MODEL_SIZE, opt_steps=2)
         # the file headers carry token counts, so strip them to force the "no metadata" path
         for p in (a, b):
-            md = server._delta_metadata(p)
+            md = server.read_metadata(p)
             md.pop("tokensProcessed", None)
             md["tokens"] = 0
             hdr = json.dumps(md).encode()
@@ -547,14 +547,14 @@ class AggregationV2Test(unittest.TestCase):
             p = self.delta_path(f"stats{i}")
             write_delta(p, [0.1] * MODEL_SIZE, opt_steps=steps, tokens=toks)
             paths.append((p, 1.0))
-        stats = server._pool_delta_stats(paths)
+        stats = server.pool_delta_stats(paths)
         self.assertEqual(stats["optimizerSteps"], 2)
         self.assertEqual(stats["tokens"], 4_000_000)
 
     def test_pool_delta_stats_legacy_pool(self):
         p = self.delta_path("stats_legacy")
         write_delta(p, [0.1] * MODEL_SIZE, tokens=123)
-        stats = server._pool_delta_stats([(p, 1.0)])
+        stats = server.pool_delta_stats([(p, 1.0)])
         self.assertIsNone(stats["optimizerSteps"])
         self.assertEqual(stats["tokens"], 123)
 
@@ -565,7 +565,7 @@ class AggregationV2Test(unittest.TestCase):
         write_delta(b, [3.0] * MODEL_SIZE, opt_steps=2, tokens=1_000_000)
         merged = server._merge_pool_deltas("poolM", [(a, 0.5), (b, 0.5)])
         self.assertIsNotNone(merged)
-        md = server._delta_metadata(merged)
+        md = server.read_metadata(merged)
         self.assertEqual(md["optimizerSteps"], 2)
         self.assertEqual(md["tokens"], 2_000_000)
         self.assertGreater(md["delta_norm"], 0)

@@ -45,7 +45,7 @@ old arithmetic exactly.
    four sparse peers would need ~10 GB of RAM to produce a file larger than its inputs. The
    pool's deltas are applied separately with their token weights, which is the same weighted
    mean: `eff = pool_w × weight` over weights that already sum to 1.
-4. **Recomputes the norm exactly** (`_compute_norm_server`), segment-summing repeats. The old
+4. **Recomputes the norm exactly** (`stored_norm`), segment-summing repeats. The old
    version always read `model_size × 2` bytes, which for a sparse block walks into the engram
    tail or hits EOF and returns `0.0` — i.e. it rejected every sparse delta at aggregation.
 5. **Cross-checks sparsely, exactly.** `‖a−b‖² = ‖a‖² + ‖b‖² − 2⟨a,b⟩` with the inner product

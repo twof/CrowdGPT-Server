@@ -224,8 +224,8 @@ class InflightDeltaCleanupProtectionTests(unittest.TestCase):
             ns["POOL_STORE"] = mock.Mock()
             ns["_run_pool_cross_check"] = lambda _p: [(str(p1), 0.5), (str(p2), 0.5)]
             ns["_pub_pool_result"] = lambda *a, **kw: None
-            ns["_pool_delta_stats"] = lambda _s: {"tokens": 2000, "optimizerSteps": 10}
-            ns["_any_sparse"] = lambda _s: True
+            ns["pool_delta_stats"] = lambda _s: {"tokens": 2000, "optimizerSteps": 10}
+            ns["any_sparse"] = lambda _s, _n: True
             ns["_wait_no_serving"] = lambda: ns["_cleanup_tick"]()  # simulate 60s sweep mid-wait!
 
             seen_p1_alive = []
@@ -682,8 +682,8 @@ class OnlineThroughputAndStalenessTests(unittest.TestCase):
                 "POOL_STORE": mock.Mock(),
                 "_pub_pool_result": lambda *a, **kw: None,
                 "_run_pool_cross_check": lambda p: [(list(p["deltas"].values())[0], 1.0)],
-                "_pool_delta_stats": lambda s: {"tokens": 1000, "optimizerSteps": 10},
-                "_any_sparse": lambda s: True,
+                "pool_delta_stats": lambda s: {"tokens": 1000, "optimizerSteps": 10},
+                "any_sparse": lambda s, n: True,
                 "_merge_pool_deltas": lambda *a, **kw: None,
                 "_merge_power_solo": lambda *a, **kw: None,
                 "_wait_no_serving": lambda: None,

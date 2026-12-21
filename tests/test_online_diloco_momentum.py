@@ -155,10 +155,10 @@ class ServerOnlineDilocoContractTests(unittest.TestCase):
         self.assertIn('outerDecay=round(oscale.get("decay", 0.0), 5)', self.src)
 
     def test_pool_verified_tokens_clamps_inflated_client_reports_to_server_budget(self):
-        ns = self._load_fn(("_pool_token_count", "_pool_verified_tokens"), {
+        ns = self._load_fn(("_pool_verified_tokens",), {
             "CROSS_CHECK": {"TARGET_BATCH_SIZE": 2, "TARGET_LOCAL_STEPS": 500},
             "MODEL_CONFIG": {"maxSeqLen": 2048},
-            "_delta_metadata": lambda _p: {},
+            "pool_token_count": lambda pool: pool.get("tokens") or 0,
         })
         fn = ns["_pool_verified_tokens"]
         # 2 peers assigned 500 steps * bs 2 * seq 2048 = 2,048,000 unique tokens.

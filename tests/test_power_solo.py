@@ -62,7 +62,7 @@ class PowerSolo(unittest.TestCase):
     def test_power_solo_check_accepts_a_finite_delta(self):
         ns = _load("_run_power_solo_check", {
             "MODEL_SIZE": 16,
-            "_compute_norm_server": lambda path, size: 1.0,
+            "stored_norm": lambda path, size: 1.0,
             "USERS": mock.MagicMock(db={"users": {}}),
             "user_id_from_key": lambda key: None,
         })

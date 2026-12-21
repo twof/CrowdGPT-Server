@@ -178,10 +178,8 @@ from crowdgpt_server.krum_stream import (plan_round, stream_add_base_delta, stre
                           read_engram_tail, open_delta, streaming_pairwise_sq_l2,
                           _parse_sparse as _parse_sparse_block)
 try:
-    from crowdgpt_server.krum_stream import (sparse_norm_and_validate as _sparse_norm_and_validate,
-                             open_base_delta_band_reader as _open_base_delta_band_reader)
+    from crowdgpt_server.krum_stream import open_base_delta_band_reader as _open_base_delta_band_reader
 except ImportError:
-    _sparse_norm_and_validate = None
     _open_base_delta_band_reader = None
 from crowdgpt_server.anchor_step import (anchor_state as _anchor_state, resolve_every as _resolve_anchor_every,
                          should_anchor as _should_anchor)
@@ -203,6 +201,7 @@ from crowdgpt_server.auth.dependencies import banned_reason, get_client_key, rem
 from crowdgpt_server.public_records import router as records_router
 from crowdgpt_server.dataset.chunks import ChunkSchedule, find_hf_chunks, find_local_chunks
 from crowdgpt_server.dataset.state import DatasetState
+from crowdgpt_server.deltas.files import any_sparse, delta_opt_steps, pool_delta_stats, pool_token_count, read_metadata, stored_norm
 from crowdgpt_server.dependencies import Settings
 from crowdgpt_server.geo import router as geo_router
 from crowdgpt_server.geo.dependencies import LiveClients
@@ -2668,7 +2667,7 @@ def _purge_user_work(user_id: str) -> int:
     with shard_lock:
         kept = []
         for p in round_state["pending_deltas"]:
-            m = _delta_metadata(p)
+            m = read_metadata(p)
             if m and user_id_from_key(m.get("nodeKey", "")) == user_id:
                 try: os.remove(p)
                 except Exception: pass
@@ -2788,7 +2787,7 @@ def _run_power_solo_check(pool: dict) -> Optional[list]:
     items = list(pool["deltas"].items())
     survivors = []
     for ck, path in items:
-        if _compute_norm_server(path, MODEL_SIZE) <= 0:      # 0.0 == unreadable / NaN / Inf
+        if stored_norm(path, MODEL_SIZE) <= 0:      # 0.0 == unreadable / NaN / Inf
             log.warning(f"🚫 Power solo {ck}: delta unreadable or non-finite — discarded")
             try: os.remove(path)
             except Exception: pass
@@ -2812,29 +2811,11 @@ def _merge_meta_bytes(meta: dict) -> bytes:
     b = json.dumps(meta).encode("utf-8")
     return b + b" " * (_MERGE_META_PAD - len(b))     # JSON tolerates trailing spaces
 
-def _any_sparse(survivors) -> bool:
-    """True if any survivor is a SPK1 delta.
-
-    Checked before merging because `_merge_pool_deltas_locked` reads every delta densely:
-    one fp32 delta is 2.6 GB, so merging four sparse peers would need ~10 GB of RAM to
-    produce a file that is *larger* than the blocks it replaces. Skipping the merge is not
-    an approximation — the caller keeps each delta with its token weight, and the
-    aggregation's `eff = pool_w * weight` sums to exactly the merged result.
-    """
-    for path, _w in survivors:
-        try:
-            if getattr(open_delta(path, MODEL_SIZE), "base_codec", "dense") == "sparse":
-                return True
-        except Exception:
-            return True      # unreadable: never assume it is dense
-    return False
-
-
 def _merge_pool_deltas(pool_id: str, survivors: list, chunk_size: int = 10_000_000) -> Optional[str]:
     """Merge multiple delta files into one weighted-average delta to save disk space."""
     if len(survivors) <= 1:
         return survivors[0][0] if survivors else None
-    if _any_sparse(survivors):
+    if any_sparse(survivors, MODEL_SIZE):
         log.info(f"📦 Pool {pool_id}: {len(survivors)} sparse blocks kept separate "
                  f"(a dense merge would need {len(survivors) * MODEL_SIZE * 4 / 2**30:.1f} GB RAM)")
         return None
@@ -2858,7 +2839,7 @@ def _merge_pool_deltas_locked(pool_id: str, survivors: list, chunk_size: int) ->
         total_tokens = sum(df.tokens for df in dfs)
         merged_steps = None
         for path, _w in survivors:
-            merged_steps = _delta_opt_steps(_delta_metadata(path))
+            merged_steps = delta_opt_steps(read_metadata(path))
             if merged_steps is not None: break
         meta_common = {"tokensProcessed": total_tokens, "tokens": total_tokens}
         if merged_steps is not None: meta_common["optimizerSteps"] = int(merged_steps)
@@ -2914,7 +2895,7 @@ def _merge_power_solo(pool: dict, survivors: list):
         entry["_tokens"][path] = tok
     total = sum(entry["_tokens"].values()) or 1
     entry["tokens"] = total
-    _stats = _pool_delta_stats(survivors)
+    _stats = pool_delta_stats(survivors)
     if _stats.get("optimizerSteps") is not None:
         entry["optimizerSteps"] = _stats["optimizerSteps"]
     paths_weights = [(p, POWER["SOLO_WEIGHT"] * t / total) for p, t in entry["_tokens"].items()]
@@ -3425,7 +3406,7 @@ def _pub_pool_result(pool: dict, survivors) -> None:
             return
         samples = []
         for item in survivors:
-            md = _delta_metadata(item[0]) or {}
+            md = read_metadata(item[0]) or {}
             samples.append((md.get("loss"), md.get("tokensProcessed") or md.get("tokens") or 1))
         PUB.note_pool_losses(round_state["current_round"], pid, samples, MODEL.step)
         PUB.event("pool_passed", pool=pid, clients=n_cl, submitted=n_sub, survivors=len(survivors),
@@ -3612,7 +3593,7 @@ def _complete_pool_sync(pool: dict):
         survivors = _run_pool_cross_check(pool)
         _pub_pool_result(pool, survivors)
         # read the A3 metadata before taking the pool lock (it touches the delta headers on disk)
-        stats = _pool_delta_stats(survivors) if survivors else {"tokens": 0, "optimizerSteps": None}
+        stats = pool_delta_stats(survivors) if survivors else {"tokens": 0, "optimizerSteps": None}
         power_solo = bool(survivors) and pool.get("power") and len(pool["clients"]) == 1
         online = (CROWDGPT_AGG_MODE == "online")
         # The merge reads and writes several GB; do it before taking pool_lock so
@@ -3624,7 +3605,7 @@ def _complete_pool_sync(pool: dict):
         # and would produce a file larger than the blocks it consumes. Keeping them separate
         # is the same arithmetic — `eff = pool_w * weight` over deltas whose weights sum to 1.
         sparse_pool = (bool(survivors) and not online and len(survivors) > 1
-                       and _any_sparse(survivors))
+                       and any_sparse(survivors, MODEL_SIZE))
         if survivors and not power_solo and len(survivors) > 1 and not online and not sparse_pool:
             merged = _merge_pool_deltas(pool_id, survivors)
         with pool_lock:
@@ -6422,8 +6403,8 @@ def _legacy_cross_check_cohort(paths: List[str], model_size: int):
         total = sum(toks)
         weights = [t/total for t in toks]
         log.info(f"📥 Cross-check: 2 deltas (no 3-way possible, no trust)")
-        md0 = _delta_metadata(dfs[0].path) or {}
-        md1 = _delta_metadata(dfs[1].path) or {}
+        md0 = read_metadata(dfs[0].path) or {}
+        md1 = read_metadata(dfs[1].path) or {}
         sc0 = str(md0.get("deltaSchema") or "missing")
         sc1 = str(md1.get("deltaSchema") or "missing")
         if sc0 != sc1:
@@ -6440,8 +6421,8 @@ def _legacy_cross_check_cohort(paths: List[str], model_size: int):
             n1 = math.sqrt(max(0.0, float(sq_norms[1].item())))
             lo = max(1e-9, min(n0, n1)); hi = max(n0, n1)
             cos = ((n0 * n0 + n1 * n1 - d * d) / (2.0 * n0 * n1)) if n0 * n1 > 0 else 0.0
-            s0 = _delta_opt_steps(md0) or 0
-            s1 = _delta_opt_steps(md1) or 0
+            s0 = delta_opt_steps(md0) or 0
+            s1 = delta_opt_steps(md1) or 0
             # Normalise the magnitude by the optimizer steps each client actually ran. A delta
             # from 4x the steps is legitimately ~2x larger; comparing raw norms would call that
             # divergence. With both step counts known, compare the per-step rates instead, so a
@@ -6530,47 +6511,6 @@ def _legacy_cross_check_cohort(paths: List[str], model_size: int):
 # ============ AGGREGATION (WITH ANTI-HALVING SAFEGUARDS) ============
 _prev_weight_norm = {"v": 0.0}
 
-def _compute_norm_server(path: str, model_size: int) -> float:
-    """‖δ‖ of a stored delta, exactly as it will be applied.
-
-    The old version always read `model_size * 2` bytes. For a sparse block that walks into
-    the engram tail, or hits EOF and returns 0.0 — which the caller reads as "unreadable"
-    and rejects. So a sparse delta could be stored and never aggregated.
-    """
-    try: df = open_delta(path, model_size)
-    except Exception: return 0.0
-    if getattr(df, "base_codec", "dense") == "sparse":
-        if _sparse_norm_and_validate is not None:
-            return float(_sparse_norm_and_validate(path, df, model_size))
-        try:
-            with open(path, 'rb') as f:
-                f.seek(df.base_offset)
-                raw = f.read(df.base_bytes)
-            if len(raw) != df.base_bytes: return 0.0
-            idx, vals = _parse_sparse_block(raw, model_size)
-            if vals.numel() == 0 or not bool(torch.isfinite(vals).all()): return 0.0
-            if bool((idx[1:] > idx[:-1]).all()):
-                # canonical (ascending, unique) → the entry-list norm is the vector norm
-                return math.sqrt(float(torch.sum(vals.double() ** 2).item()))
-            _, v_u, _ = _canonical_sparse(idx, vals)
-            return math.sqrt(float(torch.sum(v_u.double() ** 2).item()))
-        except Exception:
-            return 0.0
-    try:
-        with open(path, 'rb') as f:
-            f.seek(df.base_offset)
-            total_sq = 0.0; remaining = model_size; chunk = 4_194_304
-            while remaining > 0:
-                read = min(chunk, remaining)
-                raw = f.read(read * 2)
-                if len(raw) < read * 2: return 0.0
-                arr = torch.from_numpy(np.frombuffer(raw, dtype=np.int16).copy()).view(torch.bfloat16).to(torch.float32)
-                if not bool(torch.isfinite(arr).all()): return 0.0
-                total_sq += float((arr * arr).sum().item())
-                remaining -= read
-    except Exception: return 0.0
-    return math.sqrt(max(0.0, total_sq))
-
 def _stale_pool_scale(weight_step: Optional[int], cur_step: int) -> float:
     """Smoothly damp online deltas trained from stale base weights: 1 / (1 + lag / half_steps)."""
     half = float(globals().get("STALE_DAMP_HALF_STEPS", 32.0))
@@ -6597,7 +6537,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
     n_pools = len(ready_pool_list)
     # A3: weight pools by the tokens their merged delta represents instead of 1/n_pools.
     # Unknown counts count as one average pool so a pool is never silently dropped.
-    raw_tokens = [_pool_token_count(pr) for pr in ready_pool_list]
+    raw_tokens = [pool_token_count(pr) for pr in ready_pool_list]
     if CROWDGPT_AGG_MODE == "online":
         if ONLINE_STEP_TOKENS > 0:
             # Fixed DiLoCo token step unit (opt-in via CROWDGPT_ONLINE_STEP_TOKENS): bound
@@ -6658,7 +6598,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
     # a buffer for one 8 MB block, not for a 1.3 GB fp32 vector per peer.  Asking for 1.5 GB
     # anyway turns a healthy small VPS into "Round advances WITHOUT model update" — the one
     # failure this guard causes more often than it prevents.
-    _dense_present = any(pr.get("deltas") and not _any_sparse(pr["deltas"]) for pr in ready_pool_list)
+    _dense_present = any(pr.get("deltas") and not any_sparse(pr["deltas"], MODEL_SIZE) for pr in ready_pool_list)
     if not _mem_guard(1.5 if _dense_present else 0.4, "pool aggregation"):
         PUB.event("agg_skipped", reason="memory", needGB=(1.5 if _dense_present else 0.4),
                   availGB=round(_avail_mem_gb(), 2))
@@ -6688,11 +6628,11 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
         if _ptarget:
             pool_n_ref = _round_ref_steps(_ptarget) or n_ref
         else:
-            _pstats = _pool_delta_stats(pool_result.get("deltas", []))
+            _pstats = pool_delta_stats(pool_result.get("deltas", []))
             pool_n_ref = int(_pstats.get("optimizerSteps") or 0) or n_ref
         pool_n_refs.append(pool_n_ref)
         for path, weight in pool_result["deltas"]:
-            md = _delta_metadata(path)
+            md = read_metadata(path)
             if md is None:
                 log.error(f"🚨 REJECTING {path}: metadata missing/corrupt")
                 rejected_count += 1
@@ -6708,7 +6648,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
                 continue
             try:
                 df = open_delta(path, MODEL_SIZE)
-                actual_norm = _compute_norm_server(path, MODEL_SIZE)
+                actual_norm = stored_norm(path, MODEL_SIZE)
                 if actual_norm <= 0:
                     log.error(f"🚨 REJECTING {path}: actual norm=0 or NaN/Inf")
                     rejected_count += 1
@@ -6732,7 +6672,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
             if scale < 1.0:
                 clipped_count += 1
                 log.warning(f"⚠️ Delta cap tripped for {path}: ‖δ‖={dnorm:.1f} > cap={cap:.1f}; scaled by {scale:.4f}")
-            if _delta_opt_steps(md) is None:
+            if delta_opt_steps(md) is None:
                 step_scale = 1.0
                 legacy_steps += 1
             else:
@@ -7592,13 +7532,6 @@ def admin_reset_run(dataset: int = 1, pools_and_round: int = 1, push: int = 0):
     return {"ok": True, "cleared": cleared, "globalStep": MODEL.step, "pushedToHuggingFace": bool(push),
             "usersPreserved": len(USERS.db.get("users", {}))}
 
-def _delta_metadata(path: str) -> Optional[dict]:
-    try:
-        with open(path, "rb") as f:
-            n = struct.unpack("<I", f.read(4))[0]
-            return json.loads(f.read(n))
-    except Exception: return None
-
 REF_MICRO_BATCH_TOKENS = 4096     # bs=2 x sl=2048: the nominal client micro-batch
 
 def _round_ref_steps(local_steps=None) -> int:
@@ -7614,19 +7547,6 @@ def _round_ref_steps(local_steps=None) -> int:
     except (TypeError, ValueError): accum = 32
     return max(1, int(math.ceil(local / accum))) if local > 0 else 0
 
-def _delta_opt_steps(md: Optional[dict]) -> Optional[int]:
-    """Optimizer steps a delta actually took, or None for a legacy client (field absent).
-
-    None is deliberately not 1: a legacy delta carries ~15 optimizer steps, and scaling it
-    by n_ref/1 would double its magnitude instead of leaving it alone.
-    """
-    if not md: return None
-    raw = md.get("optimizerSteps")
-    if raw is None: return None
-    try: n = int(raw)
-    except (TypeError, ValueError): return None
-    return n if n > 0 else None
-
 def _step_scale(n_ref: int, md: Optional[dict]) -> float:
     """A3: target optimizer steps / delta optimizer steps, clamped to [0.5, 2.0].
 
@@ -7634,38 +7554,9 @@ def _step_scale(n_ref: int, md: Optional[dict]) -> float:
     deltas (no `optimizerSteps`) are applied unscaled.
     """
     if n_ref <= 0: return 1.0
-    n = _delta_opt_steps(md)
+    n = delta_opt_steps(md)
     if n is None: return 1.0
     return min(2.0, max(0.5, float(n_ref) / float(n)))
-
-def _pool_delta_stats(survivors: list) -> dict:
-    """Token count and agreed optimizer-step count of one pool's survivors (A3 metadata)."""
-    tokens = 0; steps = []
-    for path, _w in survivors:
-        md = _delta_metadata(path) or {}
-        try: tokens += max(0, int(md.get("tokensProcessed") or md.get("tokens") or 0))
-        except (TypeError, ValueError): pass
-        n = _delta_opt_steps(md)
-        if n is not None: steps.append(n)
-    agreed = None
-    if steps:
-        agreed = max(set(steps), key=steps.count)
-        if len(set(steps)) > 1:
-            log.warning(f"⚠️ pool members disagree on optimizerSteps={sorted(set(steps))}; using {agreed}")
-    return {"tokens": tokens, "optimizerSteps": agreed}
-
-def _pool_token_count(pool_result: dict) -> int:
-    """Tokens a ready pool entry represents; 0 when the metadata is absent."""
-    try: t = int(pool_result.get("tokens") or 0)
-    except (TypeError, ValueError): t = 0
-    if t > 0: return t
-    total = 0
-    for path, _w in pool_result.get("deltas", []):
-        md = _delta_metadata(path) or {}
-        try: total += max(0, int(md.get("tokensProcessed") or md.get("tokens") or 0))
-        except (TypeError, ValueError): pass
-    return total
-
 
 def _pool_verified_tokens(pool_result: dict) -> int:
     """Server-bounded unique token count for fixed-unit online weighting.
@@ -7675,7 +7566,7 @@ def _pool_verified_tokens(pool_result: dict) -> int:
     ``target_steps * target_bs * maxSeqLen`` prevents inflated client headers from
     scaling up ``pool_w`` / ``step_fraction`` without reintroducing a fleet-size cap.
     """
-    raw = _pool_token_count(pool_result)
+    raw = pool_token_count(pool_result)
     n_deltas = max(1, len(pool_result.get("deltas") or []))
     per_peer = (raw // n_deltas) if raw > 0 else 0
     t_steps = int(pool_result.get("target_steps") or 0)

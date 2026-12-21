@@ -53,8 +53,8 @@ class Server:
             "POOL_STORE": mock.Mock(),
             "_pub_pool_result": lambda *a, **k: None,
             "_run_pool_cross_check": lambda p: [(d, 1.0 / len(p["deltas"])) for d in p["deltas"].values()],
-            "_pool_delta_stats": lambda s: {"tokens": 1000, "optimizerSteps": 10},
-            "_any_sparse": lambda s: True,
+            "pool_delta_stats": lambda s: {"tokens": 1000, "optimizerSteps": 10},
+            "any_sparse": lambda s, n: True,
             "_wait_no_serving": lambda: None,
             "apply_round_aggregation": apply or self._apply,
         }

@@ -182,7 +182,7 @@ class UploadToAggregationTest(unittest.TestCase):
         deltas = server.pools["p1"]["deltas"]
         self.assertIn(CLIENT_KEY, deltas)
         path = deltas[CLIENT_KEY]
-        md = server._delta_metadata(path)
+        md = server.read_metadata(path)
         self.assertEqual(md["optimizerSteps"], 2)
         self.assertEqual(md["accum"], 250)
         self.assertEqual(md["localSteps"], 500)
@@ -553,7 +553,7 @@ class UploadToAggregationTest(unittest.TestCase):
             f.write(gzip.compress(new))
         server.process_compressed_payload(path, "127.0.0.1", CLIENT_KEY, _Req(), None)
         dpath = server.pools["p1"]["deltas"][CLIENT_KEY]
-        md = server._delta_metadata(dpath)
+        md = server.read_metadata(dpath)
         self.assertNotIn("optimizerSteps", md)     # never invented
         os.remove(dpath)
 
@@ -561,7 +561,7 @@ class UploadToAggregationTest(unittest.TestCase):
         vec = [0.05 * (i + 1) for i in range(MODEL_SIZE)]
         self._submit(vec, opt_steps=1)             # one step where the pool expected two
         dpath = server.pools["p1"]["deltas"][CLIENT_KEY]
-        stats = server._pool_delta_stats([(dpath, 1.0)])
+        stats = server.pool_delta_stats([(dpath, 1.0)])
         self.assertEqual(stats["optimizerSteps"], 1)
         self.assertEqual(stats["tokens"], 1_000_000)
         server.apply_round_aggregation([{"pool_id": "p1", "chunk_idx": 0,
@@ -576,7 +576,7 @@ class UploadToAggregationTest(unittest.TestCase):
         big = [4000.0] + [0.0] * (MODEL_SIZE - 1)
         self._submit(big, opt_steps=2, accum=250)
         dpath = server.pools["p1"]["deltas"][CLIENT_KEY]
-        md = server._delta_metadata(dpath)
+        md = server.read_metadata(dpath)
         self.assertEqual(md["optimizerSteps"], 2)
         self.assertEqual(md["accum"], 250)
         os.remove(dpath)
@@ -627,7 +627,7 @@ class UploadToAggregationTest(unittest.TestCase):
         expected = [0.0] * MODEL_SIZE
         expected[1], expected[5] = -0.5, 0.25
         self.assertEqual([round(float(x), 3) for x in w.tolist()], expected)
-        self.assertAlmostEqual(server._compute_norm_server(dpath, MODEL_SIZE),
+        self.assertAlmostEqual(server.stored_norm(dpath, MODEL_SIZE),
                                math.sqrt(0.5 ** 2 + 0.25 ** 2), places=3)
         os.remove(dpath)
 
@@ -650,12 +650,12 @@ class UploadToAggregationTest(unittest.TestCase):
             raw = f.read(df.base_bytes)
         count = struct.unpack("<II", raw[4:12])[0]
         self.assertEqual(count, 1)                       # one entry, summed
-        md = server._delta_metadata(dpath)
+        md = server.read_metadata(dpath)
         self.assertEqual(md["baseCount"], 1)
         # the recorded norm is the norm of the vector that will be applied (3.0), not of the
         # entry list it arrived as (sqrt(5) = 2.24)
         self.assertAlmostEqual(md["delta_norm"], 3.0, places=3)
-        self.assertAlmostEqual(server._compute_norm_server(dpath, MODEL_SIZE), 3.0, places=3)
+        self.assertAlmostEqual(server.stored_norm(dpath, MODEL_SIZE), 3.0, places=3)
         os.remove(dpath)
 
     def test_sparse_engram_tail_survives_the_sparse_base(self):
