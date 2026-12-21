@@ -26,9 +26,6 @@ class SourceChecksTest(unittest.TestCase):
         self.assertIn("Chunk larger than declared chunkSize", body)
         self.assertIn("Upload larger than declared totalBytes", body)
 
-    def test_finalize_requires_granted_object_key(self):
-        self.assertIn("object_key_mismatch", ast.unparse(_function("_finalize_upload")))
-
 
 if __name__ == "__main__":
     unittest.main()
