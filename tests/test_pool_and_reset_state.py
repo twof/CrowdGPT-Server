@@ -37,7 +37,7 @@ class EngramPoolTest(unittest.TestCase):
     def setUp(self):
         self.ns = _load(("_pools_compatible", "_hw_signature"), {
             "POOL_BF16": "off", "client_hardware": {},
-            "_gpu_arch_class": lambda g: "ada", "_gpu_card_class": lambda g: "4090",
+            "gpu_arch_class": lambda g: "ada", "gpu_card_class": lambda g: "4090",
         })
 
     def test_engram_and_no_engram_clients_do_not_share_a_pool(self):

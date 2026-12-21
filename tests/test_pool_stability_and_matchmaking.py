@@ -15,6 +15,7 @@ from crowdgpt_server import pool_policy as POOL_POLICY
 
 from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.model.publication import PublicationState
+from crowdgpt_server.pools.gpu import gpu_arch_class, gpu_card_class
 from server_source import SERVER_PY as SERVER
 SOURCE = SERVER.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE)
@@ -176,9 +177,10 @@ class SafeMatchmakingFallbackTests(unittest.TestCase):
             "_persist_pool_removed": lambda pid: None,
             "_starved_peer_waiting": lambda p: False,
             "_activated": activated,
+            "gpu_arch_class": gpu_arch_class, "gpu_card_class": gpu_card_class,
         }
         _load((
-            "_gpu_arch_class", "_gpu_card_class", "_compute_cap_for",
+            "_compute_cap_for",
             "_pool_ccs", "_pool_archs", "_pool_cards",
             "_client_opt_caps", "_norm_opt", "_pool_target_optimizer",
             "_hw_signature", "_pools_compatible", "_autocast_rank",

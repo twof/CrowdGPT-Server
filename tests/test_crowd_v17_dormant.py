@@ -19,6 +19,7 @@ import torch
 
 from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.dataset.state import DatasetState
+from crowdgpt_server.pools.gpu import gpu_arch_class, gpu_card_class
 from server_source import SERVER_PY as SERVER
 SOURCE = SERVER.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE)
@@ -169,10 +170,10 @@ class CrowdV17GateAndMatchmakingTests(unittest.TestCase):
             "POOL_BF16": "arch",
             "client_hardware": {},
             "get_client_key": lambda req: "user:test",
+            "gpu_arch_class": gpu_arch_class, "gpu_card_class": gpu_card_class,
         }
         _load((
             "_parse_client_model_versions", "_model_version_gate",
-            "_gpu_arch_class", "_gpu_card_class",
             "_hw_signature", "_pools_compatible", "_pool_target_deltanet_kernel",
         ), ns)
         return ns

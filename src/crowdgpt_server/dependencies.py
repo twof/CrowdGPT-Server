@@ -4,12 +4,20 @@ The app owns its services: server.py puts them on ``app.state``, and handlers re
 ``Depends``. A test builds its own app with its own services, or swaps one with
 ``app.dependency_overrides``. Domain-specific providers live with their domain (auth/dependencies.py).
 """
-from typing import Annotated, Any, Optional
+from dataclasses import dataclass
+from typing import Annotated, Any, Dict, Optional
 
 from fastapi import Depends, Request
 
 from crowdgpt_server.client_version import ClientVersionGate
 from crowdgpt_server.public_log import PublicLog
+
+
+@dataclass(frozen=True)
+class Settings:
+    """The server's settings, as the dicts server.py fills from the environment."""
+    cross_check: Dict[str, Any]
+    matchmaking: Dict[str, Any]
 
 
 def get_orchestrator(request: Request) -> Optional[Any]:
@@ -30,7 +38,12 @@ def get_client_versions(request: Request) -> ClientVersionGate:
     return request.app.state.client_versions
 
 
+def get_settings(request: Request) -> Settings:
+    return request.app.state.settings
+
+
 Orch = Annotated[Optional[Any], Depends(get_orchestrator)]
 Nodes = Annotated[Optional[Any], Depends(get_node_registry)]
 Pub = Annotated[PublicLog, Depends(get_public_log)]
 Versions = Annotated[ClientVersionGate, Depends(get_client_versions)]
+Config = Annotated[Settings, Depends(get_settings)]

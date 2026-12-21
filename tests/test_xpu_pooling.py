@@ -5,15 +5,16 @@ import re
 import unittest
 from pathlib import Path
 
+from crowdgpt_server.pools.gpu import gpu_arch_class, gpu_card_class
 from server_source import SERVER_PY as SERVER
 TREE = ast.parse(SERVER.read_text(encoding="utf-8"))
-NAMES = ("_infer_compute_cap", "_infer_xpu_family", "_gpu_arch_class",
-         "_gpu_card_class", "_hw_signature", "_pools_compatible")
+NAMES = ("_infer_compute_cap", "_infer_xpu_family", "_hw_signature", "_pools_compatible")
 
 
 def _load(pool_bf16):
     body = [n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name in NAMES]
-    ns = {"re": re, "POOL_BF16": pool_bf16, "client_hardware": {}}
+    ns = {"re": re, "POOL_BF16": pool_bf16, "client_hardware": {},
+          "gpu_arch_class": gpu_arch_class, "gpu_card_class": gpu_card_class}
     exec(compile(ast.Module(body=body, type_ignores=[]), str(SERVER), "exec"), ns)
     return ns
 

@@ -12,6 +12,7 @@ import re
 import secrets
 import threading
 from pathlib import Path
+from typing import Optional
 
 log = logging.getLogger(__name__)
 
@@ -106,6 +107,12 @@ class UserStore:
         with self.lock:
             ranked = sorted(self.db["users"].values(), key=lambda u: u["stats"].get("totalTokens", 0), reverse=True)
         return next((i + 1 for i, u in enumerate(ranked) if u["uuid"] == user_uuid), 0)
+
+    def is_power(self, user_uuid: Optional[str]) -> bool:
+        """Whether the account is a power user. Takes the lock."""
+        if not user_uuid: return False
+        with self.lock:
+            return bool((self.db["users"].get(user_uuid) or {}).get("power"))
 
     def session_owner(self, token: str):
         return self.db["tokens"].get(session_key(token)) if token else None

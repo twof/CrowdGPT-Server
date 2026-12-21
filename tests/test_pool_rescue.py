@@ -13,6 +13,7 @@ from typing import Optional, Tuple
 from crowdgpt_server.auth.dependencies import user_id_from_key
 from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.dataset.state import DatasetState
+from crowdgpt_server.pools.gpu import gpu_arch_class, gpu_card_class
 from server_source import SERVER_PY as SERVER
 SOURCE = SERVER.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE)
@@ -53,6 +54,7 @@ def _ns(**over):
         "_round_time_left_s": lambda: 7200.0,
         "PUB": _Pub(),
         "_persist_pool_weight_step": lambda pool: None,
+        "gpu_arch_class": gpu_arch_class, "gpu_card_class": gpu_card_class,
     }
     ns.update(over)
     return ns
@@ -180,7 +182,7 @@ import test_pool_stability_and_matchmaking as _mm_tests  # noqa: E402
 A, B, C = "user:aaa:dev:x", "user:bbb:dev:y", "user:ccc:dev:y"
 TAKE = ("_measured_tok_s", "_rescue_seat_fits", "_take_rescue_seat", "_pools_compatible", "_norm_opt",
         "_client_opt_caps", "_pool_contains_same_actor", "_client_ip_for",
-        "_hw_signature", "_gpu_arch_class", "_gpu_card_class")
+        "_hw_signature")
 
 
 def _hw(ip, backend="CUDA", tok_s=800.0, can_8bit=True, optim="adamw8bit"):
