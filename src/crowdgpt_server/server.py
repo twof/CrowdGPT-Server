@@ -222,6 +222,8 @@ from crowdgpt_server.pools.state import PoolState
 from crowdgpt_server.pools.times import PoolTimes
 from crowdgpt_server.status import router as status_router
 from crowdgpt_server.status.dependencies import ServerInfo
+from crowdgpt_server.uploads import objects as object_router
+from crowdgpt_server.uploads.dependencies import ObjectUploads
 from crowdgpt_server.proposals import router as proposals_router
 from crowdgpt_server.auth.dependencies import get_current_user
 from crowdgpt_server.auth.service import AuthLimits, ResetMail
@@ -8446,6 +8448,8 @@ app.state.weight_norm = WEIGHT_NORM
 app.state.pool_lag = POOL_LAG
 app.state.pool_times = POOL_TIMES
 app.include_router(status_router.router)
+app.state.object_uploads = ObjectUploads(store=OBJECT_STORE, tmp_dir=WORK_TMP, max_bytes=MAX_TOTAL_UPLOAD_BYTES)
+app.include_router(object_router.router)
 @app.middleware("http")
 async def _measure_control_plane(request: Request, call_next):
     """Count control-plane bytes; bulk object PUTs are deliberately excluded."""
@@ -8826,36 +8830,6 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
     _TASK_FLOW["streams"] += 1
     return StreamingResponse(_stream_task_weights(metadata, format, client_key, target_step=pool.get("base_step")),
         media_type="application/octet-stream", headers=headers)
-
-@app.put("/fl/object/{key:path}")
-async def object_put(request: Request, key: str, exp: int, sha256: str, sig: str):
-    """Local reference backend for presigned object PUTs.
-
-    Production deployments point ``CROWDGPT_OBJECT_URL_BASE`` at S3/R2 and this
-    route is never used; the orchestrator then sees only the grant metadata.
-    """
-    if OBJECT_STORE is None:
-        raise HTTPException(404, "Object store disabled")
-    if not OBJECT_STORE.verify(key, exp, sha256, sig):
-        raise HTTPException(403, {"reason": "bad_or_expired_grant"})
-    tmp = WORK_TMP / f"obj_{uuid.uuid4().hex}.part"
-    total = 0
-    try:
-        with open(tmp, "wb") as f:
-            async for chunk in request.stream():
-                total += len(chunk)
-                if total > MAX_TOTAL_UPLOAD_BYTES:
-                    raise HTTPException(413, "Object too large")
-                f.write(chunk)
-        if total == 0: raise HTTPException(400, "Empty object")
-        result = await run_in_threadpool(OBJECT_STORE.commit_file, key, tmp, expected_sha256=sha256)
-        return {"ok": True, **result}
-    except ValueError as e:
-        raise HTTPException(400, {"reason": str(e)})
-    finally:
-        try:
-            if tmp.exists(): tmp.unlink()
-        except OSError: pass
 
 @app.post("/fl/submit")
 async def submit_delta(request: Request):
