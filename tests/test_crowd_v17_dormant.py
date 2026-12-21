@@ -25,7 +25,7 @@ from crowdgpt_server.dataset.chunks import ChunkSchedule, find_local_chunks
 from crowdgpt_server.dataset.state import DatasetState
 from crowdgpt_server.pools.compat import Compatibility, norm_opt
 from crowdgpt_server.pools.store import PoolStore
-from pool_services import rescue_seats
+from pool_services import activator, rescue_seats
 from server_source import SERVER_PY as SERVER
 SOURCE = SERVER.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE)
@@ -644,9 +644,6 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
         self.assertEqual(parse_bs({"X-Client-Batch-Size": "2", "X-Client-Batch-Size-Declared": "2"}, "v1.7"), (2, 2))
 
     def test_cold_start_and_offline_retry_discover_outside_both_locks(self):
-        log = logging.getLogger("test_cold_start_lock")
-        log.addHandler(logging.NullHandler())
-
         class _TrackingLock:
             def __init__(self):
                 self.held = False
@@ -672,40 +669,31 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
         state = DatasetState(info=dataset_info, position=data_position, current_shard={})
         chunks = _chunks(state, lock=lock, find_hf=_fake_hf, find_local=_fake_local)
         ns = {
-            "time": time, "log": log,
-            "Optional": Optional, "Tuple": Tuple, "List": List, "Dict": Dict,
-            "shard_lock": lock,
             "DATASET": state,
-            "MODEL_VERSION": "v1.7",
-            "MODEL_CONFIG": {"maxSeqLen": 4096},
             "CROSS_CHECK": {"TARGET_LOCAL_STEPS": 100, "TARGET_BATCH_SIZE": 2, "TARGET_ACCUM_STEPS": 8},
-            "MATCHMAKING": {"POOL_COMPLETE_S": 3600},
             "round_state": {"current_round": 1},
             "client_hardware": {"u1": {"vram_gb": 24.0, "bs": 2, "deltanet_kernel": "fla"}},
             "db": {"tasks": {}},
-            "PUB": SimpleNamespace(event=lambda *a, **kw: None),
             "CHUNKS": chunks,
-            "_cohort_seed": lambda pid: 42,
             "COMPAT": SimpleNamespace(target_autocast=lambda pool: "bf16", target_optimizer=lambda pool: "adamw8bit",
                                       target_deltanet_kernel=lambda pool, ac=None: "fla"),
             "SIZER": SimpleNamespace(
                 target_warmup_steps=lambda pool: 0, target_lr=lambda pool: 3e-4, round_time_left_s=lambda: 3600.0,
                 throughput_step_cap=lambda pid, clients, steps, precision=None: (steps, 4000.0, False, ""),
                 round_step_cap=lambda pid, clients, steps, precision=None: (steps, "")),
-            "POOL_STORE": mock.Mock(),
         }
-        _load(("_activate_pool",), ns)
+        activate = activator(ns).activate
         pool = {"pool_id": "p_cold", "clients": ["u1"], "status": "forming", "deltas": {}}
         # A failed preflight must not cause another lookup during activation,
         # even when the cleanup loop tries to activate an existing pool.
         self.assertFalse(chunks.ensure_initialized())
         with pool_lock:
-            self.assertFalse(ns["_activate_pool"](pool))
+            self.assertFalse(activate(pool))
         self.assertEqual(pool["status"], "forming")
         self.assertEqual(ns["db"]["tasks"], {})
         self.assertTrue(chunks.ensure_initialized())
         with pool_lock:
-            self.assertTrue(ns["_activate_pool"](pool))
+            self.assertTrue(activate(pool))
         self.assertTrue(dataset_info["initialized"])
         self.assertEqual(pool["status"], "training")
         self.assertEqual(events, [("hf", False, False), ("local", False, False)] * 2)

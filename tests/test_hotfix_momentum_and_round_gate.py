@@ -1,21 +1,15 @@
 """Regression tests for outer-momentum velocity decay, round-end active-pool passthrough,
-and rollback when _activate_pool declines activation near a round boundary."""
+and rollback when activation is declined activation near a round boundary."""
 
 import ast
-import logging
-import secrets
-import threading
 import time
 import unittest
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
-from unittest import mock
 
-from crowdgpt_server import pool_policy as POOL_POLICY
 
-from crowdgpt_server.pools.compat import Compatibility, autocast_rank
+from crowdgpt_server.pools.compat import Compatibility
 from crowdgpt_server.pools.sizing import TaskSizer
-from crowdgpt_server.pools.waiting import WaitingClients
+from pool_services import matchmaker
 from server_source import SERVER_PY as SERVER
 SOURCE = SERVER.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE)
@@ -51,9 +45,7 @@ class RoundEndGateTests(unittest.TestCase):
         self.assertIn("_in_active_training", src)
         self.assertIn("not _in_active_training and _left < ROUND_END_MIN_TRAIN_S + ROUND_END_MARGIN_S", src)
 
-    def test_matchmake_rolls_back_join_when_activate_pool_returns_false(self):
-        log = logging.getLogger("test_mm_rb")
-        log.addHandler(logging.NullHandler())
+    def test_match_rolls_back_the_join_when_activation_is_declined(self):
         sig = ("CUDA", 2, "bf16", "adamw8bit", "ada", "4090", "sm_89", True)
         now = time.time()
         p_a = {
@@ -62,10 +54,6 @@ class RoundEndGateTests(unittest.TestCase):
             "round": 1, "deltas": {},
         }
         ns = {
-            "Optional": Optional, "Dict": Dict, "List": List, "Tuple": Tuple,
-            "time": time, "secrets": secrets, "log": log,
-            "autocast_rank": autocast_rank, "POOL_POLICY": POOL_POLICY, "ORCH": None,
-            "pool_lock": threading.Lock(),
             "pools": {"pool_a": p_a},
             "client_pool_map": {"user:a": "pool_a"},
             "client_hardware": {
@@ -76,21 +64,16 @@ class RoundEndGateTests(unittest.TestCase):
             },
             "round_state": {"current_round": 1},
             "db": {"tasks": {}},
-            "WAITING": WaitingClients(), "RESCUE": mock.Mock(take=lambda *a: None),
             "MATCHMAKING": {
                 "POOL_SIZE": 2, "POOL_OVERFLOW_MAX": 0,
                 "STARVED_ADMIT_S": 600, "FORMING_TIMEOUT_S": 1800,
             },
             "POWER": {"JOIN_ANY_POOL": False},
-            "POOL_STORE": mock.Mock(),
-            "_starved_peer_waiting": lambda p: False,
-            "has_same_actor": lambda p, k, hardware: False,
-            "_activate_pool": lambda p: False,  # simulate round-end refusal
         }
         ns["COMPAT"] = Compatibility(ns["client_hardware"], bf16="arch", model_version="v1.6")
-        _load(("_matchmake",), ns)
+        declines = lambda pool: False    # the round ends too soon
 
-        res = ns["_matchmake"]("user:b")
+        res = matchmaker(ns, activate=declines).match("user:b")
         # pool_a must NOT be left jammed with 2/2 clients in status='forming'
         self.assertEqual(p_a["clients"], ["user:a"])
         self.assertEqual(p_a["status"], "forming")

@@ -17,7 +17,7 @@ from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.dataset.state import DatasetState
 from crowdgpt_server.pools.compat import Compatibility
 from crowdgpt_server.pools.sizing import TaskSizer
-from pool_services import rescue_seats
+from pool_services import matchmaker, rescue_seats
 from server_source import SERVER_PY as SERVER
 SOURCE = SERVER.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE)
@@ -347,7 +347,7 @@ class MatchmakeHookTests(unittest.TestCase):
         ns["round_state"]["current_round"] = 7
         ns.update(PUB=_Pub(), CROSS_CHECK={"TARGET_BATCH_SIZE": 2}, MODEL=ModelState(step=100), SIZER=mock.Mock())
         ns["MATCHMAKING"].update(RESCUE_ENABLED=True, RESCUE_DL_MARGIN_S=300)
-        _with_seats(ns)
+        ns["MATCHMAKER"] = matchmaker(_with_seats(ns), ns["activate"])
         now = time.time()
         ns["client_hardware"][A] = _hw("1.1.1.1")
         ns["client_hardware"][C] = _hw("3.3.3.3")
@@ -364,14 +364,14 @@ class MatchmakeHookTests(unittest.TestCase):
 
     def test_matchmake_hands_out_the_seat(self):
         ns = self._ns()
-        got = ns["_matchmake"](C)
+        got = ns["MATCHMAKER"].match(C)
         self.assertEqual(got["pool_id"], "p1")
         self.assertEqual(ns["pools"]["p1"]["clients"], [A, C])
 
     def test_matchmake_falls_through_when_no_seat_fits(self):
         ns = self._ns()
         ns["pools"]["p1"]["rescue"]["deadline"] = time.time() + 600   # C needs ~25 min
-        got = ns["_matchmake"](C)
+        got = ns["MATCHMAKER"].match(C)
         self.assertNotEqual(got["pool_id"], "p1")
         self.assertEqual(got["status"], "forming")
         self.assertEqual(got["clients"], [C])
@@ -380,7 +380,7 @@ class MatchmakeHookTests(unittest.TestCase):
     def test_power_client_never_takes_a_seat(self):
         ns = self._ns()
         ns["POWER"].update(JOIN_ANY_POOL=False)
-        got = ns["_matchmake"](C, power=True)
+        got = ns["MATCHMAKER"].match(C, power=True)
         self.assertNotEqual(got["pool_id"], "p1")
 
 

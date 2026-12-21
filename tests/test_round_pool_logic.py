@@ -1,37 +1,24 @@
 """Pool activation must follow the operator's CROWDGPT_TARGET_LOCAL_STEPS setting."""
+import threading
+from types import SimpleNamespace
 
-import ast
-import unittest
-from pathlib import Path
+import pytest
 
-from server_source import SERVER_PY
-SOURCE = SERVER_PY.read_text()
-TREE = ast.parse(SOURCE)
+from pool_services import activator
 
 
-class PoolStepsTest(unittest.TestCase):
-    def _activation_source(self):
-        for node in TREE.body:
-            if isinstance(node, ast.FunctionDef):
-                text = ast.get_source_segment(SOURCE, node)
-                if "BASE_STEPS" in text and "hw_multiplier" in text:
-                    return text
-        raise AssertionError("pool activation step sizing not found")
-
-    def test_base_steps_come_from_config(self):
-        text = self._activation_source()
-        self.assertIn('BASE_STEPS = CROSS_CHECK["TARGET_LOCAL_STEPS"]', text)
-        self.assertNotIn("BASE_STEPS = 500", text)
-
-    def test_clamp_scales_with_base(self):
-        text = self._activation_source()
-        line = next(ln.strip() for ln in text.splitlines() if ln.strip().startswith("target_steps ="))
-        ns = {}
-        for base, vram, expected in ((500, 8.0, 500), (500, 1.0, 125), (500, 100.0, 2500), (4, 12.0, 6), (4, 1.0, 1)):
-            ns.update(BASE_STEPS=base, scaled_steps=int(base * max(0.25, vram / 8.0)))
-            exec(line, {}, ns)
-            self.assertEqual(ns["target_steps"], expected, (base, vram))
-
-
-if __name__ == "__main__":
-    unittest.main()
+@pytest.mark.parametrize("base, vram, expected", [
+    (500, 8.0, 500), (500, 1.0, 125), (500, 100.0, 2500), (4, 12.0, 6), (4, 1.0, 1)])
+def test_steps_scale_with_the_configured_target_and_the_card(base, vram, expected):
+    pool = {"pool_id": "p", "clients": ["a"], "status": "forming", "deltas": {}}
+    activator({
+        "client_hardware": {"a": {"vram_gb": vram}}, "round_state": {"current_round": 1}, "db": {"tasks": {}},
+        "CHUNKS": SimpleNamespace(take=lambda: 0, lock=threading.Lock()),
+        "CROSS_CHECK": {"TARGET_LOCAL_STEPS": base, "TARGET_BATCH_SIZE": 2, "TARGET_ACCUM_STEPS": 8},
+        "COMPAT": SimpleNamespace(target_autocast=lambda pool: "bf16", target_optimizer=lambda pool: "adamw8bit",
+                                  target_deltanet_kernel=lambda pool, autocast: None),
+        "SIZER": SimpleNamespace(throughput_step_cap=lambda pid, clients, steps, precision: (steps, None, False, ""),
+                                 round_step_cap=lambda pid, clients, steps, precision: (steps, ""),
+                                 target_warmup_steps=lambda pool: 0, target_lr=lambda pool: 1e-4),
+    }).activate(pool)
+    assert pool["target_steps"] == expected

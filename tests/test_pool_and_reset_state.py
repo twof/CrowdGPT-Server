@@ -14,6 +14,7 @@ from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.model.stats import RunStats, no_lora, no_totals
 from crowdgpt_server.pools.waiting import WaitingClients
 from crowdgpt_server.pools.compat import Compatibility
+from pool_services import matchmaker
 from server_source import SERVER_PY as SERVER
 TREE = ast.parse(SERVER.read_text(encoding="utf-8"))
 
@@ -66,21 +67,21 @@ class EngramPoolTest(unittest.TestCase):
 class StarvedWaiterTest(unittest.TestCase):
     def setUp(self):
         self.now = time.time()
-        self.ns = _load(("_starved_peer_waiting",), {
-            "time": time, "MATCHMAKING": {"STARVED_ADMIT_S": 10}, "FL_CONFIG": {"IP_TIMEOUT_S": 900},
-            "WAITING": WaitingClients({"ip:w": {"since": self.now - 100, "hw": _sig(True)}}), "client_hardware": {},
-            "active_clients": {},
-            "COMPAT": SimpleNamespace(compatible=lambda a, b: True), "has_same_actor": lambda p, k, hardware: False,
+        self.active = {}
+        self.matchmaker = matchmaker({
+            "MATCHMAKING": {"STARVED_ADMIT_S": 10}, "active_clients": self.active,
+            "WAITING": WaitingClients({"ip:w": {"since": self.now - 100, "hw": _sig(True)}}),
+            "COMPAT": SimpleNamespace(compatible=lambda a, b: True),
         })
         self.pool = {"clients": ["ip:a"], "hardware_sig": _sig(True)}
 
     def test_waiter_that_stopped_polling_does_not_hold_the_pool(self):
-        self.ns["active_clients"]["ip:w"] = self.now - 2000
-        self.assertFalse(self.ns["_starved_peer_waiting"](self.pool))
+        self.active["ip:w"] = self.now - 2000
+        self.assertFalse(self.matchmaker.starved_peer_waiting(self.pool))
 
     def test_live_waiter_still_holds_the_pool(self):
-        self.ns["active_clients"]["ip:w"] = self.now
-        self.assertTrue(self.ns["_starved_peer_waiting"](self.pool))
+        self.active["ip:w"] = self.now
+        self.assertTrue(self.matchmaker.starved_peer_waiting(self.pool))
 
 
 class ResetClearsMomentumTest(unittest.TestCase):
