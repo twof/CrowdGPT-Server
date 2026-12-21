@@ -186,7 +186,6 @@ from crowdgpt_server.anchor_step import (anchor_state as _anchor_state, resolve_
 from crowdgpt_server.outer_step import nesterov_update as _outer_nesterov_update, resolve_momentum as _resolve_outer_momentum, \
     streaming_scales as _outer_scales, buffer_bytes as _outer_buffer_bytes
 from crowdgpt_server import pool_policy as POOL_POLICY
-from crowdgpt_server.solo_check import check_round_modules, check_round_paradigms
 from crowdgpt_server.public_log import PUB, PublicLog   # public event log + loss history
 from crowdgpt_server import bans
 from crowdgpt_server.bans import byzantine_flag_counts, expire as expire_bans
@@ -197,8 +196,11 @@ from crowdgpt_server.admin.dependencies import Coordinator, require_admin
 from crowdgpt_server.auth import router as auth_router
 from crowdgpt_server.auth.dependencies import banned_reason, get_client_key, remember_signing_key, user_id_from_key
 from crowdgpt_server.public_records import router as records_router
+from crowdgpt_server.crosschecks.flags import ByzantineFlags
 from crowdgpt_server.crosschecks.gate import CrossCheckGate
 from crowdgpt_server.crosschecks.geometric import GeometricCheck
+from crowdgpt_server.crosschecks.pools import PoolCrossCheck
+from crowdgpt_server.crosschecks.verdicts import PoolVerdicts
 from crowdgpt_server.dataset.chunks import ChunkSchedule, find_hf_chunks, find_local_chunks
 from crowdgpt_server.dataset.state import DatasetState
 from crowdgpt_server.deltas.files import any_sparse, delta_opt_steps, pool_delta_stats, pool_token_count, read_metadata, stored_norm
@@ -2371,7 +2373,6 @@ def _wait_no_serving(timeout_s: float = 30.0) -> None:
     if _SERVING["n"] > 0:
         log.warning(f"⚠️ Aggregating with {_SERVING['n']} weight stream(s) still open "
                     f"after {timeout_s:.0f}s")
-_cross_check_lock = threading.Lock()
 
 pools: Dict[str, dict] = {}
 client_pool_map: Dict[str, str] = {}
@@ -2644,23 +2645,6 @@ def _model_version_gate(request: Request):
 def ban_subnet(ip: str, reason: str, hours: int = 24):
     bans.ban_subnet(PUB, ip, reason, hours)
 
-def _flag_byzantine(client_key: str, client_ip: str, reason: str):
-    PUB.event("flag", user=PUB.who(client_key), reason=reason)
-    log.warning(f"🚩 BYZANTINE FLAG: {client_key} ({client_ip}) — {reason}")
-    with USERS.lock:
-        uid = user_id_from_key(client_key)
-        if uid and uid in USERS.db["users"]:
-            u = USERS.db["users"][uid]
-            u["stats"]["byzantine_flags"] = u["stats"].get("byzantine_flags", 0) + 1
-            u["stats"]["last_flag"] = datetime.now(timezone.utc).isoformat()
-            u["stats"]["last_flag_reason"] = reason
-            USERS.save()
-    if client_ip and client_ip != "unknown":
-        subnet = get_subnet(client_ip)
-        byzantine_flag_counts[subnet] = byzantine_flag_counts.get(subnet, 0) + 1
-        if byzantine_flag_counts[subnet] >= CROSS_CHECK["BAN_THRESHOLD"]:
-            ban_subnet(client_ip, f"subnet has {byzantine_flag_counts[subnet]} byzantine flags")
-
 def _purge_user_work(user_id: str) -> int:
     """Drop a banned user's pending deltas and pool seats. Returns how many deltas were dropped."""
     purged = 0
@@ -2693,50 +2677,7 @@ def _purge_user_work(user_id: str) -> int:
                     purged += 1
     return purged
 
-# Deltas whose client declared an OOM-driven batch reduction. They are still
-# judged by the objective gate; they are only spared the byzantine flag, because a
-# smaller effective batch is a legitimate hardware response, not an attack. Before
-# this, a 16 GB volunteer that halved its batch changed its own hardware signature
-# mid-life and its deltas were flagged as cross-check outliers.
-_OOM_EXEMPT = {"count": 0}
 
-
-def _describe_delta_config(md: dict) -> str:
-    """The configuration a peer declared when it submitted, on the flag line.
-
-    A flag without the submitter's own numbers is unactionable. Both false-positive
-    classes this project has hit looked like cheating from the reason alone: a small
-    card halving its batch after an OOM (now declared via oomDownscales) and a
-    pre-degraded CPU-head client embedding from a bf16 cast. Neither was visible in
-    "cross-check outlier in pool X".
-    """
-    keys = ("paradigm", "declaredBatchSize", "actualBatchSize", "oomDownscales",
-            "actualSteps", "headOnGpu", "headDtype", "streamDtype")
-    parts = [f"{k}={md[k]}" for k in keys if md.get(k) is not None]
-    loss = md.get("lastLoss")
-    if isinstance(loss, (int, float)):
-        parts.append(f"loss={float(loss):.4f}")
-    tokens = md.get("tokensProcessed")
-    if isinstance(tokens, (int, float)):
-        parts.append(f"tokens={int(tokens)}")
-    return " ".join(parts) if parts else "no declared config"
-
-
-def _flag_byzantine_from_delta(path: str, reason: str):
-    try:
-        with open(path, 'rb') as f:
-            ml = struct.unpack('<I', f.read(4))[0]
-            md = json.loads(f.read(ml).decode('utf-8'))
-        downscales = int(md.get("oomDownscales") or 0)
-        if downscales > 0:
-            _OOM_EXEMPT["count"] += 1
-            log.info(f"🩹 {md.get('nodeKey', 'unknown')}: declared {downscales} OOM "
-                     f"downscale(s) — not flagging ({reason}); the delta is still judged "
-                     f"by the objective gate")
-            return
-        _flag_byzantine(md.get("nodeKey", "unknown"), md.get("nodeIp", "unknown"),
-                        f"{reason} [{_describe_delta_config(md)}]")
-    except Exception as e: log.warning(f"Could not flag delta {path}: {e}")
 
 # ============ DATASET ============
 CHUNKS = ChunkSchedule(DATASET, lock=shard_lock, cache_file=DATASET_CACHE_FILE, config=FL_CONFIG,
@@ -2778,31 +2719,6 @@ ACTIVATOR = PoolActivator(
     keep_snapshot=(lambda step: _weight_snapshot_for("bf16", target_step=step)) if SNAPSHOT_RING_MAX > 1 else None)
 MATCHMAKER = Matchmaker(POOLS, LIVE_CLIENTS, waiting=WAITING, rescue=RESCUE, compat=COMPAT, store=POOL_STORE,
                         activate=ACTIVATOR.activate, tasks=db["tasks"], matchmaking=MATCHMAKING, power=POWER)
-
-# A delta with no partner has no second opinion: it is discarded, never down-weighted.
-
-def _run_power_solo_check(pool: dict) -> Optional[list]:
-    """Solo pool of a power user: no cohort to compare with, so only sanity checks."""
-    pool_id = pool["pool_id"]
-    items = list(pool["deltas"].items())
-    survivors = []
-    for ck, path in items:
-        if stored_norm(path, MODEL_SIZE) <= 0:      # 0.0 == unreadable / NaN / Inf
-            log.warning(f"🚫 Power solo {ck}: delta unreadable or non-finite — discarded")
-            try: os.remove(path)
-            except Exception: pass
-            continue
-        survivors.append((ck, path))
-        uid = user_id_from_key(ck)
-        if uid:
-            with USERS.lock:
-                u = USERS.db["users"].get(uid)
-                if u:
-                    u["stats"]["contributions"] = u["stats"].get("contributions", 0) + 1
-                    USERS.save()
-    if not survivors: return None
-    log.info(f"⚡ Pool {pool_id}: power solo delta accepted (no cohort cross-check)")
-    return [(p, 1.0) for _, p in survivors]
 
 _merge_lock = threading.Lock()      # one merge at a time: the extra disk needed is bounded to ONE merged delta
 _MERGE_META_PAD = 512               # fixed-size header, rewritten in place at the end (no second copy of the file)
@@ -3283,136 +3199,7 @@ def _stream_task_weights(metadata: dict, fmt: str = "bf16", client_key: Optional
             _SERVING["n"] -= 1
     return gen()
 
-def _run_pool_cross_check(pool: dict) -> Optional[list]:
-    """MANDATORY cross-check. Pools that can't be verified are DISCARDED."""
-    pool_id = pool["pool_id"]
-    client_paths = list(pool["deltas"].items())
-
-    if pool.get("power") and len(pool["clients"]) == 1:
-        return _run_power_solo_check(pool)
-    # ── Mandatory: a single delta has no second opinion and is never merged ──
-    if len(client_paths) < 2:
-        log.error(f"🚫 Pool {pool_id}: {len(client_paths)} delta(s) — a single delta is never "
-                  f"merged, DISCARDING")
-        for _, p in client_paths:
-            try: os.remove(p)
-            except Exception: pass
-        return None
-
-    paths = [p for _, p in client_paths]
-
-    decls = [_SOLO_DECL[k] for k, _ in client_paths if k in _SOLO_DECL]
-    if decls:
-        modules = check_round_modules(decls)
-        GATE.last["modules"] = modules
-        if modules["problems"]:
-            log.warning("🧩 Pool %s: SOLO module declarations inconsistent — %s",
-                        pool_id, "; ".join(modules["problems"]))
-        if modules["missing"]:
-            log.info("🧩 Pool %s: modules nobody trained: %s", pool_id, modules["missing"])
-
-    pdecls = [_PARADIGM_DECL[k] for k, _ in client_paths if k in _PARADIGM_DECL]
-    if pdecls:
-        paradigms = check_round_paradigms(pdecls)
-        GATE.last["paradigms"] = paradigms
-        if paradigms["problems"]:
-            log.warning("🧠 Pool %s: training declarations inconsistent — %s",
-                        pool_id, "; ".join(paradigms["problems"]))
-        elif len(paradigms["paradigms"]) == 1:
-            name = next(iter(paradigms["paradigms"]))
-            log.info("🧠 Pool %s: %d peer(s) declared paradigm %s "
-                     "(declaration, not verified: the wire is one flat vector)", pool_id, len(pdecls), name)
-
-    with _cross_check_lock:
-        # A sparse cohort is compared through its index arrays (~150 MB per 13 M entries),
-        # not through a 2.6 GB fp32 vector per peer, so it does not need the dense budget.
-        # Demanding it anyway makes a small VPS discard every pool it could have measured.
-        try:
-            _cc_all_sparse = all(
-                getattr(open_delta(p, MODEL_SIZE), "base_codec", "dense") == "sparse" for p in paths)
-        except Exception:
-            _cc_all_sparse = False
-        if not _mem_guard(0.4 if _cc_all_sparse else 0.8, f"pool {pool_id} cross-check"):
-            log.error(f"❌ Pool {pool_id}: memory pressure — cross-check MANDATORY, DISCARDING all")
-            for p in paths:
-                try: os.remove(p)
-                except Exception: pass
-            return None
-        kept, weights, flagged, discarded = GATE.check(paths, MODEL_SIZE)
-
-    for fp in flagged:
-        _flag_byzantine_from_delta(fp, f"cross-check outlier in pool {pool_id}")
-        try: os.remove(fp)
-        except Exception: pass
-    for dp in discarded:
-        try: os.remove(dp)
-        except Exception: pass
-
-    # ── Mandatory: need 2+ survivors ──
-    if len(kept) < 2:
-        log.error(f"❌ Pool {pool_id}: {len(paths)}→{len(kept)} survivors — cross-check FAILED, DISCARDING")
-        for kp in kept:
-            try: os.remove(kp)
-            except Exception: pass
-        return None
-
-    for kp in kept:
-        try:
-            with open(kp, 'rb') as f:
-                ml = struct.unpack('<I', f.read(4))[0]
-                md = json.loads(f.read(ml).decode('utf-8'))
-            nk = md.get("nodeKey", "")
-            uid = user_id_from_key(nk)
-            if uid:
-                with USERS.lock:
-                    u = USERS.db["users"].get(uid)
-                    if u:
-                        u["stats"]["contributions"] = u["stats"].get("contributions", 0) + 1
-                        USERS.save()
-                log.info(f"✅ trust credited to {nk} (pool {pool_id})")
-        except Exception as e: log.error(f"credit failed for {kp}: {e}")
-
-    log.info(f"✅ Pool {pool_id}: {len(paths)}→{len(kept)} survivor(s), cross-check PASSED")
-    return list(zip(kept, weights))
-
 # ============ PUBLIC LOG HELPERS ============
-def _persist_pool_verdicts(pool: dict, survivors) -> None:
-    """Attach the cross-check outcome to each persisted submission."""
-    if ORCH is None: return
-    try:
-        kept_paths = {item[0] for item in (survivors or [])}
-        known = {s.delta_path: s for s in ORCH.submission.load_submissions(pool_id=pool["pool_id"])}
-        for client_key, path in pool.get("deltas", {}).items():
-            sub = known.get(path)
-            if sub is None:
-                continue
-            if path in kept_paths:
-                ORCH.verification.record(sub.submission_id, "accepted", reason="cross_check_passed",
-                                         evidence={"pool": pool["pool_id"], "survivors": len(kept_paths)})
-            else:
-                ORCH.verification.record(sub.submission_id, "rejected", reason="cross_check_outlier",
-                                         evidence={"pool": pool["pool_id"], "survivors": len(kept_paths)})
-    except Exception as e:
-        log.warning(f"⚠️ verification persist failed: {e}")
-
-def _pub_pool_result(pool: dict, survivors) -> None:
-    """Called right after the cross-check, BEFORE the early merge (merged files lose per-client loss)."""
-    try:
-        _persist_pool_verdicts(pool, survivors)
-        pid = pool["pool_id"]; n_cl = len(pool["clients"]); n_sub = len(pool.get("deltas", {}))
-        if not survivors:
-            PUB.event("pool_discarded", pool=pid, clients=n_cl, submitted=n_sub, power_solo=bool(pool.get("power")),
-                      rescued=bool(pool.get("rescue")))
-            return
-        samples = []
-        for item in survivors:
-            md = read_metadata(item[0]) or {}
-            samples.append((md.get("loss"), md.get("tokensProcessed") or md.get("tokens") or 1))
-        PUB.note_pool_losses(round_state["current_round"], pid, samples, MODEL.step)
-        PUB.event("pool_passed", pool=pid, clients=n_cl, submitted=n_sub, survivors=len(survivors),
-                  power_solo=bool(pool.get("power")), rescued=bool(pool.get("rescue")))
-    except Exception: pass
-
 def _model_digest() -> str:
     h = hashlib.sha256()
     for t in (MODEL.weights, MODEL.engram_weights):
@@ -3590,8 +3377,8 @@ def _complete_pool_sync(pool: dict):
     survivors = None; failed = False
     try:
         POOL_STORE.status(pool, "completing")
-        survivors = _run_pool_cross_check(pool)
-        _pub_pool_result(pool, survivors)
+        survivors = CROSS_CHECKS.run(pool)
+        VERDICTS.publish(pool, survivors)
         # read the A3 metadata before taking the pool lock (it touches the delta headers on disk)
         stats = pool_delta_stats(survivors) if survivors else {"tokens": 0, "optimizerSteps": None}
         power_solo = bool(survivors) and pool.get("power") and len(pool["clients"]) == 1
@@ -5147,18 +4934,18 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
             cc_paradigm = (body.get("paradigm") or "backprop")
             try: cc_diloco_inner = int(body.get("dilocoInner") or 0)
             except (TypeError, ValueError): cc_diloco_inner = 0
-            _PARADIGM_DECL[client_key] = {"submissionId": client_key,
-                                         "paradigm": cc_paradigm,
-                                         "dilocoInner": cc_diloco_inner}
+            CROSS_CHECKS.paradigms[client_key] = {"submissionId": client_key,
+                                                  "paradigm": cc_paradigm,
+                                                  "dilocoInner": cc_diloco_inner}
             if str(cc_paradigm).strip().lower() != "backprop":
                 log.info("🧠 %s: submitted a %s update (inner=%d); the merge path is "
                          "still the whole-model layout, so this is recorded not verified",
                          client_key, cc_paradigm, cc_diloco_inner)
             if cc_solo_module is not None:
-                _SOLO_DECL[client_key] = {"submissionId": client_key,
-                                          "soloModule": cc_solo_module,
-                                          "soloModules": cc_solo_modules,
-                                          "soloSplit": cc_solo_split}
+                CROSS_CHECKS.solo_modules[client_key] = {"submissionId": client_key,
+                                                         "soloModule": cc_solo_module,
+                                                         "soloModules": cc_solo_modules,
+                                                         "soloSplit": cc_solo_split}
             tgt_autocast = task_meta.get("targetAutocast")
             if tgt_autocast and tgt_autocast != "any" and cc_used:
                 hw = client_hardware.get(client_key) or {}
@@ -6218,21 +6005,14 @@ def _outer_grad_buffer():
     _OUTER["grad"] = g
     _OUTER["wte_zeroed"] = bool(need_zero)
     return g
-# SOLO module declarations per client, so a round can be checked as a whole
-# ("every module covered exactly once, one shared split"). Advisory only: a delta
-# is a single flat vector, so the server cannot prove which module a peer trained.
-_SOLO_DECL = {}
-# Advisory per-client record of the training rule and DiLoCo inner steps declared
-# in submit_extra; a delta is one flat vector, so the server can only check that
-# the round agrees (solo_check.check_round_paradigms), not verify the claim. That
-# function returns verified=False on purpose: a peer-chosen string is not proof,
-# and the round record carries the caveat so nobody reads agreement as assurance.
-_PARADIGM_DECL = {}
 
 GATE = CrossCheckGate(
     GeometricCheck(tasks=db["tasks"], hardware=client_hardware, stream_steps=_STREAM_STEP, limits=HARDEN, cross_check=CROSS_CHECK,
                    max_norm_ratio=N2_MAX_NORM_RATIO, min_cos=N2_MIN_COS),
     publog=PUB, fallback=CROWDGPT_GATE_FALLBACK)
+CROSS_CHECKS = PoolCrossCheck(GATE, flags=ByzantineFlags(USERS, publog=PUB, ban_threshold=CROSS_CHECK["BAN_THRESHOLD"]), users=USERS,
+                              model_size=MODEL_SIZE, mem_guard=_mem_guard)
+VERDICTS = PoolVerdicts(ORCH, publog=PUB, round_state=round_state, model=MODEL)
 
 # ============ AGGREGATION (WITH ANTI-HALVING SAFEGUARDS) ============
 _prev_weight_norm = {"v": 0.0}

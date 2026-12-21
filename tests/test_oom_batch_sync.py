@@ -20,6 +20,7 @@ import unittest
 try:  # the repo's CI job is stdlib-only; skip there instead of erroring on import
     import torch  # noqa: F401
     from crowdgpt_server import server  # noqa: F401
+    from crowdgpt_server.crosschecks.flags import ByzantineFlags
 except Exception as exc:  # pragma: no cover - environment dependent
     raise unittest.SkipTest(f"needs server dependencies: {exc}")
 
@@ -59,31 +60,20 @@ class OomExemptionTest(unittest.TestCase):
             f.write(blob)
         return path
 
+    def setUp(self):
+        self.calls = []
+        self.flags = ByzantineFlags(None, publog=None, ban_threshold=3)
+        self.flags.flag = lambda *a: self.calls.append(a)
+
     def test_a_declared_downscale_is_not_a_byzantine_flag(self):
-        calls = []
-        saved = server._flag_byzantine
-        server._flag_byzantine = lambda *a, **k: calls.append(a)
-        try:
-            before = server._OOM_EXEMPT["count"]
-            server._flag_byzantine_from_delta(
-                self._delta({"nodeKey": "k", "nodeIp": "1.2.3.4", "oomDownscales": 2}),
-                "cross-check outlier")
-            self.assertEqual(server._OOM_EXEMPT["count"], before + 1)
-            self.assertEqual(calls, [])
-        finally:
-            server._flag_byzantine = saved
+        self.flags.flag_delta(self._delta({"nodeKey": "k", "nodeIp": "1.2.3.4", "oomDownscales": 2}), "cross-check outlier")
+        self.assertEqual(self.flags.oom_exempt, 1)
+        self.assertEqual(self.calls, [])
 
     def test_without_a_declared_downscale_the_flag_still_fires(self):
-        calls = []
-        saved = server._flag_byzantine
-        server._flag_byzantine = lambda *a, **k: calls.append(a)
-        try:
-            server._flag_byzantine_from_delta(
-                self._delta({"nodeKey": "k", "nodeIp": "1.2.3.4"}), "cross-check outlier")
-            self.assertEqual(len(calls), 1)
-            self.assertEqual(calls[0][0], "k")
-        finally:
-            server._flag_byzantine = saved
+        self.flags.flag_delta(self._delta({"nodeKey": "k", "nodeIp": "1.2.3.4"}), "cross-check outlier")
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0][0], "k")
 
 
 if __name__ == "__main__":

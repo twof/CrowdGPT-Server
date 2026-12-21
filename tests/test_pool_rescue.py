@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from typing import Optional, Tuple
 from unittest import mock
 
+from crowdgpt_server.crosschecks.verdicts import PoolVerdicts
 from crowdgpt_server.auth.dependencies import user_id_from_key
 from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.dataset.state import DatasetState
@@ -391,10 +392,9 @@ class CleanupTickTests(unittest.TestCase):
         ns = _ns(pool_lock=threading.Lock(), pools={}, client_pool_map={}, active_clients={},
                  FL_CONFIG={"IP_TIMEOUT_S": 900},
                  complete=self.spawned.append,
-                 _persist_pool_verdicts=lambda pool, survivors: None,
                  POOL_TIMES=SimpleNamespace(ended=lambda pool, outcome, now=None: self.ended.append(outcome)))
         self.ended = []
-        self.ns = _load(("_pub_pool_result",), _with_seats(ns))
+        self.ns = _with_seats(ns)
         self.tick = lifecycle(ns).tick
         self.now = time.time()
 
@@ -529,8 +529,9 @@ class CleanupTickTests(unittest.TestCase):
 
     def test_result_events_carry_rescued(self):
         pub = self.ns["PUB"]
-        self.ns["_pub_pool_result"](_pool(rescue={"reason": "silent"}), None)
-        self.ns["_pub_pool_result"](_pool(), None)
+        verdicts = PoolVerdicts(None, publog=pub, round_state={}, model=None)
+        verdicts.publish(_pool(rescue={"reason": "silent"}), None)
+        verdicts.publish(_pool(), None)
         discarded = [kw for name, kw in pub.events if name == "pool_discarded"]
         self.assertEqual([kw["rescued"] for kw in discarded], [True, False])
 
