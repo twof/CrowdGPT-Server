@@ -117,7 +117,7 @@ class InflightDeltaCleanupProtectionTests(unittest.TestCase):
             "HARDEN": {"MIN_FREE_DISK_TASK_BYTES": 1},
             "_last_disk_warn": {"t": 0.0},
             "_cleanup_expired_uploads": lambda: None,
-            "_pool_cleanup_tick": lambda: None,
+            "LIFECYCLE": SimpleNamespace(tick=lambda: None),
             "_free_disk_bytes": lambda: 10**12,
             "_disk_report": lambda: "ok",
             "_trim_heap": lambda: 0.0,

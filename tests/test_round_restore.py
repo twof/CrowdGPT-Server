@@ -20,12 +20,11 @@ from crowdgpt_server.orchestrator import Orchestrator  # noqa: E402
 
 from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.pools.store import PoolStore
-from pool_services import rescue_seats
+from pool_services import lifecycle, rescue_seats
 from server_source import SERVER_PY
 TREE = ast.parse(SERVER_PY.read_text(encoding="utf-8"))
 FUNCS = ("_persist_round_state", "_persist_submission",
-         "_restore_orchestrator_state", "_build_task_payload", "_maybe_complete_pool", "_pool_cleanup_tick",
-         "_task_alive_for", "_stale_pool_scale", "_after_member_left")
+         "_restore_orchestrator_state", "_build_task_payload", "_stale_pool_scale")
 A, B, C = "user:a:dev:1", "user:b:dev:1", "user:c:dev:1"
 
 
@@ -55,10 +54,11 @@ class Server:
             "CROWDGPT_MAX_STALE_STEPS": 64, "ROUND_END_MARGIN_S": 300, "SIZER": SimpleNamespace(round_time_left_s=lambda: 7200.0),
             "PUB": type("Pub", (), {"event": lambda *a, **k: None})(),
             "FL_CONFIG": {"IP_TIMEOUT_S": 900}, "STALE_DAMP_HALF_STEPS": 32.0,
-            "_spawn_pool_completion": self.completed.append,
+            "complete": self.completed.append,
         }
         self.ns["POOL_STORE"] = PoolStore(self.orch.scheduling, self.ns["round_state"])
         self.ns["RESCUE"] = rescue_seats(self.ns)
+        self.lifecycle = lifecycle(self.ns)
         found = {n.name for n in TREE.body if isinstance(n, ast.FunctionDef)}
         assert not set(FUNCS) - found, f"server.py does not define {set(FUNCS) - found}"
         body = [n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name in FUNCS]
@@ -108,7 +108,7 @@ def test_round_is_restored_after_the_step_advanced(tmp_path):
     assert new.restored is True
     assert new.round_state["current_round"] == 7
     assert new.pools["p1"]["status"] == "training"
-    assert new._task_alive_for("task_p1", A) and new._task_alive_for("task_p1", B)
+    assert new.lifecycle.task_alive_for("task_p1", A) and new.lifecycle.task_alive_for("task_p1", B)
 
 
 def test_round_from_a_later_step_is_not_restored(tmp_path):
@@ -136,10 +136,10 @@ def test_first_cleanup_after_a_restart_keeps_members_that_had_no_time_to_poll(tm
     old.train("p1", A, B)
 
     new = restart(old, step=100)
-    new._pool_cleanup_tick()
+    new.lifecycle.tick()
 
     assert new.pools["p1"]["clients"] == [A, B]
-    assert new._task_alive_for("task_p1", A)
+    assert new.lifecycle.task_alive_for("task_p1", A)
 
 
 def test_member_that_never_comes_back_is_still_evicted(tmp_path):
@@ -149,7 +149,7 @@ def test_member_that_never_comes_back_is_still_evicted(tmp_path):
 
     new = restart(old, step=100)
     new.active_clients[B] -= 901
-    new._pool_cleanup_tick()
+    new.lifecycle.tick()
 
     assert [p["pool_id"] for p in new.completed] == ["p1"]
 
@@ -163,7 +163,7 @@ def test_restored_pool_gets_no_rescue_seat(tmp_path):
     new = restart(old, step=100)
     assert new.pools["p1"]["base_step"] == 100
     new.active_clients[B] -= 901
-    new._pool_cleanup_tick()
+    new.lifecycle.tick()
 
     assert "rescue" not in new.pools["p1"]
     assert [p["pool_id"] for p in new.completed] == ["p1"]
