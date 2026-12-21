@@ -190,7 +190,7 @@ class CompletePoolOutcome(unittest.TestCase):
             "CROSS_CHECK": {"TARGET_BATCH_SIZE": 2}, "POWER_POOL_ID": "power", "POWER": {"SOLO_WEIGHT": 1.0},
             "pool_lock": threading.Lock(), "_apply_lock": threading.Lock(), "pools": {}, "ready_pools": [],
             "POOL_STORE": mock.Mock(),
-            "_run_pool_cross_check": cross_check, "_pub_pool_result": lambda pool, s: None,
+            "CROSS_CHECKS": mock.Mock(run=cross_check), "VERDICTS": mock.Mock(),
             "pool_delta_stats": lambda s: {"tokens": 100, "optimizerSteps": 500},
             "any_sparse": lambda s, n: False, "_merge_pool_deltas": lambda pid, s: "/tmp/merged.delta",
             "_merge_power_solo": lambda pool, s: None, "_wait_no_serving": lambda: None,

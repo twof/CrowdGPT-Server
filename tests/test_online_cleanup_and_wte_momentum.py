@@ -222,8 +222,8 @@ class InflightDeltaCleanupProtectionTests(unittest.TestCase):
             ns["_apply_lock"] = threading.Lock()
             ns["PUB"] = SimpleNamespace(event=lambda *a, **kw: None)
             ns["POOL_STORE"] = mock.Mock()
-            ns["_run_pool_cross_check"] = lambda _p: [(str(p1), 0.5), (str(p2), 0.5)]
-            ns["_pub_pool_result"] = lambda *a, **kw: None
+            ns["CROSS_CHECKS"] = mock.Mock(run=lambda _p: [(str(p1), 0.5), (str(p2), 0.5)])
+            ns["VERDICTS"] = mock.Mock()
             ns["pool_delta_stats"] = lambda _s: {"tokens": 2000, "optimizerSteps": 10}
             ns["any_sparse"] = lambda _s, _n: True
             ns["_wait_no_serving"] = lambda: ns["_cleanup_tick"]()  # simulate 60s sweep mid-wait!
@@ -680,8 +680,8 @@ class OnlineThroughputAndStalenessTests(unittest.TestCase):
                 "MODEL_SIZE": 16,
                 "PUB": SimpleNamespace(event=lambda *a, **kw: None),
                 "POOL_STORE": mock.Mock(),
-                "_pub_pool_result": lambda *a, **kw: None,
-                "_run_pool_cross_check": lambda p: [(list(p["deltas"].values())[0], 1.0)],
+                "VERDICTS": mock.Mock(),
+                "CROSS_CHECKS": mock.Mock(run=lambda p: [(list(p["deltas"].values())[0], 1.0)]),
                 "pool_delta_stats": lambda s: {"tokens": 1000, "optimizerSteps": 10},
                 "any_sparse": lambda s, n: True,
                 "_merge_pool_deltas": lambda *a, **kw: None,

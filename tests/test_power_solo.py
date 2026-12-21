@@ -1,10 +1,9 @@
-"""Power-solo training: enabled by default and its delta is accepted without a peer."""
+"""Power-solo training is enabled by default. tests/test_pool_cross_check.py covers how its delta is checked."""
 
 import ast
 import os
 import typing
 import unittest
-from pathlib import Path
 from unittest import mock
 
 from server_source import SERVER_PY as SERVER
@@ -47,29 +46,6 @@ class PowerSolo(unittest.TestCase):
         with mock.patch.dict(os.environ, {"CROWDGPT_POWER_SOLO_ENABLED": "0"}, clear=True):
             ns = _load("POWER")
         self.assertFalse(ns["POWER"]["SOLO_ENABLED"])
-
-    def test_cross_check_routes_a_power_solo_pool_to_its_check(self):
-        seen = []
-        sentinel = [("/tmp/power.delta", 1.0)]
-        pool = {"pool_id": "p1", "power": True, "clients": ["alice"],
-                "deltas": {"alice": "/tmp/power.delta"}}
-        ns = _load("_run_pool_cross_check", {
-            "_run_power_solo_check": lambda p: (seen.append(p), sentinel)[1],
-        })
-        self.assertIs(ns["_run_pool_cross_check"](pool), sentinel)
-        self.assertEqual(seen, [pool])
-
-    def test_power_solo_check_accepts_a_finite_delta(self):
-        ns = _load("_run_power_solo_check", {
-            "MODEL_SIZE": 16,
-            "stored_norm": lambda path, size: 1.0,
-            "USERS": mock.MagicMock(db={"users": {}}),
-            "user_id_from_key": lambda key: None,
-        })
-        pool = {"pool_id": "p1",
-                "deltas": {"alice": "/tmp/power.delta"}}
-        self.assertEqual(ns["_run_power_solo_check"](pool),
-                         [("/tmp/power.delta", 1.0)])
 
 
 if __name__ == "__main__":
