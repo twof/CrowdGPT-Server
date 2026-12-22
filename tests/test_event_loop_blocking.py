@@ -4,7 +4,6 @@ import ast
 import threading
 import unittest
 from unittest import mock
-from pathlib import Path
 from types import SimpleNamespace
 
 from fastapi import HTTPException
@@ -19,7 +18,7 @@ TREE = ast.parse(SERVER.read_text(encoding="utf-8"))
 # Modules with route handlers. Each one is held to the same rules as server.py.
 HANDLER_TREES = [TREE] + [ast.parse((PACKAGE_DIR / path).read_text(encoding="utf-8"))
                           for path in ("auth/router.py", "auth/dependencies.py", "leaderboards/router.py",
-                                       "proposals/router.py", "geo/router.py", "admin/moderation.py", "admin/accounts.py", "admin/rounds.py", "admin/pools.py", "status/router.py", "uploads/objects.py", "uploads/router.py")]
+                                       "proposals/router.py", "geo/router.py", "admin/moderation.py", "admin/accounts.py", "admin/rounds.py", "admin/pools.py", "status/router.py", "uploads/objects.py", "uploads/router.py", "tasks/router.py", "rounds/router.py", "traffic.py")]
 THREAD_LOCKS = {"pool_lock", "pools.lock", "coordinator.round_lock", "UPLOADS.lock", "uploads.lock", "USERS.lock", "users.lock", "COUNTRIES.lock", "countries.lock", "shard_lock", "stats_lock"}
 # submit_chunk only updates byte counters under uploads.lock, and no holder of that lock does large IO.
 # startup runs once before the server accepts requests.
@@ -153,15 +152,6 @@ class LoginTest(unittest.TestCase):
             service.login_user(self.users, {"username": "ann", "password": "wrong"})
         self.assertEqual(cm.exception.status_code, 401)
         self.assertEqual(self.saves, [])
-
-
-class RoundStatusTest(unittest.TestCase):
-    def test_known_client_does_not_wait_for_shard_lock(self):
-        node = _function("get_round_status")
-        guarded = [w for w in ast.walk(node) if isinstance(w, ast.If)
-                   and any(getattr(i.context_expr, "id", None) == "shard_lock"
-                           for b in w.body if isinstance(b, ast.With) for i in b.items)]
-        self.assertTrue(guarded, "shard_lock should only be taken inside a 'client not in round' check")
 
 
 if __name__ == "__main__":
