@@ -172,17 +172,10 @@ def read_exact(file_obj, num_bytes):
         data.extend(chunk)
     return bytes(data)
 
-from crowdgpt_server.krum_stream import (plan_round, stream_add_base_delta, stream_add_base_delta_pair,
-                          read_engram_tail, open_delta,
-                          _parse_sparse as _parse_sparse_block)
-try:
-    from crowdgpt_server.krum_stream import open_base_delta_band_reader as _open_base_delta_band_reader
-except ImportError:
-    _open_base_delta_band_reader = None
+from crowdgpt_server.krum_stream import open_delta, _parse_sparse as _parse_sparse_block
 from crowdgpt_server.anchor_step import (anchor_state as _anchor_state, resolve_every as _resolve_anchor_every,
                          should_anchor as _should_anchor)
-from crowdgpt_server.outer_step import nesterov_update as _outer_nesterov_update, resolve_momentum as _resolve_outer_momentum, \
-    streaming_scales as _outer_scales, buffer_bytes as _outer_buffer_bytes
+from crowdgpt_server.outer_step import streaming_scales as _outer_scales
 from crowdgpt_server import pool_policy as POOL_POLICY
 from crowdgpt_server.public_log import PUB, PublicLog   # public event log + loss history
 from crowdgpt_server import bans
@@ -191,6 +184,8 @@ from crowdgpt_server.client_version import ClientVersionGate
 from crowdgpt_server.client_ip import TRUSTED_PROXY_NETS, get_client_ip, get_subnet
 from crowdgpt_server.admin import accounts as account_admin_router, geo as geo_admin_router, moderation as moderation_router, pools as pool_admin_router, rounds as round_admin_router
 from crowdgpt_server.admin.dependencies import Coordinator, require_admin
+from crowdgpt_server.aggregation.apply import apply_base_deltas
+from crowdgpt_server.aggregation.momentum import OuterMomentum
 from crowdgpt_server.aggregation.queue import AggregationQueue
 from crowdgpt_server.auth import router as auth_router
 from crowdgpt_server.auth.dependencies import banned_reason, get_client_key, remember_signing_key, user_id_from_key
@@ -994,34 +989,6 @@ def _drop_page_cache(path_or_fd, sync: bool = False) -> None:
             fadvise(fd, 0, 0, dontneed)
     except Exception:
         pass
-
-
-def _evict_memmap(mm_obj, path) -> None:
-    """Flush a MAP_SHARED numpy memmap to disk, unmap its PTEs, and evict its page cache.
-
-    Calling `posix_fadvise(DONTNEED)` alone does NOT release dirty or actively
-    mapped `np.memmap` pages from Linux cgroup `memory.current` / VmRSS.
-    Flushing (`msync`), then advising `MADV_DONTNEED` on the underlying
-    `MAP_SHARED` mapping, then `fdatasync` + `POSIX_FADV_DONTNEED` returns the
-    multi-GB backing pages to the OS while keeping the tensor handle valid.
-    """
-    mm_target = getattr(mm_obj, "_outer_mm", mm_obj) if mm_obj is not None else None
-    if mm_target is not None:
-        if hasattr(mm_target, "flush"):
-            try:
-                mm_target.flush()
-            except Exception:
-                pass
-        try:
-            import mmap as _mmap
-            madv_dontneed = getattr(_mmap, "MADV_DONTNEED", None)
-            backing = getattr(mm_target, "_mmap", None)
-            if madv_dontneed is not None and backing is not None and hasattr(backing, "madvise"):
-                backing.madvise(madv_dontneed)
-        except Exception:
-            pass
-    if path is not None:
-        _drop_page_cache(path, sync=True)
 
 
 def _memory_report(stage: str) -> float:
@@ -2239,6 +2206,9 @@ ACTIVATOR = PoolActivator(
 MATCHMAKER = Matchmaker(POOLS, LIVE_CLIENTS, waiting=WAITING, rescue=RESCUE, compat=COMPAT, store=POOL_STORE,
                         activate=ACTIVATOR.activate, tasks=db["tasks"], matchmaking=MATCHMAKING, power=POWER)
 
+MOMENTUM = OuterMomentum(CHECKPOINT_DIR / "outer_momentum.f32", model_size=MODEL_SIZE, config=MODEL_CONFIG, default=CROWDGPT_OUTER_MOMENTUM,
+                         wte_default=CROWDGPT_WTE_OUTER_MOMENTUM, cross_check=CROSS_CHECK, step_tokens=ONLINE_STEP_TOKENS, mem_guard=_mem_guard,
+                         free_disk=lambda: _free_disk_bytes(), disk_reserve=HARDEN["MIN_FREE_DISK_UPLOAD_BYTES"], drop_cache=_drop_page_cache)
 MERGER = DeltaMerger(DELTA_TEMP_DIR, model_size=MODEL_SIZE, engram_dim=ENG_DIM, engram_buckets=ENG_NUM_BUCKETS, drop_cache=_drop_page_cache)
 GATE = CrossCheckGate(
     GeometricCheck(tasks=db["tasks"], hardware=client_hardware, stream_steps=STREAMS.steps, limits=HARDEN, cross_check=CROSS_CHECK,
@@ -2982,11 +2952,7 @@ def emergency_save():
     # Registered from startup() only: an import (tests, tools) must never overwrite real state with defaults.
     log.info("🛑 Shutting down, saving final state...")
     try:
-        _g = _OUTER.get("grad")
-        _mm = getattr(_g, "_outer_mm", _g) if _g is not None else None
-        if _mm is not None and hasattr(_mm, "flush"):
-            try: _mm.flush()
-            except Exception: pass
+        MOMENTUM.flush()
         CHECKPOINTS.save_state(); CHECKPOINTS.save_model(); CHECKPOINTS.save_engram()
         with USERS.lock:
             USERS.save()
@@ -4151,11 +4117,6 @@ def process_compressed_payload(compressed_path: str, client_ip: str, client_key:
             try: os.unlink(temp_decompressed)
             except Exception: pass
 
-# DiLoCo's carried gradient: momentum * (grad_t - grad_{t-1}) needs grad_{t-1},
-# and the server never materialises a mean, so it keeps sum(eff * delta) here.
-_OUTER = {"grad": None, "momentum": None, "rounds": 0}
-
-
 # Aggregator anchoring: the one participant that holds the whole model can take an
 # ordinary gradient step on the true terminal loss every N rounds, which is what
 # a MOSAIC slice can never do (it only ever sees a local surrogate). The step
@@ -4197,260 +4158,8 @@ def anchor_state_now() -> dict:
                          rounds=_ANCHOR["rounds"], last_loss=_ANCHOR["lastLoss"])
 
 
-def outer_momentum() -> float:
-    """Configured outer momentum for the round, re-read each time.
-
-    ``CROWDGPT_OUTER_MOMENTUM`` is the DiLoCo beta (default 0.7, overridable via the
-    ``CROWDGPT_OUTER_MOMENTUM`` environment variable).  The buffer below is a disk memmap
-    so the carried gradient survives a restart under the same schedule, and auto-zeros
-    whenever ``momentum``, ``TARGET_LR``, or ``ONLINE_STEP_TOKENS`` changes.
-    """
-    raw = os.getenv("CROWDGPT_OUTER_MOMENTUM")
-    return _resolve_outer_momentum(raw if (raw is not None and raw != "") else CROWDGPT_OUTER_MOMENTUM)
 
 
-def wte_outer_momentum() -> float:
-    """Outer momentum for the leading ``wte`` embedding slice.
-
-    Defaults to ``CROWDGPT_WTE_OUTER_MOMENTUM`` (0.0). Set env ``CROWDGPT_WTE_OUTER_MOMENTUM``
-    to ``"inherit"`` (or ``"same"``) to match the trunk ``outer_momentum()``.
-    """
-    raw = os.getenv("CROWDGPT_WTE_OUTER_MOMENTUM")
-    if raw is not None and raw.strip().lower() in ("inherit", "same"):
-        return outer_momentum()
-    return _resolve_outer_momentum(raw if (raw is not None and raw != "") else CROWDGPT_WTE_OUTER_MOMENTUM)
-
-
-def _wte_param_slice_end() -> int:
-    """End offset of the leading tied ``wte`` table inside the flat base parameter vector.
-
-    Returns 0 when ``MODEL_SIZE <= vocabSize * dim`` (e.g. tiny synthetic unit-test models)
-    so decoupled ``wte`` momentum only activates on real full-model layouts.
-    """
-    try:
-        n_wte = int(MODEL_CONFIG.get("vocabSize", 0)) * int(MODEL_CONFIG.get("dim", 0))
-    except Exception:
-        return 0
-    return n_wte if (0 < n_wte < MODEL_SIZE) else 0
-
-
-def _scatter_base_delta_decoupled(weights: torch.Tensor, grad_buf: torch.Tensor, df,
-                                  eff: float, oscale: dict, wte_oscale: dict,
-                                  wte_end: int, wte_mom: float) -> None:
-    """Stream-scatter one base delta with decoupled outer momentum on ``[:wte_end]`` vs ``[wte_end:]``."""
-    w_wte = wte_oscale["weight"] * eff
-    b_wte = (wte_oscale["buffer"] * eff) if wte_mom > 0.0 else 0.0
-    w_tr = oscale["weight"] * eff
-    b_tr = (oscale["buffer"] * eff) if oscale.get("decay", 0.0) > 0.0 else 0.0
-    if getattr(df, "base_codec", "dense") == "sparse":
-        with open(df.path, "rb") as f:
-            f.seek(df.base_offset)
-            raw = f.read(df.base_bytes)
-        if len(raw) != df.base_bytes:
-            raise ValueError("short base delta")
-        idx, vals = _parse_sparse_block(raw, df.model_size)
-        if idx.numel() == 0:
-            return
-        if idx.numel() == 1 or bool((idx[1:] >= idx[:-1]).all()):
-            split = int(torch.searchsorted(idx, wte_end, right=False).item())
-            idx_w, vals_w = idx[:split], vals[:split]
-            idx_t, vals_t = idx[split:], vals[split:]
-        else:
-            mask = idx < wte_end
-            idx_w, vals_w = idx[mask], vals[mask]
-            idx_t, vals_t = idx[~mask], vals[~mask]
-        if idx_w.numel():
-            weights[:df.model_size].index_add_(0, idx_w, vals_w * w_wte)
-            if b_wte != 0.0:
-                grad_buf[:df.model_size].index_add_(0, idx_w, vals_w * b_wte)
-        if idx_t.numel():
-            weights[:df.model_size].index_add_(0, idx_t, vals_t * w_tr)
-            if b_tr != 0.0:
-                grad_buf[:df.model_size].index_add_(0, idx_t, vals_t * b_tr)
-        return
-    # Dense fallback: stream in bounded 4M-param chunks (~16 MB fp32)
-    chunk_params = 4_000_000
-    with open(df.path, "rb") as f:
-        f.seek(df.base_offset)
-        off = 0
-        while off < df.model_size:
-            cnt = min(chunk_params, df.model_size - off)
-            raw = f.read(cnt * 2)
-            if len(raw) < cnt * 2:
-                raise ValueError("short base delta")
-            arr = torch.from_numpy(np.frombuffer(raw, dtype=np.int16).copy()).view(torch.bfloat16).to(torch.float32)
-            end = off + cnt
-            if end <= wte_end:
-                weights[off:end].add_(arr, alpha=w_wte)
-                if b_wte != 0.0:
-                    grad_buf[off:end].add_(arr, alpha=b_wte)
-            elif off >= wte_end:
-                weights[off:end].add_(arr, alpha=w_tr)
-                if b_tr != 0.0:
-                    grad_buf[off:end].add_(arr, alpha=b_tr)
-            else:
-                cut = wte_end - off
-                weights[off:wte_end].add_(arr[:cut], alpha=w_wte)
-                if b_wte != 0.0:
-                    grad_buf[off:wte_end].add_(arr[:cut], alpha=b_wte)
-                weights[wte_end:end].add_(arr[cut:], alpha=w_tr)
-                if b_tr != 0.0:
-                    grad_buf[wte_end:end].add_(arr[cut:], alpha=b_tr)
-            off = end
-
-
-_AGG_BAND_PARAMS = 4_194_304   # 16 MB fp32 band = 64 x 65536 (exact SPK2 chunk multiple)
-
-
-def _apply_base_deltas_banded(weights: torch.Tensor, grad_buf: Optional[torch.Tensor],
-                              validated: list, model_size: int, lr: float, wd: float,
-                              applied_pw: float, mom: float, wte_mom: float, wte_end: int,
-                              oscale: Optional[dict], wte_oscale: Optional[dict],
-                              lock=None, band_params: int = _AGG_BAND_PARAMS):
-    """Fused single-pass sequential band aggregation of all validated base deltas.
-
-    Accumulates all deltas in a batch into one reusable 16 MB fp32 band buffer outside
-    ``weights_lock``, then touches ``MODEL.weights[b0:b1]`` and disk-backed ``grad_buf[b0:b1]``
-    once sequentially (fusing pre-norm, momentum carry/decay, weight decay, update, and
-    post-norm). Eliminates N x 40M scattered ``index_add_`` writes directly into the 2.45 GiB
-    ``OUTER_MOMENTUM_FILE`` memmap and keeps peak temporary RAM under ~30 MB.
-    """
-    decoupled_wte = (grad_buf is not None and wte_end > 0 and abs(wte_mom - mom) > 1e-9)
-    wd_scale = (1.0 - lr * wd * applied_pw) if wd > 0.0 else 1.0
-    if grad_buf is not None:
-        if not decoupled_wte and "decay" not in oscale:
-            log.error("⚠️ outer_step.streaming_scales() missing 'decay' key — deploy the matching outer_step.py! Falling back to zeroing grad_buf.")
-        elif decoupled_wte:
-            if mom > 0.0 and "decay" not in oscale:
-                log.error("⚠️ outer_step.streaming_scales() missing 'decay' key — deploy the matching outer_step.py! Falling back to zeroing grad_buf.")
-            if wte_mom > 0.0 and "decay" not in wte_oscale:
-                log.error("⚠️ outer_step.streaming_scales() missing 'decay' key — deploy the matching outer_step.py! Falling back to zeroing grad_buf.")
-
-    active_readers = []
-    engram_specs = []
-    total_applied = 0
-    total_tokens = 0
-    try:
-        for pool_id, path, weight, df, eff, _pw in validated:
-            try:
-                if weight > 0:
-                    reader = _open_base_delta_band_reader(df)
-                    active_readers.append((reader, eff, pool_id, path))
-                    engram_specs.append((path, df, weight, eff))
-                total_applied += 1
-                total_tokens += df.tokens
-            except Exception as e:
-                log.error(f"Failed to open band reader for {path} (pool {pool_id}): {e}")
-                import traceback; traceback.print_exc()
-
-        bands = []
-        step = max(1, int(band_params))
-        for b0 in range(0, model_size, step):
-            b1 = min(model_size, b0 + step)
-            if decoupled_wte and b0 < wte_end < b1:
-                bands.append((b0, wte_end))
-                bands.append((wte_end, b1))
-            else:
-                bands.append((b0, b1))
-
-        max_band = max((b1 - b0 for b0, b1 in bands), default=0)
-        acc_full = torch.empty(max_band, dtype=torch.float32) if max_band > 0 else torch.empty(0, dtype=torch.float32)
-        pre_norm_sq = 0.0
-        norm_sq = 0.0
-        wte_was_zeroed = bool(_OUTER.get("wte_zeroed"))
-
-        for b0, b1 in bands:
-            cnt = b1 - b0
-            acc = acc_full[:cnt]
-            acc.zero_()
-            if active_readers:
-                failed = None
-                for i_r, (reader, eff, pool_id, path) in enumerate(active_readers):
-                    try:
-                        reader.accumulate_band(b0, b1, acc, eff)
-                    except Exception as e:
-                        log.error(f"Failed to accumulate band [{b0}:{b1}] for {path} (pool {pool_id}): {e}")
-                        try:
-                            reader.close()
-                        except Exception:
-                            pass
-                        if failed is None:
-                            failed = set()
-                        failed.add(i_r)
-                if failed is not None:
-                    active_readers = [r for i_r, r in enumerate(active_readers) if i_r not in failed]
-
-            if grad_buf is None:
-                has_mom = False; carry = 0.0; decay = 0.0; w_scale = lr; b_scale = 0.0; zero_g = False
-            elif not decoupled_wte:
-                has_decay = ("decay" in oscale)
-                has_mom = True; carry = oscale["carry"]
-                decay = oscale["decay"] if has_decay else 0.0
-                w_scale = oscale["weight"]; b_scale = oscale["buffer"]; zero_g = not has_decay
-            elif b1 <= wte_end:
-                if wte_mom > 0.0:
-                    has_decay = ("decay" in wte_oscale)
-                    has_mom = True; carry = wte_oscale["carry"]
-                    decay = wte_oscale["decay"] if has_decay else 0.0
-                    w_scale = wte_oscale["weight"]
-                    b_scale = wte_oscale["buffer"] if (has_decay and decay > 0.0) else 0.0
-                    zero_g = not has_decay
-                else:
-                    has_mom = False; carry = 0.0; decay = 0.0
-                    w_scale = wte_oscale["weight"]; b_scale = 0.0
-                    zero_g = not wte_was_zeroed
-            else:
-                if mom > 0.0:
-                    has_decay = ("decay" in oscale)
-                    has_mom = True; carry = oscale["carry"]
-                    decay = oscale["decay"] if has_decay else 0.0
-                    w_scale = oscale["weight"]
-                    b_scale = oscale["buffer"] if (has_decay and decay > 0.0) else 0.0
-                    zero_g = not has_decay
-                else:
-                    has_mom = False; carry = 0.0; decay = 0.0
-                    w_scale = oscale["weight"]; b_scale = 0.0; zero_g = True
-
-            if lock is not None:
-                lock.acquire()
-            try:
-                w_slice = weights[b0:b1]
-                w_f = w_slice if w_slice.dtype == torch.float32 else w_slice.float()
-                pre_norm_sq += float(torch.dot(w_f, w_f).item())
-                if has_mom:
-                    g_slice = grad_buf[b0:b1]
-                    w_slice.add_(g_slice, alpha=carry)
-                    if zero_g:
-                        g_slice.zero_()
-                    else:
-                        g_slice.mul_(decay)
-                elif zero_g and grad_buf is not None:
-                    grad_buf[b0:b1].zero_()
-                if wd_scale != 1.0:
-                    w_slice.mul_(wd_scale)
-                if w_scale != 0.0:
-                    w_slice.add_(acc, alpha=w_scale)
-                if has_mom and b_scale != 0.0:
-                    grad_buf[b0:b1].add_(acc, alpha=b_scale)
-                w_f2 = w_slice if w_slice.dtype == torch.float32 else w_slice.float()
-                norm_sq += float(torch.dot(w_f2, w_f2).item())
-            finally:
-                if lock is not None:
-                    lock.release()
-
-        del acc_full
-        if decoupled_wte:
-            _OUTER["wte_zeroed"] = (wte_mom <= 0.0)
-        return math.sqrt(max(0.0, pre_norm_sq)), math.sqrt(max(0.0, norm_sq)), total_applied, total_tokens, engram_specs
-    finally:
-        for reader, _eff, _pid, _path in active_readers:
-            try:
-                reader.close()
-            except Exception:
-                pass
-
-
-OUTER_MOMENTUM_FILE = CHECKPOINT_DIR / "outer_momentum.f32"
 EMA_WEIGHTS_FILE = CHECKPOINT_DIR / "ema_weights.f32"
 EMA_ENGRAM_FILE = CHECKPOINT_DIR / "ema_engram.f32"
 _EMA = {"ready": False, "has_engram": False, "updates": 0, "step": 0, "pending_dt": 0.0}
@@ -4697,95 +4406,7 @@ def _update_weight_ema(step_fraction: float, step_now: int, chunk: int = 4_000_0
         return None
 
 
-def _outer_momentum_config_sig() -> dict:
-    mom = round(float(outer_momentum()), 6)
-    sig = {
-        "momentum": mom,
-        "target_lr": float(CROSS_CHECK.get("TARGET_LR", LEGACY_CLIENT_LR)),
-        "online_step_tokens": int(ONLINE_STEP_TOKENS),
-    }
-    _wfn = globals().get("wte_outer_momentum")
-    _wend_fn = globals().get("_wte_param_slice_end")
-    if callable(_wfn) and (not callable(_wend_fn) or _wend_fn() > 0):
-        wm = round(float(_wfn()), 6)
-        if abs(wm - mom) > 1e-9:
-            sig["wte_momentum"] = wm
-    return sig
-
-
-def _outer_grad_buffer():
-    """The carried gradient, memory-mapped to disk instead of held in RAM.
-
-    Same vector and same algebra as before, but file-backed: the kernel keeps its
-    pages in cache while memory is free and evicts them after writeback when it is
-    not, so holding it costs reclaimable page cache rather than 2.45 GiB of
-    anonymous resident memory. The old version allocated a full fp32 tensor that
-    was never released, which could starve the per-round ``_mem_guard(1.5)`` on the
-    *following* rounds and silently skip aggregation ("Round advances WITHOUT model
-    update"). Because ``available`` counts file-backed pages as available, that
-    failure mode disappears.
-
-    Access is one sequential read and one sequential write per round, inside an
-    aggregation that already streams tens of GB of deltas, so the I/O is noise.
-    The buffer survives restarts under an unchanged schedule, and automatically
-    re-zeros if ``momentum``, ``TARGET_LR``, or ``ONLINE_STEP_TOKENS`` changed so
-    stale velocity from an older LR/momentum regime cannot overshoot the new one.
-    """
-    g = _OUTER.get("grad")
-    if g is not None:
-        return g
-    size_bytes = MODEL_SIZE * 4
-    need = size_bytes / (1024 ** 3)
-    if not _mem_guard(0.3, "outer momentum buffer (disk-backed)"):
-        return None
-    if _free_disk_bytes() < size_bytes + HARDEN["MIN_FREE_DISK_UPLOAD_BYTES"]:
-        log.warning(f"⚠️ Outer momentum disabled this round: {need:.2f} GB buffer "
-                    f"would eat into the disk reserve")
-        return None
-    meta_path = OUTER_MOMENTUM_FILE.with_suffix(".meta.json")
-    cur_sig = _outer_momentum_config_sig()
-    need_zero = (not OUTER_MOMENTUM_FILE.exists()) or (OUTER_MOMENTUM_FILE.stat().st_size != size_bytes)
-    if not need_zero:
-        prev_sig = None
-        try:
-            if meta_path.exists():
-                prev_sig = json.loads(meta_path.read_text(encoding="utf-8"))
-        except Exception:
-            prev_sig = None
-        if prev_sig != cur_sig:
-            need_zero = True
-            log.info(f"🔄 Outer momentum schedule changed ({prev_sig} → {cur_sig}); "
-                     f"zeroing {OUTER_MOMENTUM_FILE.name} to drop stale velocity")
-    if need_zero:
-        try:
-            # truncate() leaves a sparse file: logical zeros, no 2.45 GB of writes
-            with open(OUTER_MOMENTUM_FILE, "wb") as f:
-                f.truncate(size_bytes)
-        except Exception as e:
-            log.warning(f"⚠️ Outer momentum disabled this round: cannot create "
-                        f"{OUTER_MOMENTUM_FILE.name}: {e}")
-            return None
-        log.info(f"💾 Outer momentum buffer: {OUTER_MOMENTUM_FILE.name} "
-                 f"({need:.2f} GiB on disk, zeroed)")
-    try:
-        meta_path.write_text(json.dumps(cur_sig, sort_keys=True), encoding="utf-8")
-    except Exception as e:
-        log.warning(f"⚠️ Could not write {meta_path.name}: {e}")
-    try:
-        mm = np.memmap(OUTER_MOMENTUM_FILE, dtype=np.float32, mode="r+", shape=(MODEL_SIZE,))
-        g = torch.from_numpy(mm)
-        if g is not mm:
-            try: g._outer_mm = mm
-            except Exception: pass
-    except Exception as e:
-        log.warning(f"⚠️ Outer momentum disabled this round: mmap failed: {e}")
-        return None
-    _OUTER["grad"] = g
-    _OUTER["wte_zeroed"] = bool(need_zero)
-    return g
-
 # ============ AGGREGATION (WITH ANTI-HALVING SAFEGUARDS) ============
-_prev_weight_norm = {"v": 0.0}
 
 def _stale_pool_scale(weight_step: Optional[int], cur_step: int) -> float:
     """Smoothly damp online deltas trained from stale base weights: 1 / (1 + lag / half_steps)."""
@@ -4884,10 +4505,10 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
                 try: os.remove(path)
                 except Exception: pass
         return
-    mom = outer_momentum()
-    wte_end = _wte_param_slice_end()
-    wte_mom = wte_outer_momentum() if wte_end > 0 else mom
-    grad_buf = _outer_grad_buffer() if (mom > 0 or wte_mom > 0) else None
+    mom = MOMENTUM.beta()
+    wte_end = MOMENTUM.wte_end
+    wte_mom = MOMENTUM.wte_beta() if wte_end > 0 else mom
+    grad_buf = MOMENTUM.buffer() if (mom > 0 or wte_mom > 0) else None
     if (mom > 0 or wte_mom > 0) and grad_buf is None:
         mom = 0.0; wte_mom = 0.0
     engram_specs = []
@@ -4984,88 +4605,12 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
     t_val = time.monotonic() - t_agg0
     t_base0 = time.monotonic()
     t_eng = 0.0
-    _use_banded = (_open_base_delta_band_reader is not None)
     try:
-        if _use_banded:
-            pre_norm, norm, total_applied, total_tokens, engram_specs = _apply_base_deltas_banded(
-                MODEL.weights, grad_buf, validated, MODEL_SIZE, lr, wd, applied_pw,
-                mom, wte_mom, wte_end, oscale, wte_oscale, lock=weights_lock,
-            )
-            t_base = time.monotonic() - t_base0
-        else:
-            with weights_lock:
-                # Measure pre_norm BEFORE momentum carry and weight decay so the sanity gate
-                # checks the true pre-update norm.
-                pre_norm_sq = 0.0; cs = 10_000_000
-                for i in range(0, MODEL_SIZE, cs):
-                    chunk = MODEL.weights[i:i + cs].float()
-                    pre_norm_sq += torch.sum(chunk * chunk).item()
-                    del chunk
-                pre_norm = math.sqrt(pre_norm_sq)
-                if grad_buf is not None:
-                    # True DiLoCo Nesterov/heavy-ball velocity recurrence (outer_step.streaming_scales):
-                    #   w += carry * v_{t-1}; v <- decay * v_{t-1}; then v += -sum(eff * d).
-                    # Guard against a partial deploy where an older outer_step.py lacks "decay" so
-                    # we log loudly instead of raising KeyError and freezing MODEL.step.
-                    if not decoupled_wte:
-                        MODEL.weights.add_(grad_buf, alpha=oscale["carry"])
-                        if "decay" in oscale:
-                            grad_buf.mul_(oscale["decay"])
-                        else:
-                            log.error("⚠️ outer_step.streaming_scales() missing 'decay' key — deploy the matching outer_step.py! Falling back to zeroing grad_buf.")
-                            grad_buf.zero_()
-                    else:
-                        if mom > 0.0:
-                            MODEL.weights[wte_end:].add_(grad_buf[wte_end:], alpha=oscale["carry"])
-                            if "decay" in oscale:
-                                grad_buf[wte_end:].mul_(oscale["decay"])
-                            else:
-                                log.error("⚠️ outer_step.streaming_scales() missing 'decay' key — deploy the matching outer_step.py! Falling back to zeroing grad_buf.")
-                                grad_buf[wte_end:].zero_()
-                        else:
-                            grad_buf[wte_end:].zero_()
-                        if wte_mom > 0.0:
-                            MODEL.weights[:wte_end].add_(grad_buf[:wte_end], alpha=wte_oscale["carry"])
-                            if "decay" in wte_oscale:
-                                grad_buf[:wte_end].mul_(wte_oscale["decay"])
-                            else:
-                                grad_buf[:wte_end].zero_()
-                            _OUTER["wte_zeroed"] = False
-                        elif not _OUTER.get("wte_zeroed"):
-                            # Zero stale wte velocity once; avoid dirtying 889 MiB of sparse zero pages every step.
-                            grad_buf[:wte_end].zero_()
-                            _OUTER["wte_zeroed"] = True
-                if wd > 0.0:
-                    MODEL.weights.mul_(1.0 - lr * wd * applied_pw)
-            for pool_id, path, weight, df, eff, _pw in validated:
-                try:
-                    if weight > 0:
-                        with weights_lock:
-                            if grad_buf is None:
-                                stream_add_base_delta(MODEL.weights, df, lr * eff)
-                            elif decoupled_wte:
-                                _scatter_base_delta_decoupled(MODEL.weights, grad_buf, df, eff,
-                                                              oscale, wte_oscale, wte_end, wte_mom)
-                            else:
-                                stream_add_base_delta_pair(MODEL.weights,
-                                                           oscale["weight"] * eff,
-                                                           grad_buf, oscale["buffer"] * eff, df)
-                        engram_specs.append((path, df, weight, eff))
-                    total_applied += 1
-                    total_tokens += df.tokens
-                except Exception as e:
-                    log.error(f"Failed to apply {path} (pool {pool_id}): {e}")
-                    import traceback; traceback.print_exc()
-                finally:
-                    gc.collect(); _trim_heap()
-            with weights_lock:
-                norm_sq = 0.0; cs = 10_000_000
-                for i in range(0, MODEL_SIZE, cs):
-                    chunk = MODEL.weights[i:i + cs].float()
-                    norm_sq += torch.sum(chunk * chunk).item()
-                    del chunk
-                norm = math.sqrt(norm_sq)
-            t_base = time.monotonic() - t_base0
+        pre_norm, norm, total_applied, total_tokens, engram_specs = apply_base_deltas(
+            MODEL.weights, grad_buf, validated, MODEL_SIZE, lr, wd, applied_pw,
+            mom, wte_mom, wte_end, oscale, wte_oscale, state=MOMENTUM, lock=weights_lock,
+        )
+        t_base = time.monotonic() - t_base0
         with weights_lock:
             if pre_norm > 0 and norm > 0:
                 ratio = norm / pre_norm
@@ -5139,7 +4684,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
         if grad_buf is not None:
             _evict_below = float(globals().get("OUTER_MEMMAP_EVICT_BELOW_GB", 3.5))
             if CROWDGPT_AGG_MODE != "online" or _avail_mem_gb() < _evict_below:
-                _evict_memmap(grad_buf, OUTER_MOMENTUM_FILE)
+                MOMENTUM.evict()
         gc.collect(); _trim_heap()
     if anchored:
         PUB.event("anchor_step", step=MODEL.step, loss=_ANCHOR["lastLoss"],
@@ -5390,7 +4935,7 @@ def get_round_status(request: Request):
         "hfDirectDownloads": bool(_build_hf_weights_metadata("bf16")),
         "requiredDeltaCodec": CLIENT_CODEC, "sparseFrac": CLIENT_SPARSE_FRAC,
         "engramCodec": CLIENT_ENGRAM_CODEC, "engramCodecPolicy": ENGRAM_CODEC_POLICY,
-        "outerMomentum": outer_momentum(), "wteOuterMomentum": wte_outer_momentum(),
+        "outerMomentum": MOMENTUM.beta(), "wteOuterMomentum": MOMENTUM.wte_beta(),
         "weightEma": {"enabled": weight_ema_decay() > 0.0, "decay": weight_ema_decay(),
                       "minDt": weight_ema_min_dt(), "pendingDt": round(float(_EMA.get("pending_dt", 0.0)), 4),
                       "updates": int(_EMA.get("updates", 0)), "step": int(_EMA.get("step", 0))},
@@ -5612,15 +5157,7 @@ def reload_checkpoint(step: int = -1):
                         if callable(_dpc): _dpc(cp_eng_file)
                     del buf_eng
                 MODEL.step = step
-            _OUTER.update(grad=None, rounds=0)  # momentum from the replaced weights would push the reloaded ones
-            _OUTER["wte_zeroed"] = False
-            if "OUTER_MOMENTUM_FILE" in globals():
-                try:
-                    if OUTER_MOMENTUM_FILE.exists(): OUTER_MOMENTUM_FILE.unlink()
-                    _om_meta = OUTER_MOMENTUM_FILE.with_suffix(".meta.json")
-                    if _om_meta.exists(): _om_meta.unlink()
-                except Exception as e:
-                    log.warning(f"could not remove {OUTER_MOMENTUM_FILE.name} on reload: {e}")
+            MOMENTUM.reset("on reload")     # momentum from the replaced weights would push the reloaded ones
             if "_reset_weight_ema" in globals():
                 _reset_weight_ema()
             loss_ratchet_state.update({"lastAcceptedLoss": None, "lastAcceptedStep": None}); _save_loss_state()
@@ -5658,15 +5195,7 @@ def admin_promote_ema(push: int = 1):
                 if MODEL.engram_weights is not None and EMA_ENGRAM_FILE.exists() and EMA_ENGRAM_FILE.stat().st_size == ENG_PARAMS * 4:
                     engram_promoted = _load_f32_file_into_tensor(EMA_ENGRAM_FILE, MODEL.engram_weights)
                 norm_after = flat_norm(MODEL.weights)
-                _OUTER.update(grad=None, rounds=0)
-                _OUTER["wte_zeroed"] = False
-                if "OUTER_MOMENTUM_FILE" in globals():
-                    try:
-                        if OUTER_MOMENTUM_FILE.exists(): OUTER_MOMENTUM_FILE.unlink()
-                        _om_meta = OUTER_MOMENTUM_FILE.with_suffix(".meta.json")
-                        if _om_meta.exists(): _om_meta.unlink()
-                    except Exception as e:
-                        log.warning(f"could not remove {OUTER_MOMENTUM_FILE.name} on promote_ema: {e}")
+                MOMENTUM.reset("on promote_ema")
                 _EMA["pending_dt"] = 0.0
                 gc.collect(); _trim_heap()
             finally:
@@ -5721,21 +5250,12 @@ def _reset_weights_to_init():
     try:
         if os.path.exists(_ROUND_TOKENS_FILE): os.unlink(_ROUND_TOKENS_FILE)
     except OSError: pass
-    _OUTER.update(grad=None, rounds=0)
     loss_ratchet_state.update({"lastAcceptedLoss": None, "lastAcceptedStep": None, "history": []}); _save_loss_state()
     RUN_STATS.totals, RUN_STATS.lora = no_totals(), no_lora()
     WEIGHT_NORM.reset()
     # A reset must not resurrect the momentum from before the reset: the carried gradient
     # belongs to a weight trajectory that no longer exists.
-    _OUTER["grad"] = None
-    _OUTER["wte_zeroed"] = False
-    _OUTER["rounds"] = 0
-    try:
-        if OUTER_MOMENTUM_FILE.exists(): OUTER_MOMENTUM_FILE.unlink()
-        _om_meta = OUTER_MOMENTUM_FILE.with_suffix(".meta.json")
-        if _om_meta.exists(): _om_meta.unlink()
-    except Exception as e:
-        log.warning(f"could not remove {OUTER_MOMENTUM_FILE.name}: {e}")
+    MOMENTUM.reset()
     if "_reset_weight_ema" in globals():
         _reset_weight_ema()
 

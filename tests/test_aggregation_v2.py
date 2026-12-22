@@ -20,6 +20,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 import torch
 from crowdgpt_server import server  # noqa: E402
+from crowdgpt_server.aggregation.momentum import OuterMomentum
 from crowdgpt_server.deltas.merge import DeltaMerger
 from crowdgpt_server.model.state import ModelState
 
@@ -87,9 +88,9 @@ class AggregationV2Test(unittest.TestCase):
                     "MIN_FREE_DISK_UPLOAD_BYTES": 0},
             INIT_MODE=server.INIT_MODE,
             CROWDGPT_AGG_MODE="round",
-            CROWDGPT_OUTER_MOMENTUM=0.0,
-            OUTER_MOMENTUM_FILE=Path(self.tmp) / "outer_momentum.f32",
-            _OUTER={"grad": None, "momentum": None, "rounds": 0},
+            MOMENTUM=OuterMomentum(Path(self.tmp) / "outer_momentum.f32", model_size=MODEL_SIZE, config=server.MODEL_CONFIG, default=0.0,
+                                   wte_default=0.0, cross_check=server.CROSS_CHECK, step_tokens=0, mem_guard=lambda *_args: True,
+                                   free_disk=server._free_disk_bytes, disk_reserve=0, drop_cache=server._drop_page_cache),
             _ROUND_TOKENS={"est": 1_000_000.0, "seen": 0},
             _ANCHOR={"step": None, "every": 0, "rounds": 0, "lastLoss": None},
             _mem_guard=lambda *_args: True,
@@ -308,7 +309,7 @@ class AggregationV2Test(unittest.TestCase):
         server.FL_CONFIG["SERVER_LR"] = 0.01
         runs = {}
         for label, momentum in (("plain", 0.0), ("mom", 0.9)):
-            server.CROWDGPT_OUTER_MOMENTUM = momentum
+            server.MOMENTUM.default = momentum
             server.MODEL.weights = torch.zeros(MODEL_SIZE, dtype=torch.float32)
             server.MODEL.step = 0
             weights, lrs = [], []
@@ -333,19 +334,19 @@ class AggregationV2Test(unittest.TestCase):
 
     def test_outer_momentum_buffer_survives_and_resets(self):
         """The buffer is reused across rounds and cleared by a revert."""
-        server.CROWDGPT_OUTER_MOMENTUM = 0.9
+        server.MOMENTUM.default = 0.9
         p = write_delta(self.delta_path("buf"), [0.1] * MODEL_SIZE)
         server.apply_round_aggregation([self.pool("a", [(p, 1.0)])])
-        gradient = server._OUTER["grad"]
+        gradient = server.MOMENTUM.velocity
         self.assertIsNotNone(gradient)
         self.assertEqual(tuple(gradient.shape), (MODEL_SIZE,))
         self.assertGreater(float(gradient.abs().sum()), 0.0)
-        self.assertEqual(server.OUTER_MOMENTUM_FILE.stat().st_size, MODEL_SIZE * 4)
+        self.assertEqual(server.MOMENTUM.path.stat().st_size, MODEL_SIZE * 4)
 
         p = write_delta(self.delta_path("revert"), [5.0] * MODEL_SIZE)
         server.apply_round_aggregation([self.pool("b", [(p, 1.0)])])
         self.assertIsNotNone(self._last_event("aggregation_reverted"))
-        self.assertIs(server._OUTER["grad"], gradient)
+        self.assertIs(server.MOMENTUM.velocity, gradient)
         self.assertEqual(float(gradient.abs().sum()), 0.0)
 
     # ------------------------------------------------------------------ step scaling (A3.1)

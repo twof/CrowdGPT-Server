@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import ast
 import json
-import logging
 import math
 import struct
 import sys
@@ -13,7 +12,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from typing import Optional
+from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
@@ -22,29 +21,12 @@ import torch
 
 from crowdgpt_server import krum_stream as K
 from crowdgpt_server import outer_step
+from crowdgpt_server.aggregation.apply import apply_base_deltas
 from crowdgpt_server.deltas import engram
 
 from server_source import SERVER_PY
 _SERVER_SRC = SERVER_PY.read_text(encoding="utf-8")
 _SERVER_TREE = ast.parse(_SERVER_SRC)
-
-
-def _load_banded_helper():
-    ns = {
-        "torch": torch,
-        "np": np,
-        "math": math,
-        "Optional": Optional,
-        "log": logging.getLogger("test_banded"),
-        "_OUTER": {"wte_zeroed": False},
-        "_open_base_delta_band_reader": K.open_base_delta_band_reader,
-        "_AGG_BAND_PARAMS": 4_194_304,
-    }
-    fn = next(n for n in _SERVER_TREE.body if isinstance(n, ast.FunctionDef) and n.name == "_apply_base_deltas_banded")
-    mod = ast.Module(body=[fn], type_ignores=[])
-    ast.fix_missing_locations(mod)
-    exec(compile(mod, str(SERVER_PY), "exec"), ns)
-    return ns
 
 
 def _pack_2bit(codes: np.ndarray) -> bytes:
@@ -209,7 +191,6 @@ class BandedAggregationParityTests(unittest.TestCase):
         return w, g, pre_norm, post_norm
 
     def test_banded_matches_reference_across_codecs_and_momentum_regimes(self):
-        ns = _load_banded_helper()
         rng = np.random.default_rng(123)
         model_size = 9_500
         # Deliberately put wte_end right in the middle of an SPK2 chunk (1024) AND a band (2048)!
@@ -271,11 +252,10 @@ class BandedAggregationParityTests(unittest.TestCase):
                     else:
                         got_g = None
 
-                    ns["_OUTER"]["wte_zeroed"] = False
-                    got_pre, got_post, n_app, n_tok, eng = ns["_apply_base_deltas_banded"](
+                    got_pre, got_post, n_app, n_tok, eng = apply_base_deltas(
                         got_w, got_g, validated, model_size, lr, wd, applied_pw,
                         mom, wte_mom, wte_end, oscale, wte_oscale,
-                        lock=threading.RLock(), band_params=band_params,
+                        state=SimpleNamespace(wte_zeroed=False), lock=threading.RLock(), band_params=band_params,
                     )
 
                     self.assertEqual(n_app, 4)
