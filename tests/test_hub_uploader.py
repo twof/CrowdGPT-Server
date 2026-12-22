@@ -2,6 +2,7 @@
 import json
 import struct
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -92,7 +93,8 @@ class Rig:
 @pytest.fixture
 def rig(tmp_path, monkeypatch):
     rig = Rig(tmp_path)
-    monkeypatch.setattr(uploader_module.time, "sleep", rig.sleeps.append)
+    # Only in this module: other threads of the process sleep too.
+    monkeypatch.setattr(uploader_module, "time", SimpleNamespace(time=time.time, sleep=rig.sleeps.append))
     return rig
 
 

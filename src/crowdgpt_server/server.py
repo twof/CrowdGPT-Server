@@ -180,6 +180,8 @@ from crowdgpt_server.bans import byzantine_flag_counts, expire as expire_bans
 from crowdgpt_server.client_version import ClientVersionGate
 from crowdgpt_server.client_ip import TRUSTED_PROXY_NETS, get_client_ip, get_subnet
 from crowdgpt_server.admin import accounts as account_admin_router, geo as geo_admin_router, moderation as moderation_router, pools as pool_admin_router, rounds as round_admin_router
+from crowdgpt_server.admin import model as model_admin_router
+from crowdgpt_server.admin.weights import WeightAdmin
 from crowdgpt_server.admin.dependencies import Coordinator, require_admin
 from crowdgpt_server.aggregation.anchor import Anchor
 from crowdgpt_server.aggregation.budget import RoundBudget
@@ -216,7 +218,7 @@ from crowdgpt_server.model.publication import PublicationState
 from crowdgpt_server.model.snapshots import WeightSnapshots
 from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.model.streaming import WeightStreams
-from crowdgpt_server.model.stats import RunStats, no_lora, no_totals
+from crowdgpt_server.model.stats import RunStats
 from crowdgpt_server.pools.activation import PoolActivator
 from crowdgpt_server.pools.compat import Compatibility, backend_forces_fp32, norm_opt
 from crowdgpt_server.pools.completion import PoolCompletion
@@ -2495,6 +2497,12 @@ STATUS_FILES = StatusFiles(
     published=PUBLISHED, downloads=DOWNLOADS, flag_counts=byzantine_flag_counts, cross_check=CROSS_CHECK, matchmaking=MATCHMAKING,
     publog=PUB, repo=HUB_REPO, api=lambda: HfApi(token=HF_TOKEN), add_file=lambda **kw: CommitOperationAdd(**kw))
 
+def _fetch_published(filename: str, revision: str) -> str:
+    """Download one file of a published commit. Returns its path."""
+    cache = CHECKPOINT_DIR / "hf_cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    return hf_hub_download(repo_id=HF_REPO_ID, filename=filename, revision=revision, token=HF_TOKEN, cache_dir=str(cache))
+
 def emergency_save():
     # Registered from startup() only: an import (tests, tools) must never overwrite real state with defaults.
     log.info("🛑 Shutting down, saving final state...")
@@ -3596,6 +3604,15 @@ app.include_router(round_admin_router.router)
 app.state.pools = POOLS
 app.state.settings = Settings(cross_check=CROSS_CHECK, matchmaking=MATCHMAKING)
 app.include_router(pool_admin_router.router)
+app.state.uploader = UPLOADER
+app.state.status_files = STATUS_FILES
+app.state.weight_admin = WeightAdmin(
+    model=MODEL, checkpoints=CHECKPOINTS, momentum=MOMENTUM, average=AVERAGE, snapshots=SNAPSHOTS, ratchet=RATCHET, budget=BUDGET,
+    weight_norm=WEIGHT_NORM, stats=RUN_STATS, round_state=round_state, dataset=DATASET, chunks=CHUNKS, pools=POOLS, tickets=task_tickets,
+    init_weights=lambda: build_init_weights(), fetch=_fetch_published, persist_round=_persist_round_state,
+    queue_lock=AGG_QUEUE.lock, shard_lock=shard_lock, weights_lock=weights_lock, stats_lock=stats_lock,
+    drop_cache=_drop_page_cache, trim_heap=_trim_heap)
+app.include_router(model_admin_router.router)
 app.state.model_files = CHECKPOINTS.files
 app.state.loss_ratchet = RATCHET
 app.include_router(evaluation_router.router)
@@ -3966,244 +3983,9 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
 
 
 # ============ ADMIN ROUTES ============
-@app.post("/api/admin/reload", dependencies=[Depends(require_admin)])
-def reload_checkpoint(step: int = -1):
-    # Admin routes run in the threadpool, so a reload could otherwise swap the weights in the middle of a merge.
-    with shard_lock:
-        if round_state.get("is_aggregating"): raise HTTPException(409, "Aggregation in progress, retry in a minute")
-        _wl = globals().get("weights_lock")
-        if _wl is not None: _wl.acquire()
-        try:
-            if step == -1: CHECKPOINTS.load_state(); CHECKPOINTS.load_model(); CHECKPOINTS.load_engram()
-            else:
-                cp_file = CHECKPOINT_DIR / f"model_step_{step}.bin"
-                if not cp_file.exists(): raise HTTPException(404, "Not found")
-                if cp_file.stat().st_size != MODEL_SIZE * 4: raise HTTPException(400, "Size mismatch")
-                MODEL.weights = None
-                _gt = globals().get("_gc_trim")
-                if callable(_gt): _gt()
-                buf = np.fromfile(cp_file, dtype=np.float32)
-                if len(buf) != MODEL_SIZE: raise HTTPException(400, "Size mismatch")
-                MODEL.weights = torch.from_numpy(buf); del buf
-                _dpc = globals().get("_drop_page_cache")
-                if callable(_dpc): _dpc(cp_file)
-                cp_eng_file = CHECKPOINT_DIR / f"engram_step_{step}.bin"
-                if cp_eng_file.exists() and cp_eng_file.stat().st_size == ENG_PARAMS * 4:
-                    MODEL.engram_weights = None
-                    if callable(_gt): _gt()
-                    buf_eng = np.fromfile(cp_eng_file, dtype=np.float32)
-                    if len(buf_eng) == ENG_PARAMS:
-                        MODEL.engram_weights = torch.from_numpy(buf_eng)
-                        if callable(_dpc): _dpc(cp_eng_file)
-                    del buf_eng
-                MODEL.step = step
-            MOMENTUM.reset("on reload")     # momentum from the replaced weights would push the reloaded ones
-            AVERAGE.reset()
-            RATCHET.forget()
-            CHECKPOINTS.save()
-        finally:
-            if _wl is not None: _wl.release()
-    UPLOADER.sync(); STATUS_FILES.write(push_hf=True)
-    return {"status": "reloaded", "step": MODEL.step}
-
-@app.post("/api/admin/push_hf", dependencies=[Depends(require_admin)])
-def force_hf_push():
-    PUBLISHED.last_upload = 0
-    ok = UPLOADER.upload()
-    STATUS_FILES.write(push_hf=True)
-    return {"status": "uploaded" if ok else "failed"}
-
-@app.post("/api/admin/promote_ema", dependencies=[Depends(require_admin)])
-def admin_promote_ema(push: int = 1):
-    """Promote the smoothed disk EMA weights to live weights, reset outer momentum, and optionally push HF."""
-    if not AVERAGE.available():
-        raise HTTPException(404, "EMA weights file missing or size mismatch")
-    if MODEL.weights is None:
-        raise HTTPException(400, "Model weights not loaded")
-    with AGG_QUEUE.lock:
-        with shard_lock:
-            if round_state.get("is_aggregating"):
-                raise HTTPException(409, "Aggregation in progress, retry in a minute")
-            _wl = globals().get("weights_lock")
-            if _wl is not None: _wl.acquire()
-            try:
-                norm_before = flat_norm(MODEL.weights)
-                if not AVERAGE.copy_to_model():
-                    raise HTTPException(500, "Failed to read EMA base weights")
-                engram_promoted = AVERAGE.copy_engram_to_model()
-                norm_after = flat_norm(MODEL.weights)
-                MOMENTUM.reset("on promote_ema")
-                AVERAGE.pending = 0.0
-                gc.collect(); _trim_heap()
-            finally:
-                if _wl is not None: _wl.release()
-            SNAPSHOTS.release()
-            RATCHET.forget()
-        CHECKPOINTS.save()
-    pushed = False
-    if push:
-        PUBLISHED.last_upload = 0
-        pushed = bool(UPLOADER.upload())
-        STATUS_FILES.write(push_hf=True)
-    else:
-        STATUS_FILES.write(push_hf=False)
-    log.warning(f"✨ Promoted disk EMA → live weights at step {MODEL.step} (‖W‖ {norm_before:.2f} → {norm_after:.2f}, engram={engram_promoted}, pushed={pushed})")
-    return {
-        "status": "promoted_ema", "step": MODEL.step,
-        "emaUpdates": AVERAGE.updates, "emaStep": AVERAGE.step,
-        "engramPromoted": engram_promoted,
-        "normBefore": round(norm_before, 3), "normAfter": round(norm_after, 3),
-        "pushedToHuggingFace": pushed,
-    }
-
-def _reset_weights_to_init():
-    """Same initialisation as startup (initialize_model): mode-aware base init + N(0, 0.02) engram."""
-    MODEL.weights = build_init_weights()
-    torch.manual_seed(43)          # same stream as initialize_model: must match it
-    MODEL.engram_weights = (torch.randn(ENG_PARAMS) * 0.02).float()
-    MODEL.step = 0
-    BUDGET.reset()
-    RATCHET.forget(history=True)
-    RUN_STATS.totals, RUN_STATS.lora = no_totals(), no_lora()
-    WEIGHT_NORM.reset()
-    # A reset must not resurrect the momentum from before the reset: the carried gradient
-    # belongs to a weight trajectory that no longer exists.
-    MOMENTUM.reset()
-    AVERAGE.reset()
-
-@app.post("/api/admin/reset", dependencies=[Depends(require_admin)])
-def admin_reset(push: int = 1):
-    """Weights back to init; step, tokens, contributions and loss state to 0.
-    push=0 skips the Hugging Face upload (use it if HF_REPO_ID is not the repo you want overwritten)."""
-    with shard_lock:
-        if round_state.get("is_aggregating"): raise HTTPException(409, "Aggregation in progress, retry in a minute")
-        _wl = globals().get("weights_lock")
-        if _wl is not None: _wl.acquire()
-        try:
-            _reset_weights_to_init()
-        finally:
-            if _wl is not None: _wl.release()
-    CHECKPOINTS.save()
-    if push:
-        UPLOADER.sync(); STATUS_FILES.write(push_hf=True)
-    else:
-        STATUS_FILES.write(push_hf=False)
-    return {"status": "reset", "pushedToHuggingFace": bool(push), "globalStep": MODEL.step}
-
-@app.post("/api/admin/reset_run", dependencies=[Depends(require_admin)])
-def admin_reset_run(dataset: int = 1, pools_and_round: int = 1, push: int = 0):
-    """Full fresh run: weights/step/tokens/contributions (as /reset) + optionally the dataset position and the
-    live pools/round. Users, tokens and the leaderboard are NOT touched. HF push is off by default."""
-    cleared = ["weights", "step", "tokens", "contributions", "loss_state"]
-    with shard_lock:
-        if round_state.get("is_aggregating"): raise HTTPException(409, "Aggregation in progress, retry in a minute")
-        _wl = globals().get("weights_lock")
-        if _wl is not None: _wl.acquire()
-        try:
-            _reset_weights_to_init()
-        finally:
-            if _wl is not None: _wl.release()
-        if dataset:
-            DATASET.position.update({"currentChunkIdx": 0, "epoch": 0, "totalSamplesSeen": 0,
-                                  "permutation": [], "permutationPos": 0, "consumed_through_pos": -1})
-            DATASET.stats.update({"totalShardsProcessed": 0, "epochsCompleted": 0, "samplesProcessed": 0, "lastUpdate": None})
-            try: CHUNKS.save()
-            except Exception as e: log.warning(f"save_dataset_state: {e}")
-            cleared.append("dataset_position")
-        if pools_and_round:
-            with pool_lock:
-                pools.clear(); client_pool_map.clear(); ready_pools.clear()
-            task_tickets.clear()
-            round_state.update({"current_round": 1, "round_start_time": time.time(),
-                                "participating_clients": {}, "last_aggregation_time": 0.0, "force_end_at": None})
-            cleared.append("pools_and_round")
-    try: _persist_round_state("open")
-    except Exception: pass
-    CHECKPOINTS.save()
-    if push:
-        UPLOADER.sync(); STATUS_FILES.write(push_hf=True)
-    else:
-        STATUS_FILES.write(push_hf=False)
-    log.warning(f"🔁 admin reset_run: {cleared} push={bool(push)}")
-    return {"ok": True, "cleared": cleared, "globalStep": MODEL.step, "pushedToHuggingFace": bool(push),
-            "usersPreserved": len(USERS.db.get("users", {}))}
-
 @app.get("/api/admin/disk", dependencies=[Depends(require_admin)])
 async def admin_disk():
     return await run_in_threadpool(_disk_report)
-
-@app.post("/api/admin/restore_from_hf", dependencies=[Depends(require_admin)])
-def admin_restore_from_hf(revision: str = "", step: int = -1):
-    if not HF_ENABLED: raise HTTPException(503, "HF disabled")
-    if not revision: raise HTTPException(400, "revision required (commit SHA or tag)")
-    from huggingface_hub import hf_hub_download
-    from safetensors.torch import load_file
-    hf_cache = CHECKPOINT_DIR / "hf_cache"
-    hf_cache.mkdir(parents=True, exist_ok=True)
-    log.warning(f"🔧 Restore-from-HF: revision={revision[:12]} requested_step={step}")
-    try:
-        cfg_path = hf_hub_download(repo_id=HF_REPO_ID, filename="training_state.json",
-            revision=revision, token=HF_TOKEN, cache_dir=str(hf_cache))
-        with open(cfg_path, 'r', encoding='utf-8') as f: hf_cfg = json.load(f)
-        hf_step = int(hf_cfg.get("globalStep", -1))
-        if hf_step < 0: raise ValueError("no globalStep in training_state.json")
-    except Exception as e: raise HTTPException(500, f"training_state.json at {revision}: {e}")
-    if step < 0: step = hf_step
-    elif step != hf_step:
-        log.warning(f"⚠️ Requested step={step} but training_state.json says {hf_step}; using requested")
-    try:
-        st_path = hf_hub_download(repo_id=HF_REPO_ID, filename="model_bf16.safetensors",
-            revision=revision, token=HF_TOKEN, cache_dir=str(hf_cache))
-        tensors = load_file(st_path)
-        if "weights" not in tensors: raise ValueError(f"no 'weights' key; keys={list(tensors.keys())[:5]}")
-        w = tensors["weights"]
-        if w.numel() != MODEL_SIZE: raise ValueError(f"numel mismatch: {w.numel():,} vs {MODEL_SIZE:,}")
-        arr = w.float().numpy().astype(np.float32)
-        del w, tensors; gc.collect(); _trim_heap()
-    except Exception as e: raise HTTPException(500, f"weights at {revision}: {e}")
-    step_bin = CHECKPOINT_DIR / f"model_step_{step}.bin"
-    tmp = step_bin.with_suffix('.bin.tmp')
-    try:
-        with open(tmp, 'wb') as f:
-            for i in range(0, len(arr), 10_000_000): arr[i:i + 10_000_000].tofile(f)
-        os.replace(tmp, step_bin)
-        log.info(f"💾 Wrote {step_bin} ({step_bin.stat().st_size / 1024**2:.1f} MB)")
-    except Exception as e:
-        try: tmp.unlink(missing_ok=True)
-        except: pass
-        raise HTTPException(500, f"write .bin: {e}")
-    try:
-        new_w = np.fromfile(step_bin, dtype=np.float32)
-        if len(new_w) != MODEL_SIZE: raise ValueError(f"size {len(new_w):,} != {MODEL_SIZE:,}")
-        with shard_lock:
-            MODEL.weights = torch.from_numpy(new_w.copy())
-            with stats_lock: MODEL.step = step
-        log.warning(f"🔧 global_weights ← step {step} (revision {revision[:12]})")
-    finally:
-        del arr; gc.collect(); _trim_heap()
-    try:
-        eng_path = hf_hub_download(repo_id=HF_REPO_ID, filename="engram_bf16.safetensors",
-            revision=revision, token=HF_TOKEN, cache_dir=str(hf_cache))
-        et = load_file(eng_path)
-        if "weights" in et:
-            ew = et["weights"]
-            if ew.numel() == ENG_PARAMS:
-                with shard_lock: MODEL.engram_weights = ew.float().cpu()
-                step_eng = CHECKPOINT_DIR / f"engram_step_{step}.bin"
-                tmp_e = step_eng.with_suffix('.bin.tmp')
-                with open(tmp_e, 'wb') as f:
-                    for i in range(0, ENG_PARAMS, 10_000_000):
-                        MODEL.engram_weights[i:i+10_000_000].float().numpy().astype(np.float32).tofile(f)
-                os.replace(tmp_e, step_eng)
-                log.info(f"🧠 Restored engram step {step}")
-    except Exception as e: log.warning(f"⚠️ Engram restore skipped: {e}")
-    CHECKPOINTS.save()
-    pushed = UPLOADER.upload()
-    try: STATUS_FILES.write(push_hf=True)
-    except Exception as e: log.error(f"status: {e}")
-    wte_norm = flat_norm(MODEL.weights[:MODEL_CONFIG["vocabSize"] * MODEL_CONFIG["dim"]])
-    return {"status": "restored", "revision": revision, "step": step, "hf_step": hf_step,
-        "model_size": MODEL_SIZE, "wte_norm": wte_norm, "pushed_to_hf": pushed}
 
 # ============ STARTUP ============
 @app.on_event("startup")

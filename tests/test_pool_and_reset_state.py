@@ -1,4 +1,4 @@
-"""Pool matching and reset state: who may share a pool, and what a reset must clear."""
+"""Pool matching: who may share a pool, and what a ban or a restart leaves of it."""
 
 import ast
 import os
@@ -8,11 +8,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest import mock
 
-from crowdgpt_server.model.norm import WeightNorm
-from crowdgpt_server.model.state import ModelState
-from crowdgpt_server.model.stats import RunStats, no_lora, no_totals
 from crowdgpt_server.pools.waiting import WaitingClients
 from crowdgpt_server.pools.compat import Compatibility
 from pool_services import matchmaker
@@ -83,34 +79,6 @@ class StarvedWaiterTest(unittest.TestCase):
     def test_live_waiter_still_holds_the_pool(self):
         self.active["ip:w"] = self.now
         self.assertTrue(self.matchmaker.starved_peer_waiting(self.pool))
-
-
-class ResetClearsMomentumTest(unittest.TestCase):
-    def test_reset_drops_outer_momentum(self):
-        momentum, average, budget = mock.Mock(), mock.Mock(), mock.Mock()
-        model, stats = ModelState(step=9), RunStats(totals={"totalTokens": 5}, lora={"total_submissions": 5})
-        ns = _load(("_reset_weights_to_init",), {
-            "MODEL": model, "RUN_STATS": stats, "no_totals": no_totals, "no_lora": no_lora,
-            "build_init_weights": lambda: "init",
-            "torch": SimpleNamespace(manual_seed=lambda seed: None, randn=lambda n: _Scalable()),
-            "ENG_PARAMS": 4, "RATCHET": mock.Mock(),
-            "WEIGHT_NORM": WeightNorm(), "MOMENTUM": momentum, "AVERAGE": average,
-            "BUDGET": budget,
-        })
-        ns["_reset_weights_to_init"]()
-        self.assertEqual((model.step, model.weights), (0, "init"))
-        self.assertEqual((stats.totals["totalTokens"], stats.lora["total_submissions"]), (0, 0))
-        momentum.reset.assert_called_once_with()
-        average.reset.assert_called_once_with()
-        budget.reset.assert_called_once_with()       # the token estimate and spent weight start over with the weights
-
-
-class _Scalable:
-    def __mul__(self, other):
-        return self
-
-    def float(self):
-        return self
 
 
 class BanFreesPoolSeatTest(unittest.TestCase):

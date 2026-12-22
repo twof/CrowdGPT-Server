@@ -1,22 +1,25 @@
-"""Regression tests for POST /api/admin/reload (reload_checkpoint in server.py).
+"""Regression tests for POST /api/admin/reload (admin/model.py).
 
-The tests do not import server.py (that would start background state).  Instead they
-extract the route from server.py with ``ast`` and run it in a namespace that plays the
-role of the module globals, with the real Checkpoints on a temporary directory.
+They run the route with the real Checkpoints on a temporary directory.
 
 Run:  python3 -m unittest discover -s tests -v
 """
 import ast
-import logging
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 import torch
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
+from crowdgpt_server.admin.model import router
+from crowdgpt_server.admin.weights import WeightAdmin
 from crowdgpt_server.model.checkpoints import Checkpoints, ModelFiles
 from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.model.stats import RunStats
@@ -31,23 +34,6 @@ class _HTTPException(Exception):
         super().__init__(status_code, detail)
         self.status_code = status_code
         self.detail = detail
-
-
-def _extract_source(names):
-    tree = ast.parse(SERVER_PY.read_text(encoding="utf-8"), filename=str(SERVER_PY))
-    found = {}
-    for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names:
-            node.decorator_list = []  # drop @app.post(...)
-            found[node.name] = node
-    missing = set(names) - set(found)
-    if missing:
-        raise AssertionError(f"functions not found in server.py: {sorted(missing)}")
-    module = ast.Module(body=[found[n] for n in names], type_ignores=[])
-    return compile(module, str(SERVER_PY), "exec")
-
-
-_CODE = _extract_source(("reload_checkpoint",))
 
 
 def _write_f32(path, values):
@@ -65,41 +51,35 @@ class ReloadCheckpointTest(unittest.TestCase):
         self.calls = []
         self.old_model = np.full(MODEL_SIZE, 9.0, dtype=np.float32)
         self.old_engram = np.full(ENG_PARAMS, -9.0, dtype=np.float32)
-        ns = {
-            "__name__": "server_extract",
-            "np": np, "os": os, "gc": __import__("gc"),
-            "torch": torch, "HTTPException": _HTTPException,
-            "log": logging.getLogger("test_reload_checkpoint"),
-            "CHECKPOINT_DIR": self.dir,
-            "MODEL_SIZE": MODEL_SIZE, "ENG_PARAMS": ENG_PARAMS,
-            # in-memory module state that is "already loaded" before the reload
-            "MODEL": ModelState(weights=torch.from_numpy(self.old_model.copy()), engram_weights=torch.from_numpy(self.old_engram.copy()), step=500),
-            "_trim_heap": lambda: 0.0,
-            "round_state": {"is_aggregating": False},
-            "shard_lock": __import__("threading").RLock(),
-            "MOMENTUM": SimpleNamespace(reset=lambda why: self.calls.append("momentum")),
-            "AVERAGE": SimpleNamespace(reset=lambda: self.calls.append("average")),
-            # endpoint signature annotations are evaluated at def time (server.py has
-            # no `from __future__ import annotations`), so the names must exist
-            "Request": object, "Optional": __import__("typing").Optional,
-            # side effects not under test: recorded, never touch network/disk
-            "RATCHET": SimpleNamespace(forget=lambda: self.calls.append("ratchet")),
-            "UPLOADER": SimpleNamespace(sync=lambda: self.calls.append("hub sync")),
-            "STATUS_FILES": SimpleNamespace(write=lambda push_hf=True: self.calls.append(("status files", push_hf))),
-        }
-        checkpoints = ns["CHECKPOINTS"] = Checkpoints(
+        self.model = ModelState(weights=torch.from_numpy(self.old_model.copy()), engram_weights=torch.from_numpy(self.old_engram.copy()), step=500)
+        self.round_state = {"is_aggregating": False}
+        checkpoints = Checkpoints(
             ModelFiles(self.dir, self.dir / "model_latest.bin", self.dir / "engram_latest.bin", size=MODEL_SIZE, engram_size=ENG_PARAMS),
-            model=ns["MODEL"], stats=RunStats(), config={}, keep=1, drop_cache=lambda _x: None, trim_heap=lambda: 0.0)
+            model=self.model, stats=RunStats(), config={}, keep=1, drop_cache=lambda _x: None, trim_heap=lambda: 0.0)
         checkpoints.load_state = lambda: self.calls.append("load_state")
         checkpoints.save_state = lambda: self.calls.append("save_state")
-        exec(_CODE, ns)
-        self.ns = ns
+        called = lambda name: lambda *a, **k: self.calls.append(name)
+        unused = mock.Mock()
+        weights = WeightAdmin(
+            model=self.model, checkpoints=checkpoints, round_state=self.round_state,
+            momentum=SimpleNamespace(reset=called("momentum")), average=SimpleNamespace(reset=called("average")), ratchet=SimpleNamespace(forget=called("ratchet")),
+            snapshots=unused, budget=unused, weight_norm=unused, stats=unused, dataset=unused, chunks=unused, pools=unused, tickets={},
+            init_weights=unused, fetch=unused, persist_round=unused, queue_lock=threading.Lock(), shard_lock=threading.RLock(),
+            weights_lock=threading.RLock(), stats_lock=threading.Lock(), drop_cache=lambda _x: None, trim_heap=lambda: 0.0)
+        app = FastAPI()
+        app.state.admin_secret, app.state.weight_admin = "s", weights
+        app.state.uploader = SimpleNamespace(sync=called("hub sync"))
+        app.state.status_files = SimpleNamespace(write=lambda push_hf=True: self.calls.append(("status files", push_hf)))
+        app.include_router(router)
+        self.client = TestClient(app, headers={"X-Admin-Secret": "s"})
 
     def tearDown(self):
         self._tmp.cleanup()
 
     def _reload(self, step):
-        return self.ns["reload_checkpoint"](step=step)
+        answer = self.client.post("/api/admin/reload", params={"step": step})
+        if answer.status_code != 200: raise _HTTPException(answer.status_code)
+        return answer.json()
 
     def _step_files(self, step, model, engram=None):
         _write_f32(self.dir / f"model_step_{step}.bin", model)
@@ -116,9 +96,9 @@ class ReloadCheckpointTest(unittest.TestCase):
         res = self._reload(100)
 
         self.assertEqual(res, {"status": "reloaded", "step": 100})
-        self.assertEqual(self.ns["MODEL"].step, 100)
-        np.testing.assert_array_equal(self.ns["MODEL"].weights, model)
-        np.testing.assert_array_equal(self.ns["MODEL"].engram_weights, engram)
+        self.assertEqual(self.model.step, 100)
+        np.testing.assert_array_equal(self.model.weights, model)
+        np.testing.assert_array_equal(self.model.engram_weights, engram)
 
     def test_reload_with_engram_saves_reloaded_engram_to_latest(self):
         model = np.arange(MODEL_SIZE, dtype=np.float32)
@@ -156,13 +136,13 @@ class ReloadCheckpointTest(unittest.TestCase):
         self._step_files(100, model, engram)
         self._reload(100)
         # simulate a restart-style reload of the latest files written above
-        self.ns["MODEL"].weights = torch.from_numpy(self.old_model.copy())
-        self.ns["MODEL"].engram_weights = torch.from_numpy(self.old_engram.copy())
+        self.model.weights = torch.from_numpy(self.old_model.copy())
+        self.model.engram_weights = torch.from_numpy(self.old_engram.copy())
 
         self._reload(-1)
 
-        np.testing.assert_array_equal(self.ns["MODEL"].weights, model)
-        np.testing.assert_array_equal(self.ns["MODEL"].engram_weights, engram)
+        np.testing.assert_array_equal(self.model.weights, model)
+        np.testing.assert_array_equal(self.model.engram_weights, engram)
 
     # --- unchanged behaviour on the other paths --------------------------------
 
@@ -172,9 +152,9 @@ class ReloadCheckpointTest(unittest.TestCase):
 
         self._reload(100)
 
-        self.assertEqual(self.ns["MODEL"].step, 100)
-        np.testing.assert_array_equal(self.ns["MODEL"].weights, model)
-        np.testing.assert_array_equal(self.ns["MODEL"].engram_weights, self.old_engram)
+        self.assertEqual(self.model.step, 100)
+        np.testing.assert_array_equal(self.model.weights, model)
+        np.testing.assert_array_equal(self.model.engram_weights, self.old_engram)
         np.testing.assert_array_equal(_read_f32(self.dir / "engram_latest.bin"), self.old_engram)
 
     def test_reload_with_wrong_size_engram_keeps_current_engram(self):
@@ -185,8 +165,8 @@ class ReloadCheckpointTest(unittest.TestCase):
         res = self._reload(100)
 
         self.assertEqual(res["step"], 100)
-        np.testing.assert_array_equal(self.ns["MODEL"].weights, model)
-        np.testing.assert_array_equal(self.ns["MODEL"].engram_weights, self.old_engram)
+        np.testing.assert_array_equal(self.model.weights, model)
+        np.testing.assert_array_equal(self.model.engram_weights, self.old_engram)
         np.testing.assert_array_equal(_read_f32(self.dir / "engram_latest.bin"), self.old_engram)
         np.testing.assert_array_equal(_read_f32(self.dir / "engram_step_100.bin"), bad_engram)
 
@@ -197,9 +177,9 @@ class ReloadCheckpointTest(unittest.TestCase):
             self._reload(100)
 
         self.assertEqual(cm.exception.status_code, 400)
-        self.assertEqual(self.ns["MODEL"].step, 500)
-        np.testing.assert_array_equal(self.ns["MODEL"].weights, self.old_model)
-        np.testing.assert_array_equal(self.ns["MODEL"].engram_weights, self.old_engram)
+        self.assertEqual(self.model.step, 500)
+        np.testing.assert_array_equal(self.model.weights, self.old_model)
+        np.testing.assert_array_equal(self.model.engram_weights, self.old_engram)
         self.assertFalse((self.dir / "engram_latest.bin").exists())
         self.assertEqual(self.calls, [])
 
@@ -211,12 +191,12 @@ class ReloadCheckpointTest(unittest.TestCase):
 
     def test_reload_during_aggregation_returns_409_without_side_effects(self):
         self._step_files(100, np.arange(MODEL_SIZE, dtype=np.float32))
-        self.ns["round_state"]["is_aggregating"] = True
+        self.round_state["is_aggregating"] = True
         with self.assertRaises(_HTTPException) as cm:
             self._reload(100)
         self.assertEqual(cm.exception.status_code, 409)
-        self.assertEqual(self.ns["MODEL"].step, 500)
-        np.testing.assert_array_equal(self.ns["MODEL"].weights, self.old_model)
+        self.assertEqual(self.model.step, 500)
+        np.testing.assert_array_equal(self.model.weights, self.old_model)
         self.assertEqual(self.calls, [])
 
     def test_reload_latest_loads_engram_from_latest_file(self):
@@ -227,8 +207,8 @@ class ReloadCheckpointTest(unittest.TestCase):
 
         self._reload(-1)
 
-        np.testing.assert_array_equal(self.ns["MODEL"].weights, model)
-        np.testing.assert_array_equal(self.ns["MODEL"].engram_weights, engram)
+        np.testing.assert_array_equal(self.model.weights, model)
+        np.testing.assert_array_equal(self.model.engram_weights, engram)
 
     def test_reload_resets_ratchet_and_runs_post_reload_hooks(self):
         self._step_files(100, np.zeros(MODEL_SIZE), np.zeros(ENG_PARAMS))
