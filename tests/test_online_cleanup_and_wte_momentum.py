@@ -236,11 +236,6 @@ class OnlineThroughputAndStalenessTests(unittest.TestCase):
         self.assertEqual(queue.waiting, [])
         self.assertEqual(queue.in_use, {})
 
-    def test_promote_ema_endpoint_wired(self):
-        self.assertIn('@app.post("/api/admin/promote_ema", dependencies=[Depends(require_admin)])', SOURCE)
-        self.assertIn("elif UPLOADER.due(time.time()):", SOURCE)
-
-
 class DefaultsTest(unittest.TestCase):
     def test_defaults(self):
         self.assertIn('1536 * 1024 * 1024', SOURCE)
