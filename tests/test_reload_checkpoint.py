@@ -85,7 +85,7 @@ class ReloadCheckpointTest(unittest.TestCase):
             "Request": object, "Optional": __import__("typing").Optional,
             # side effects not under test: recorded, never touch network/disk
             "_save_loss_state": lambda: self.calls.append("_save_loss_state"),
-            "sync_huggingface_state": lambda: self.calls.append("sync_huggingface_state"),
+            "UPLOADER": SimpleNamespace(sync=lambda: self.calls.append("hub sync")),
             "update_and_save_status": lambda push_hf=True: self.calls.append(("update_and_save_status", push_hf)),
         }
         checkpoints = ns["CHECKPOINTS"] = Checkpoints(
@@ -239,7 +239,7 @@ class ReloadCheckpointTest(unittest.TestCase):
         self.assertEqual(self.ns["loss_ratchet_state"],
                          {"lastAcceptedLoss": None, "lastAcceptedStep": None})
         self.assertEqual(self.calls, ["momentum", "average", "_save_loss_state", "save_state",
-                                      "sync_huggingface_state", ("update_and_save_status", True)])
+                                      "hub sync", ("update_and_save_status", True)])
 
 
 class ModelStateBindingTest(unittest.TestCase):

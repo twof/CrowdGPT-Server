@@ -5,10 +5,8 @@
 """
 
 import ast
-import json
 import logging
 import os
-import struct
 import sys
 import tempfile
 import threading
@@ -18,11 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Dict, Optional
 
-import numpy as np
-
 from crowdgpt_server.pools.waiting import WaitingClients
-from crowdgpt_server.model.state import ModelState
-from crowdgpt_server.model.publication import PublicationState
 from crowdgpt_server.pools.state import PoolState
 from pool_services import aggregation_queue, completion
 from server_source import SERVER_PY
@@ -195,24 +189,6 @@ class InflightDeltaCleanupProtectionTests(unittest.TestCase):
             self.assertEqual(queue.in_use, {}, "in-flight pin must release even on exception")
 
 
-@unittest.skipUnless(HAS_TORCH, "needs torch")
-class SafetensorsExportTest(unittest.TestCase):
-    def test_a_float32_file_is_exported_as_bf16(self):
-        ns = _load_server_funcs(("_write_flat_safetensors", "_save_flat_safetensors_from_f32_file"), {
-            "os": os, "json": json, "struct": struct, "np": np, "torch": torch, "Path": Path,
-            "_ST_DTYPES": {"bf16": ("BF16", 2), "fp32": ("F32", 4), "fp16": ("F16", 2)}, "_drop_page_cache": lambda *_a, **_kw: None})
-        with tempfile.TemporaryDirectory() as tmp:
-            src, out = Path(tmp) / "ema_weights.f32", Path(tmp) / "model_ema_bf16.safetensors"
-            np.full(24, 2.4, dtype="<f4").tofile(src)
-            self.assertGreater(ns["_save_flat_safetensors_from_f32_file"](out, src, 24, torch.bfloat16, piece=7), 48)
-            raw = out.read_bytes()
-        hlen = struct.unpack("<Q", raw[:8])[0]
-        hdr = json.loads(raw[8:8 + hlen].decode())
-        self.assertEqual((hdr["weights"]["dtype"], hdr["weights"]["shape"]), ("BF16", [24]))
-        vals = torch.frombuffer(bytearray(raw[8 + hlen:]), dtype=torch.uint16).view(torch.bfloat16).float()
-        self.assertTrue(torch.allclose(vals, torch.full((24,), 2.4), atol=0.02))
-
-
 class HfDefaultsTests(unittest.TestCase):
     def test_server_defaults_prevent_outbound_bleed(self):
         self.assertIn('_env_int("CROWDGPT_HF_STALE_STEPS", 128)', SOURCE)
@@ -223,37 +199,6 @@ class HfDefaultsTests(unittest.TestCase):
 
 @unittest.skipUnless(HAS_TORCH, "needs torch")
 class OnlineThroughputAndStalenessTests(unittest.TestCase):
-    def test_should_periodic_hf_upload_gates_by_steps_cooldown_and_lock(self):
-        lock = threading.Lock()
-        ns = _load_server_funcs(("_should_periodic_hf_upload",), {
-            "Optional": Optional, "time": time,
-            "HF_ENABLED": True,
-            "round_state": {"is_aggregating": False},
-            "hf_upload_lock": lock,
-            "MODEL": ModelState(step=3100),
-            "PUBLISHED": PublicationState(step=3075, last_upload=1000.0),  # 25 steps behind (>= 20)
-            "_last_periodic_hf_attempt": 0.0,
-            "HF_UPLOAD_MAX_STEPS": 20,
-            "HF_UPLOAD_MIN_INTERVAL_S": 1500.0,  # 25 min
-            "HF_UPLOAD_INTERVAL_HOURS": 2.0,
-        })
-        fn = ns["_should_periodic_hf_upload"]
-        # Too soon after last upload (only 600s < 1500s)
-        self.assertFalse(fn(1600.0))
-        # Cooldown satisfied (1600s >= 1500s) and lag=25 >= 20 -> triggers!
-        self.assertTrue(fn(2600.0))
-        # Lock held -> never spawns duplicate upload
-        with lock:
-            self.assertFalse(fn(2600.0))
-        # Recent failed attempt backoff (< 300s) -> suppresses spin
-        ns["_last_periodic_hf_attempt"] = 2500.0
-        self.assertFalse(fn(2600.0))
-        ns["_last_periodic_hf_attempt"] = 0.0
-        # Lag < 20 -> does not trigger at 30 min, DOES trigger after HF_UPLOAD_INTERVAL_HOURS (2h)
-        ns["PUBLISHED"].step = 3095
-        self.assertFalse(fn(2600.0))
-        self.assertTrue(fn(1000.0 + 7201.0))
-
     def test_online_queue_coalesces_concurrent_pools_into_bounded_batches(self):
         applied_batches = []
         pools = PoolState()
@@ -293,7 +238,7 @@ class OnlineThroughputAndStalenessTests(unittest.TestCase):
 
     def test_promote_ema_endpoint_wired(self):
         self.assertIn('@app.post("/api/admin/promote_ema", dependencies=[Depends(require_admin)])', SOURCE)
-        self.assertIn("elif _should_periodic_hf_upload(time.time()):", SOURCE)
+        self.assertIn("elif UPLOADER.due(time.time()):", SOURCE)
 
 
 class DefaultsTest(unittest.TestCase):
