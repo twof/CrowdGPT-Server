@@ -15,7 +15,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
@@ -93,10 +93,7 @@ class AggregationV2Test(unittest.TestCase):
             _ROUND_TOKENS={"est": 1_000_000.0, "seen": 0},
             _ANCHOR={"step": None, "every": 0, "rounds": 0, "lastLoss": None},
             _mem_guard=lambda *_args: True,
-            handle_checkpoints=lambda: None,
-            load_model_weights=lambda: None,
-            load_engram_weights=lambda: None,
-            save_global_state=lambda: None,
+            CHECKPOINTS=Mock(saved_step=None, load_model=lambda: False),
         )
         fixture.start()
         self.addCleanup(fixture.stop)

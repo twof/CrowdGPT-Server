@@ -13,7 +13,7 @@ except ImportError as _missing:  # pragma: no cover
     raise unittest.SkipTest(f"needs torch: {_missing}")
 
 from crowdgpt_server.model import router as model_router
-from crowdgpt_server.model.dependencies import ModelFiles
+from crowdgpt_server.model.checkpoints import ModelFiles
 from crowdgpt_server.model.encoding import stream_f32_file
 from crowdgpt_server.model.state import ModelState
 

@@ -1,24 +1,14 @@
 """What the model routes ask FastAPI for."""
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Annotated, Any, Callable, Dict
 
 from fastapi import Depends, Request
 
+from crowdgpt_server.model.checkpoints import ModelFiles
 from crowdgpt_server.model.norm import WeightNorm
 from crowdgpt_server.model.publication import PublicationState
 from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.model.stats import RunStats
-
-
-@dataclass(frozen=True)
-class ModelFiles:
-    """Where the checkpoints are, and how many float32 parameters each kind holds."""
-    directory: Path
-    latest: Path
-    engram_latest: Path
-    size: int
-    engram_size: int
 
 
 @dataclass(frozen=True)

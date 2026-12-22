@@ -9,7 +9,7 @@ Covers:
    filtering, trust ramp) matching the exact mathematical reference.
 4. Chunked `krum_stream.streaming_pairwise_sq_l2` for dense, mixed sparse+dense,
    and corrupt/NaN peers without holding full fp32 vectors simultaneously.
-5. Zero-copy `load_model_weights` / `load_engram_weights` and `gc.collect()`
+5. Zero-copy checkpoint loading and `gc.collect()`
    heap-trim hygiene.
 """
 

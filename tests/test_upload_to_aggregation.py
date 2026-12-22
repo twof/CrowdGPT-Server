@@ -86,12 +86,11 @@ class UploadToAggregationTest(unittest.TestCase):
         deltas.mkdir()
         self._saved = {k: getattr(server, k) for k in (
             "MODEL_SIZE", "ENG_NUM_BUCKETS", "MODEL",
-            "get_current_user", "handle_checkpoints", "load_model_weights",
-            "load_engram_weights", "round_state", "db", "pools", "task_tickets",
+            "get_current_user", "CHECKPOINTS", "round_state", "db", "pools", "task_tickets",
             "client_hardware", "ready_pools", "ORCH", "CLIENT_CODEC", "CLIENT_SPARSE_FRAC",
             "DENSE_DELTA_POLICY", "CROWDGPT_AGG_MODE", "CROWDGPT_OUTER_MOMENTUM",
             "_ROUND_TOKENS", "_ROUND_WEIGHT", "ROUND_WEIGHT_BUDGET", "ONLINE_STEP_TOKENS",
-            "DELTA_TEMP_DIR", "save_global_state", "active_clients")}
+            "DELTA_TEMP_DIR", "active_clients")}
         self._cfg = dict(server.MODEL_CONFIG)
         self._cc = dict(server.CROSS_CHECK)
         self._fl = dict(server.FL_CONFIG)
@@ -110,16 +109,13 @@ class UploadToAggregationTest(unittest.TestCase):
         server._ROUND_TOKENS = {"est": 4_000_000.0, "seen": 0}
         server._ROUND_WEIGHT = {"applied": 0.0}
         server.ROUND_WEIGHT_BUDGET = 1.0
-        server.save_global_state = lambda: None
         server.DELTA_TEMP_DIR = deltas
         server.MODEL_CONFIG["dim"] = ENG_DIM
         server.ENG_NUM_BUCKETS = ENG_BUCKETS
         server.MODEL = ModelState(weights=torch.zeros(MODEL_SIZE, dtype=torch.float32),
                                   engram_weights=torch.zeros(ENG_BUCKETS * ENG_DIM, dtype=torch.float32))
         server.get_current_user = lambda req, users=None: None
-        server.handle_checkpoints = lambda: None
-        server.load_model_weights = lambda: None
-        server.load_engram_weights = lambda: None
+        server.CHECKPOINTS = mock.Mock(saved_step=None, load_model=lambda: False)
         server.ORCH = None
         self._submissions, server.FINALIZER.submissions = server.FINALIZER.submissions, None
         server.FL_CONFIG["WEIGHT_DECAY"] = 0.0

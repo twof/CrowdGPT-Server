@@ -213,7 +213,8 @@ from crowdgpt_server.geo.service import stamp_client_country
 from crowdgpt_server.geo.store import CountryStore
 from crowdgpt_server.leaderboards import router as leaderboards_router
 from crowdgpt_server.model import router as model_router
-from crowdgpt_server.model.dependencies import Hub, ModelFiles, ModelSpec
+from crowdgpt_server.model.checkpoints import Checkpoints, ModelFiles
+from crowdgpt_server.model.dependencies import Hub, ModelSpec
 from crowdgpt_server.model.norm import WeightNorm, flat_norm
 from crowdgpt_server.model.publication import PublicationState
 from crowdgpt_server.model.snapshots import WeightSnapshots
@@ -315,7 +316,6 @@ CHECKPOINT_DIR = STATE_DIR / "checkpoints"
 DATA_DIR = STATE_DIR / "data"
 LATEST_CHECKPOINT_FILE = CHECKPOINT_DIR / "model_latest.bin"
 ENGRAM_CHECKPOINT_FILE = CHECKPOINT_DIR / "engram_latest.bin"
-GLOBAL_STATE_FILE = CHECKPOINT_DIR / "global_state.json"
 DATASET_CACHE_FILE = DATA_DIR / "dataset_info.json"
 USERS_DB_FILE = BASE_DIR / "users.json"
 
@@ -555,7 +555,7 @@ CROWDGPT_MAX_STALE_STEPS = 64
 
 POOL_LAG = PoolLag(CROWDGPT_MAX_STALE_STEPS)
 
-# In online mode handle_checkpoints() would otherwise write 4 GB per update.
+# In online mode CHECKPOINTS.save_step() would otherwise write 4 GB per update.
 AGG_CHECKPOINT_EVERY = 10
 
 # What an unmeasured round does with its deltas. "legacy" runs the geometric gate, which needs
@@ -1320,7 +1320,6 @@ MODEL = ModelState()
 # Default 1 preserves minimal disk footprint; disk-backed snapshots use ~0 MB anonymous RAM
 # even when many slow clients stream overlapping steps simultaneously.
 SNAPSHOT_RING_MAX = max(1, int(os.getenv("CROWDGPT_SNAPSHOT_RING", "1")))
-_LAST_SAVED_STEP: Optional[int] = None
 RUN_STATS = RunStats()
 
 DATASET = DatasetState(info={
@@ -2222,6 +2221,10 @@ POWER = {
     "JOIN_ANY_POOL": os.getenv("CROWDGPT_POWER_JOIN_ANY_POOL", "0") == "1",
 }
 
+CHECKPOINTS = Checkpoints(ModelFiles(directory=CHECKPOINT_DIR, latest=LATEST_CHECKPOINT_FILE, engram_latest=ENGRAM_CHECKPOINT_FILE,
+                                     size=MODEL_SIZE, engram_size=ENG_PARAMS),
+                          model=MODEL, stats=RUN_STATS, config=MODEL_CONFIG, keep=FL_CONFIG["MAX_CHECKPOINTS"],
+                          drop_cache=_drop_page_cache, trim_heap=_trim_heap)
 # /fl/task used to serialise 8 MB chunks of the live fp32 tensor while aggregation mutated it
 # in place with add_: a download spanning an update stitched two checkpoints into one client's
 # base, so two members of a pool trained from different mosaics and their deltas were unrelated.
@@ -2488,7 +2491,7 @@ def initialize_model():
     # "verify against the SHA-256" promise in the README could never hold, and two
     # servers booted from the same empty state disagreed on the engram base its
     # clients compute their sparse deltas against.
-    # NOTE: this only affects a cold start. load_engram_weights() replaces it from
+    # NOTE: this only affects a cold start. CHECKPOINTS.load_engram() replaces it from
     # the checkpoint right after, so a live run is untouched.
     # Distinct seed from build_init_weights() (seed 42) so the first 151,669 engram
     # rows do not start bit-for-bit identical to wte.weight.
@@ -2501,136 +2504,6 @@ def initialize_model():
              f"mode={INIT_MODE}, ‖W‖={wn:.2f} (expected ≈{exp:.2f})")
     if abs(wn - exp) > 0.5:
         log.warning(f"⚠️ G0 init check failed: ‖W‖={wn:.2f}, expected ≈{exp:.2f} for mode={INIT_MODE}")
-
-def load_global_state():
-    if not GLOBAL_STATE_FILE.exists():
-        log.warning("⚠️ global_state.json not found. Starting fresh."); return
-    try:
-        with open(GLOBAL_STATE_FILE, 'r', encoding='utf-8') as f: state = json.load(f)
-        MODEL.step = state.get("globalStep", 0)
-        if "globalStats" in state:
-            RUN_STATS.totals.clear(); RUN_STATS.totals.update(state["globalStats"])
-            RUN_STATS.totals["lossHistory"] = RUN_STATS.totals.get("lossHistory", [])[-100:]
-        if "loraStats" in state:
-            RUN_STATS.lora.clear(); RUN_STATS.lora.update(state["loraStats"])
-        log.info(f"✅ Loaded state → step {MODEL.step}, tokens {RUN_STATS.totals.get('totalTokens', 0):,}")
-    except Exception as e: log.error(f"❌ Failed to parse global_state.json: {e}")
-
-def save_global_state():
-    try:
-        state_data = {"globalStep": MODEL.step, "savedAt": datetime.now(timezone.utc).isoformat(),
-            "modelSize": MODEL_SIZE, "engramParams": ENG_PARAMS, "modelConfig": MODEL_CONFIG,
-            "globalStats": RUN_STATS.totals, "loraStats": RUN_STATS.lora}
-        temp_file = GLOBAL_STATE_FILE.with_suffix('.tmp')
-        with open(temp_file, 'w', encoding='utf-8') as f: json.dump(state_data, f, indent=2)
-        os.replace(temp_file, GLOBAL_STATE_FILE)
-    except Exception as e: log.error(f"❌ Failed to save global_state.json: {e}")
-
-def load_model_weights() -> bool:
-    if not LATEST_CHECKPOINT_FILE.exists():
-        log.warning("⚠️ model_latest.bin not found. Weights will be random."); return False
-    try:
-        file_bytes = LATEST_CHECKPOINT_FILE.stat().st_size
-        if file_bytes != MODEL_SIZE * 4:
-            log.error(f"❌ model_latest.bin corrupted: expected {MODEL_SIZE}, got {file_bytes // 4}")
-            return False
-        if MODEL.weights is not None:
-            MODEL.weights = None
-            _gt = globals().get("_gc_trim")
-            if callable(_gt): _gt()
-        # np.fromfile already returns a fresh owned writable ndarray — no .copy() (saves 2.63 GB peak!)
-        buf = np.fromfile(LATEST_CHECKPOINT_FILE, dtype=np.float32)
-        if len(buf) == MODEL_SIZE:
-            MODEL.weights = torch.from_numpy(buf)
-            del buf
-            _dpc = globals().get("_drop_page_cache")
-            if callable(_dpc): _dpc(LATEST_CHECKPOINT_FILE)
-            log.info("✅ Loaded base model weights"); return True
-        log.error(f"❌ model_latest.bin corrupted: expected {MODEL_SIZE}, got {len(buf)}")
-    except Exception as e: log.error(f"❌ Failed to load base model weights: {e}")
-    return False
-
-def load_engram_weights() -> bool:
-    if not ENGRAM_CHECKPOINT_FILE.exists():
-        log.warning("⚠️ engram_latest.bin not found. Engram will be random."); return False
-    try:
-        file_bytes = ENGRAM_CHECKPOINT_FILE.stat().st_size
-        if file_bytes != ENG_PARAMS * 4:
-            log.error(f"❌ engram_latest.bin corrupted: expected {ENG_PARAMS}, got {file_bytes // 4}")
-            return False
-        if MODEL.engram_weights is not None:
-            MODEL.engram_weights = None
-            _gt = globals().get("_gc_trim")
-            if callable(_gt): _gt()
-        buf = np.fromfile(ENGRAM_CHECKPOINT_FILE, dtype=np.float32)
-        if len(buf) == ENG_PARAMS:
-            MODEL.engram_weights = torch.from_numpy(buf)
-            del buf
-            _dpc = globals().get("_drop_page_cache")
-            if callable(_dpc): _dpc(ENGRAM_CHECKPOINT_FILE)
-            log.info("✅ Loaded engram weights"); return True
-        log.error(f"❌ engram_latest.bin corrupted: expected {ENG_PARAMS}, got {len(buf)}")
-    except Exception as e: log.error(f"❌ Failed to load engram weights: {e}")
-    return False
-
-def save_model_weights():
-    try:
-        temp_file = LATEST_CHECKPOINT_FILE.with_suffix('.tmp')
-        fdatasync = getattr(os, "fdatasync", None) or getattr(os, "fsync", None)
-        fadvise = getattr(os, "posix_fadvise", None)
-        dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
-        with open(temp_file, 'wb') as f:
-            fd = f.fileno()
-            for idx, i in enumerate(range(0, MODEL_SIZE, 10_000_000), 1):
-                MODEL.weights[i:i+10_000_000].cpu().float().numpy().tofile(f)
-                if idx % 3 == 0:
-                    f.flush()
-                    if fdatasync is not None:
-                        try: fdatasync(fd)
-                        except Exception: pass
-                    if fadvise is not None and dontneed is not None:
-                        try: fadvise(fd, 0, f.tell(), dontneed)
-                        except Exception: pass
-            f.flush()
-            if fdatasync is not None:
-                try: fdatasync(fd)
-                except Exception: pass
-            _dpc = globals().get("_drop_page_cache")
-            if callable(_dpc): _dpc(fd)
-        gc.collect(); _trim_heap(); os.replace(temp_file, LATEST_CHECKPOINT_FILE)
-    except Exception as e: log.error(f"❌ Failed to save base model weights: {e}")
-
-def save_engram_weights():
-    try:
-        temp_file = ENGRAM_CHECKPOINT_FILE.with_suffix('.tmp')
-        fdatasync = getattr(os, "fdatasync", None) or getattr(os, "fsync", None)
-        fadvise = getattr(os, "posix_fadvise", None)
-        dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
-        with open(temp_file, 'wb') as f:
-            fd = f.fileno()
-            for idx, i in enumerate(range(0, ENG_PARAMS, 10_000_000), 1):
-                MODEL.engram_weights[i:i+10_000_000].cpu().float().numpy().tofile(f)
-                if idx % 3 == 0:
-                    f.flush()
-                    if fdatasync is not None:
-                        try: fdatasync(fd)
-                        except Exception: pass
-                    if fadvise is not None and dontneed is not None:
-                        try: fadvise(fd, 0, f.tell(), dontneed)
-                        except Exception: pass
-            f.flush()
-            if fdatasync is not None:
-                try: fdatasync(fd)
-                except Exception: pass
-            _dpc = globals().get("_drop_page_cache")
-            if callable(_dpc): _dpc(fd)
-        gc.collect(); _trim_heap(); os.replace(temp_file, ENGRAM_CHECKPOINT_FILE)
-    except Exception as e: log.error(f"❌ Failed to save engram weights: {e}")
-
-def save_latest_checkpoint():
-    global _LAST_SAVED_STEP
-    save_global_state(); save_model_weights(); save_engram_weights()
-    _LAST_SAVED_STEP = int(MODEL.step)
 
 # ============ HUGGINGFACE UPLOAD ============
 PUBLISHED = PublicationState()
@@ -3114,7 +2987,7 @@ def emergency_save():
         if _mm is not None and hasattr(_mm, "flush"):
             try: _mm.flush()
             except Exception: pass
-        save_global_state(); save_model_weights(); save_engram_weights()
+        CHECKPOINTS.save_state(); CHECKPOINTS.save_model(); CHECKPOINTS.save_engram()
         with USERS.lock:
             USERS.save()
         CHUNKS.save()
@@ -3136,81 +3009,6 @@ def compute_max_allowed_norm(local_steps, rank=None):
     base = FL_CONFIG["DELTA_NORM_BASE"] * math.sqrt(steps / 100.0)
     rank_factor = np.sqrt(rank / LORA_CONFIG["FULL_RANK"]) if rank and rank < LORA_CONFIG["FULL_RANK"] else 1.0
     return base * rank_factor
-
-def _link_latest(src, dst) -> bool:
-    """dst becomes a hard link to src (atomic replace). Saves one full copy (4 GB) per step."""
-    tmp = Path(str(dst) + ".lnk")
-    try:
-        try: tmp.unlink()
-        except FileNotFoundError: pass
-        os.link(src, tmp); os.replace(tmp, dst)
-        return True
-    except Exception:
-        try: tmp.unlink()
-        except Exception: pass
-        return False
-
-def handle_checkpoints():
-    try:
-        # Step files may be hard links of *_latest.bin; writing them in place would truncate the
-        # only good checkpoint, so write a new file and rename it over the old name.
-        fp = CHECKPOINT_DIR / f"model_step_{MODEL.step}.bin"
-        fdatasync = getattr(os, "fdatasync", None) or getattr(os, "fsync", None)
-        fadvise = getattr(os, "posix_fadvise", None)
-        dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
-        _dpc = globals().get("_drop_page_cache")
-        with open(fp.with_suffix('.bin.tmp'), 'wb') as f:
-            fd = f.fileno()
-            for idx, i in enumerate(range(0, MODEL_SIZE, 10_000_000), 1):
-                MODEL.weights[i:i+10_000_000].cpu().float().numpy().tofile(f)
-                if idx % 3 == 0:
-                    f.flush()
-                    if fdatasync is not None:
-                        try: fdatasync(fd)
-                        except Exception: pass
-                    if fadvise is not None and dontneed is not None:
-                        try: fadvise(fd, 0, f.tell(), dontneed)
-                        except Exception: pass
-            f.flush()
-            if fdatasync is not None:
-                try: fdatasync(fd)
-                except Exception: pass
-            if callable(_dpc): _dpc(fd)
-        os.replace(fp.with_suffix('.bin.tmp'), fp)
-        fp_eng = CHECKPOINT_DIR / f"engram_step_{MODEL.step}.bin"
-        with open(fp_eng.with_suffix('.bin.tmp'), 'wb') as f:
-            fd = f.fileno()
-            for idx, i in enumerate(range(0, ENG_PARAMS, 10_000_000), 1):
-                MODEL.engram_weights[i:i+10_000_000].cpu().float().numpy().tofile(f)
-                if idx % 3 == 0:
-                    f.flush()
-                    if fdatasync is not None:
-                        try: fdatasync(fd)
-                        except Exception: pass
-                    if fadvise is not None and dontneed is not None:
-                        try: fadvise(fd, 0, f.tell(), dontneed)
-                        except Exception: pass
-            f.flush()
-            if fdatasync is not None:
-                try: fdatasync(fd)
-                except Exception: pass
-            if callable(_dpc): _dpc(fd)
-        os.replace(fp_eng.with_suffix('.bin.tmp'), fp_eng)
-        gc.collect(); _trim_heap()
-        if not (_link_latest(fp, LATEST_CHECKPOINT_FILE) and _link_latest(fp_eng, ENGRAM_CHECKPOINT_FILE)):
-            save_model_weights(); save_engram_weights()      # filesystem without hard links: old behaviour
-        with open(CHECKPOINT_DIR / f"model_step_{MODEL.step}.json", 'w', encoding='utf-8') as f:
-            json.dump({"globalStep": MODEL.step, "savedAt": datetime.now(timezone.utc).isoformat(),
-                       "modelSize": MODEL_SIZE, "engramParams": ENG_PARAMS}, f, indent=2)
-        files = sorted([f for f in CHECKPOINT_DIR.iterdir() if f.name.startswith("model_step_") and f.suffix == ".bin"],
-                       key=lambda f: int(f.stem.split("_")[2]))
-        while len(files) > FL_CONFIG["MAX_CHECKPOINTS"]:
-            old = files.pop(0); old.unlink()
-            old_eng = CHECKPOINT_DIR / old.name.replace("model_", "engram_")
-            if old_eng.exists(): old_eng.unlink()
-            meta = CHECKPOINT_DIR / f"{old.stem}.json"
-            if meta.exists(): meta.unlink()
-    except Exception as e: log.error(f"❌ checkpoint: {e}")
 
 # ============ LOSS RATCHET ============
 LOSS_STATE_FILE = CHECKPOINT_DIR / "loss_ratchet.json"
@@ -3268,12 +3066,6 @@ def _query_evaluator(step: int, cand: dict) -> Optional[float]:
         loss = float(r.json()["loss"])
         return loss if math.isfinite(loss) else float("nan")
     except Exception as e: log.error(f"❌ Evaluator failed: {e}"); return None
-def _ensure_rollback_point():
-    ok = (LATEST_CHECKPOINT_FILE.exists() and ENGRAM_CHECKPOINT_FILE.exists()
-          and LATEST_CHECKPOINT_FILE.stat().st_size == MODEL_SIZE * 4
-          and ENGRAM_CHECKPOINT_FILE.stat().st_size == ENG_PARAMS * 4)
-    if not ok:
-        log.info("💾 Writing pre-round rollback point"); save_model_weights(); save_engram_weights()
 def _finish_with_loss_check(step_before: int) -> bool:
     mode = HARDEN["LOSS_CHECK_MODE"]; step = MODEL.step
     verdict, reason, loss = "accept", "", None
@@ -3298,7 +3090,7 @@ def _finish_with_loss_check(step_before: int) -> bool:
         PUB.event("loss_ratchet_reject", step=step, loss=loss, reason=reason)
         log.warning(f"🛑 LOSS RATCHET: step {step} REJECTED; rolling back to {step_before}")
         with shard_lock:
-            if not (load_model_weights() and load_engram_weights()):
+            if not (CHECKPOINTS.load_model() and CHECKPOINTS.load_engram()):
                 log.error("🚨 LOSS RATCHET: rollback reload FAILED; in-memory weights still contain the rejected round")
             with stats_lock: MODEL.step = step_before
         _save_loss_state(); return False
@@ -3306,7 +3098,7 @@ def _finish_with_loss_check(step_before: int) -> bool:
     else: log.info(f"🟢 LOSS RATCHET: accepted ({reason})")
     if loss is not None and math.isfinite(loss) and verdict == "accept":
         loss_ratchet_state["lastAcceptedLoss"] = loss; loss_ratchet_state["lastAcceptedStep"] = step
-    _save_loss_state(); handle_checkpoints(); return True
+    _save_loss_state(); CHECKPOINTS.save_step(); return True
 
 # ============ CHUNKED UPLOAD STATE ============
 UPLOADS = UploadSessions(UPLOAD_DIR, ttl_s=UPLOAD_TTL_SECONDS, limits=HARDEN, free_bytes=lambda: _free_disk_bytes())
@@ -3537,7 +3329,7 @@ def round_watchdog():
                     success = False; loss_rejected = False
                     if ready:
                         step_before = MODEL.step
-                        if HARDEN["LOSS_CHECK_MODE"] == "enforce": _ensure_rollback_point()
+                        if HARDEN["LOSS_CHECK_MODE"] == "enforce": CHECKPOINTS.ensure_rollback_point()
                         try:
                             with AGG_QUEUE.lock:
                                 apply_round_aggregation(ready)
@@ -4172,7 +3964,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                 # The crash-recovery record only; the display files (status.json,
                 # leaderboard.json, public log) are debounced by the status writer, so a
                 # submission's latency no longer scales with the size of users.json.
-                save_global_state()
+                CHECKPOINTS.save_state()
             _mark_status_dirty()
             return {"status": "success", "globalStep": MODEL.step, "normalized": delta_metadata["normalized"],
                 "round": round_state["current_round"], "loss": loss_float, "savedPath": submitted_path}
@@ -5282,13 +5074,13 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
                     log.error(f"🚨🚨 AGGREGATION SANITY FAIL: norm {pre_norm:.1f} → {norm:.1f} (ratio={ratio:.3f}). Reverting, NOT advancing step.")
                     reverted_step = step_before
                     _restored_snap = False
-                    if CROWDGPT_AGG_MODE == "online" and _LAST_SAVED_STEP != step_before and SNAPSHOTS.restore(step_before):
+                    if CROWDGPT_AGG_MODE == "online" and CHECKPOINTS.saved_step != step_before and SNAPSHOTS.restore(step_before):
                         _restored_snap = True
                         log.warning(f"↩️ Restored exact pre-step weights from disk snapshot (step {step_before})")
                     if not _restored_snap:
-                        if load_model_weights() and load_engram_weights():
-                            if _LAST_SAVED_STEP is not None and _LAST_SAVED_STEP < step_before:
-                                reverted_step = int(_LAST_SAVED_STEP)
+                        if CHECKPOINTS.load_model() and CHECKPOINTS.load_engram():
+                            if CHECKPOINTS.saved_step is not None and CHECKPOINTS.saved_step < step_before:
+                                reverted_step = int(CHECKPOINTS.saved_step)
                                 log.warning(f"↩️ Disk checkpoint is from step {reverted_step}; syncing global_step {step_before} → {reverted_step}")
                         else:
                             log.error("🚨 Revert reload FAILED; in-memory weights still contain the discarded round")
@@ -5338,7 +5130,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
         # so HTTP /fl/task, pool activation, and /fl/submit/finalize never stall.
         with shard_lock:
             SNAPSHOTS.release()      # stale by construction; rebuilt on demand
-        save_global_state()
+        CHECKPOINTS.save_state()
         _update_weight_ema(step_fraction, MODEL.step)
     finally:
         for _pid, path, _w, _df, _eff, _pw in validated:
@@ -5378,7 +5170,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
         # ~4 GB every few minutes in online mode; every AGG_CHECKPOINT_EVERY updates keeps the
         # rollback point fresh without thrashing the disk.
         if CROWDGPT_AGG_MODE != "online" or MODEL.step % AGG_CHECKPOINT_EVERY == 0:
-            handle_checkpoints()
+            CHECKPOINTS.save_step()
     gc.collect(); _trim_heap()
 
 # ============ FASTAPI + /fl/* ENDPOINTS ============
@@ -5420,8 +5212,7 @@ app.include_router(round_admin_router.router)
 app.state.pools = POOLS
 app.state.settings = Settings(cross_check=CROSS_CHECK, matchmaking=MATCHMAKING)
 app.include_router(pool_admin_router.router)
-app.state.model_files = ModelFiles(directory=CHECKPOINT_DIR, latest=LATEST_CHECKPOINT_FILE,
-                                   engram_latest=ENGRAM_CHECKPOINT_FILE, size=MODEL_SIZE, engram_size=ENG_PARAMS)
+app.state.model_files = CHECKPOINTS.files
 app.include_router(model_router.router)
 app.state.server_info = ServerInfo(version=SERVER_VERSION, started_at=time.time())
 app.state.model_spec = ModelSpec(version=MODEL_VERSION, config=MODEL_CONFIG, size=MODEL_SIZE,
@@ -5798,7 +5589,7 @@ def reload_checkpoint(step: int = -1):
         _wl = globals().get("weights_lock")
         if _wl is not None: _wl.acquire()
         try:
-            if step == -1: load_global_state(); load_model_weights(); load_engram_weights()
+            if step == -1: CHECKPOINTS.load_state(); CHECKPOINTS.load_model(); CHECKPOINTS.load_engram()
             else:
                 cp_file = CHECKPOINT_DIR / f"model_step_{step}.bin"
                 if not cp_file.exists(): raise HTTPException(404, "Not found")
@@ -5833,7 +5624,7 @@ def reload_checkpoint(step: int = -1):
             if "_reset_weight_ema" in globals():
                 _reset_weight_ema()
             loss_ratchet_state.update({"lastAcceptedLoss": None, "lastAcceptedStep": None}); _save_loss_state()
-            save_latest_checkpoint()
+            CHECKPOINTS.save()
         finally:
             if _wl is not None: _wl.release()
     sync_huggingface_state(); update_and_save_status(push_hf=True)
@@ -5882,7 +5673,7 @@ def admin_promote_ema(push: int = 1):
                 if _wl is not None: _wl.release()
             SNAPSHOTS.release()
             loss_ratchet_state.update({"lastAcceptedLoss": None, "lastAcceptedStep": None}); _save_loss_state()
-        save_latest_checkpoint()
+        CHECKPOINTS.save()
     pushed = False
     if push:
         PUBLISHED.last_upload = 0
@@ -5960,7 +5751,7 @@ def admin_reset(push: int = 1):
             _reset_weights_to_init()
         finally:
             if _wl is not None: _wl.release()
-    save_latest_checkpoint()
+    CHECKPOINTS.save()
     if push:
         sync_huggingface_state(); update_and_save_status(push_hf=True)
     else:
@@ -5996,7 +5787,7 @@ def admin_reset_run(dataset: int = 1, pools_and_round: int = 1, push: int = 0):
             cleared.append("pools_and_round")
     try: _persist_round_state("open")
     except Exception: pass
-    save_latest_checkpoint()
+    CHECKPOINTS.save()
     if push:
         sync_huggingface_state(); update_and_save_status(push_hf=True)
     else:
@@ -6122,7 +5913,7 @@ def admin_restore_from_hf(revision: str = "", step: int = -1):
                 os.replace(tmp_e, step_eng)
                 log.info(f"🧠 Restored engram step {step}")
     except Exception as e: log.warning(f"⚠️ Engram restore skipped: {e}")
-    save_latest_checkpoint()
+    CHECKPOINTS.save()
     pushed = upload_to_huggingface()
     try: update_and_save_status(push_hf=True)
     except Exception as e: log.error(f"status: {e}")
@@ -6138,10 +5929,10 @@ async def startup():
     # Set here because the limiter only exists inside the running event loop.
     anyio.to_thread.current_default_thread_limiter().total_tokens = int(os.environ.get("CROWDGPT_REQUEST_THREADS", "24"))
     log.info(f"🔧 Request thread pool: {anyio.to_thread.current_default_thread_limiter().total_tokens}")
-    CHUNKS.load(); USERS.load(); load_global_state(); _load_loss_state()
+    CHUNKS.load(); USERS.load(); CHECKPOINTS.load_state(); _load_loss_state()
     initialize_model()
-    weights_ok = load_model_weights()
-    engram_ok = load_engram_weights()
+    weights_ok = CHECKPOINTS.load_model()
+    engram_ok = CHECKPOINTS.load_engram()
     if MODEL.step > 0 and not (weights_ok and engram_ok):
         raise RuntimeError(f"Saved state is at step {MODEL.step} but its checkpoint could not be loaded; "
                            "refusing to continue on random weights. Restore model_latest.bin / "
