@@ -11,14 +11,16 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Optional
 from unittest import mock
 
 import numpy as np
 import torch
 
 from crowdgpt_server.deltas import engram
+from crowdgpt_server.model.init import build_init_weights, expected_init_norm
+from crowdgpt_server.model.layout import calculate_model_size, flat_extra_scaled_slices, flat_ln_slices, residual_init_gain, v17_param_layout
 from crowdgpt_server.model.norm import flat_norm
+from crowdgpt_server.model.presets import MODEL_PRESETS, normalize_model_version
 from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.dataset.chunks import ChunkSchedule, find_local_chunks
 from crowdgpt_server.dataset.state import DatasetState
@@ -43,17 +45,6 @@ def _load(names, ns):
     return ns
 
 
-def _extract_model_presets():
-    for node in TREE.body:
-        if isinstance(node, ast.Assign):
-            for tgt in node.targets:
-                if isinstance(tgt, ast.Name) and tgt.id == "MODEL_PRESETS":
-                    ns = {"os": os}
-                    exec(compile(ast.Module(body=[node], type_ignores=[]), str(SERVER), "exec"), ns)
-                    return ns["MODEL_PRESETS"]
-    raise AssertionError("MODEL_PRESETS not found in server.py")
-
-
 def _chunks(state, *, lock=None, find_hf=lambda: None, find_local=lambda: None):
     """A chunk schedule in file order that saves nothing."""
     chunks = ChunkSchedule(state, lock=lock or threading.RLock(), cache_file=None, config={"SHUFFLE_CHUNKS": False},
@@ -63,22 +54,8 @@ def _chunks(state, *, lock=None, find_hf=lambda: None, find_local=lambda: None):
 
 
 class CrowdV17ConfigAndInitTests(unittest.TestCase):
-    def setUp(self):
-        self.presets = _extract_model_presets()
-        self.ns = {
-            "os": os, "math": math, "torch": torch, "Optional": Optional,
-            "INIT_MODE": "ln_identity",
-            "MODEL_CONFIG": dict(self.presets["v1.6"]),
-        }
-        _load((
-            "_normalize_model_version", "_is_v17_config", "_v17_effective_layers",
-            "_v17_param_layout", "calculate_model_size", "flat_ln_slices",
-            "flat_residual_out_slices", "flat_extra_scaled_slices",
-            "residual_init_gain", "expected_init_norm", "build_init_weights",
-        ), self.ns)
-
     def test_normalize_model_version(self):
-        norm = self.ns["_normalize_model_version"]
+        norm = normalize_model_version
         self.assertEqual(norm(None), "v1.6")
         self.assertEqual(norm(""), "v1.6")
         self.assertEqual(norm("1.6"), "v1.6")
@@ -89,18 +66,18 @@ class CrowdV17ConfigAndInitTests(unittest.TestCase):
             norm("v1.8")
 
     def test_v16_preset_untouched(self):
-        v16 = self.presets["v1.6"]
+        v16 = MODEL_PRESETS["v1.6"]
         self.assertEqual(v16["architecture"], "SotaGPT")
         self.assertEqual(v16["vocabSize"], 151669)
         self.assertEqual(v16["dim"], 1536)
         self.assertEqual(v16["nLayers"], 24)
         self.assertEqual(v16["mlpHidden"], 2560)
         self.assertEqual(v16["maxSeqLen"], 2048)
-        self.assertEqual(self.ns["calculate_model_size"](v16), 657_787_392)
-        self.assertAlmostEqual(self.ns["residual_init_gain"](v16), 1.0 / math.sqrt(48.0), places=12)
+        self.assertEqual(calculate_model_size(v16), 657_787_392)
+        self.assertAlmostEqual(residual_init_gain(v16), 1.0 / math.sqrt(48.0), places=12)
 
     def test_v17_preset_exact_spec_and_param_count(self):
-        v17 = self.presets["v1.7"]
+        v17 = MODEL_PRESETS["v1.7"]
         self.assertEqual(v17["architecture"], "CrowdV17")
         self.assertEqual(v17["vocabSize"], 65536)
         self.assertEqual(v17["dim"], 1536)
@@ -115,15 +92,15 @@ class CrowdV17ConfigAndInitTests(unittest.TestCase):
         self.assertAlmostEqual(v17["zLossWeight"], 1e-4)
         self.assertAlmostEqual(v17["embShared"], 0.1)
 
-        layout = self.ns["_v17_param_layout"](v17)
+        layout = v17_param_layout(v17)
         self.assertEqual(len(layout), 285)
-        self.assertEqual(self.ns["calculate_model_size"](v17), 661_049_233)
+        self.assertEqual(calculate_model_size(v17), 661_049_233)
         self.assertEqual(v17["engramBuckets"] * v17["engramDim"], 349_999_616)
-        self.assertAlmostEqual(self.ns["residual_init_gain"](v17), 1.0 / math.sqrt(56.0), places=12)
+        self.assertAlmostEqual(residual_init_gain(v17), 1.0 / math.sqrt(56.0), places=12)
 
     def test_v17_init_weights_exact_slices_and_g0_norm(self):
         # Scaled-down CrowdV17 config so full build_init_weights runs in milliseconds
-        small_v17 = dict(self.presets["v1.7"])
+        small_v17 = dict(MODEL_PRESETS["v1.7"])
         small_v17.update({
             "vocabSize": 2048, "dim": 128, "mlpHidden": 384,
             "nHeads": 4, "nKvHeads": 2, "headDim": 32,
@@ -131,32 +108,32 @@ class CrowdV17ConfigAndInitTests(unittest.TestCase):
             "numLoops": 2, "maxLoops": 3, "effectiveLayers": 12,
             "engramBuckets": 1024, "engramDim": 64,
         })
-        w = self.ns["build_init_weights"](small_v17, mode="ln_identity")
-        self.assertEqual(w.numel(), self.ns["calculate_model_size"](small_v17))
+        w = build_init_weights(small_v17, mode="ln_identity")
+        self.assertEqual(w.numel(), calculate_model_size(small_v17))
 
         got_norm = flat_norm(w)
-        exp_norm = self.ns["expected_init_norm"](small_v17, mode="ln_identity")
+        exp_norm = expected_init_norm(small_v17, mode="ln_identity")
         self.assertLessEqual(abs(got_norm - exp_norm), 0.3,
                              f"G0 norm mismatch: got={got_norm:.3f} exp={exp_norm:.3f}")
 
         # Verify every constant slice has exact fill value
         const_fills = set()
-        for off, n, fill in self.ns["flat_ln_slices"](small_v17):
+        for off, n, fill in flat_ln_slices(small_v17):
             const_fills.add(fill)
             self.assertTrue(torch.equal(w[off:off + n], torch.full((n,), fill, dtype=torch.float32)))
         self.assertEqual(const_fills, {0.0, 0.5, 0.8, 1.0, 2.8, -1.6})
 
         # Verify engram.proj slice has std ~0.01 (not 0.02)
-        eng_proj = self.ns["flat_extra_scaled_slices"](small_v17)
+        eng_proj = flat_extra_scaled_slices(small_v17)
         self.assertEqual(len(eng_proj), 1)
         off, n, gain = eng_proj[0]
         self.assertEqual(gain, 0.5)
         self.assertLess(abs(float(w[off:off + n].std()) - 0.01), 0.002)
 
         # Verify flat mode expectation also matches
-        w_flat = self.ns["build_init_weights"](small_v17, mode="flat")
+        w_flat = build_init_weights(small_v17, mode="flat")
         self.assertLessEqual(
-            abs(flat_norm(w_flat) - self.ns["expected_init_norm"](small_v17, mode="flat")),
+            abs(flat_norm(w_flat) - expected_init_norm(small_v17, mode="flat")),
             0.3,
         )
 

@@ -173,7 +173,7 @@ class WeightAdmin:
         self._refuse_during_aggregation()
         with self.weights_lock:
             self.model.weights = self.init_weights()
-            torch.manual_seed(43)          # same stream as initialize_model: must match it
+            torch.manual_seed(43)          # same stream as FreshWeights.fill: must match it
             self.model.engram_weights = (torch.randn(self.checkpoints.files.engram_size) * 0.02).float()
             self.model.step = 0
             self.budget.reset()

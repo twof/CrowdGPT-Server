@@ -12,8 +12,10 @@ import unittest
 
 import torch
 
-from crowdgpt_server import server  # noqa: E402
+from crowdgpt_server.model.init import build_init_weights, expected_init_norm
+from crowdgpt_server.model.layout import flat_ln_slices
 from crowdgpt_server.model.norm import flat_norm
+from crowdgpt_server.model.presets import MODEL_PRESETS
 
 
 class FlatNormTest(unittest.TestCase):
@@ -32,21 +34,21 @@ class InitGateTest(unittest.TestCase):
     """The gate the server applies at startup, on the buffer the server builds."""
 
     def test_gate_passes_for_both_init_modes(self):
-        cfg = server.MODEL_CONFIG
+        cfg = MODEL_PRESETS["v1.6"]
         for mode in ("ln_identity", "flat"):
             with self.subTest(mode=mode):
-                w = server.build_init_weights(cfg, mode=mode)
+                w = build_init_weights(cfg, mode=mode)
                 got = flat_norm(w)
-                want = server.expected_init_norm(cfg, mode=mode)
+                want = expected_init_norm(cfg, mode=mode)
                 self.assertLessEqual(abs(got - want), 0.5,
                                      f"G0 gate: ‖W‖={got:.2f} vs expected ≈{want:.2f} ({mode})")
                 del w
                 gc.collect()
 
     def test_ln_identity_sets_layer_norm_slices_only(self):
-        cfg = server.MODEL_CONFIG
-        w = server.build_init_weights(cfg, mode="ln_identity")
-        slices = server.flat_ln_slices(cfg)
+        cfg = MODEL_PRESETS["v1.6"]
+        w = build_init_weights(cfg, mode="ln_identity")
+        slices = flat_ln_slices(cfg)
         self.assertEqual(slices[0][1], cfg["dim"])
         self.assertGreater(len(slices), 2 * cfg["nLayers"])
         for off, n, fill in slices:
