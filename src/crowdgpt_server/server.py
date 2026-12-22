@@ -188,7 +188,7 @@ from crowdgpt_server.aggregation.queue import AggregationQueue
 from crowdgpt_server.aggregation.step import AggregationStep
 from crowdgpt_server.aggregation.weighting import round_ref_steps
 from crowdgpt_server.auth import router as auth_router
-from crowdgpt_server.auth.dependencies import banned_reason, get_client_key, user_id_from_key
+from crowdgpt_server.auth.dependencies import user_id_from_key
 from crowdgpt_server.public_records import router as records_router
 from crowdgpt_server.crosschecks.flags import ByzantineFlags
 from crowdgpt_server.crosschecks.gate import CrossCheckGate
@@ -229,6 +229,8 @@ from crowdgpt_server.pools.state import PoolState
 from crowdgpt_server.pools.store import PoolStore
 from crowdgpt_server.pools.times import PoolTimes
 from crowdgpt_server.pools.waiting import WaitingClients
+from crowdgpt_server.rounds import router as round_router
+from crowdgpt_server.rounds.status import RoundStatus
 from crowdgpt_server.status import router as status_router
 from crowdgpt_server.status.files import StatusFiles
 from crowdgpt_server.status.dependencies import ServerInfo
@@ -239,6 +241,7 @@ from crowdgpt_server.tasks.dispatch import TaskDispatcher
 from crowdgpt_server.tasks.payload import TaskPayload
 from crowdgpt_server.tasks.requirements import CodecGate, DeltaCodecs
 from crowdgpt_server.tasks.tickets import TaskTickets
+from crowdgpt_server.traffic import ControlPlaneTraffic, Refusals
 from crowdgpt_server.uploads import objects as object_router
 from crowdgpt_server.uploads import router as upload_router
 from crowdgpt_server.uploads.dependencies import ObjectUploads
@@ -356,7 +359,6 @@ else:
     LocalObjectStore = LocalObjectStore
 ORCH = None
 OBJECT_STORE = None
-CONTROL_PLANE = {"requests": 0, "bytesIn": 0, "bytesOut": 0, "round": 1}
 ROUND_BYTES_START = {"requests": 0, "bytesIn": 0, "bytesOut": 0}
 NODE_ID = None
 ORCH_DB_PATH = _resolve_orchestrator_db_path(
@@ -1875,6 +1877,9 @@ COMPLETION = PoolCompletion(POOLS, cross_checks=CROSS_CHECKS, verdicts=VERDICTS,
                             cross_check=CROSS_CHECK, power=POWER)
 
 # ============ PUBLIC LOG HELPERS ============
+REFUSALS = Refusals(PUB)
+TRAFFIC = ControlPlaneTraffic(round_state)
+
 def _model_digest() -> str:
     h = hashlib.sha256()
     for t in (MODEL.weights, MODEL.engram_weights):
@@ -1989,8 +1994,8 @@ def _publish_round_record(rnd: int, success: bool, loss_rejected: bool, n_pools:
             leader=NODE_ID or "node-unknown", witnesses=(),
             tickets_root=tickets_root, submissions_root=submissions_root,
             deltas_root=deltas_root, prev_record_hash=prev, eval=_round_eval(held),
-            bytes_down=max(0, CONTROL_PLANE["bytesOut"] - ROUND_BYTES_START["bytesOut"]),
-            bytes_up=max(0, CONTROL_PLANE["bytesIn"] - ROUND_BYTES_START["bytesIn"]),
+            bytes_down=max(0, TRAFFIC.counts["bytesOut"] - ROUND_BYTES_START["bytesOut"]),
+            bytes_up=max(0, TRAFFIC.counts["bytesIn"] - ROUND_BYTES_START["bytesIn"]),
             code_versions=("3.2",))
         rec = sign_record(rec, ORCH.identity, NODE_ID or "node-unknown")
         ORCH.publication.publish_round(rnd, rec)
@@ -2002,7 +2007,7 @@ def _publish_round_record(rnd: int, success: bool, loss_rejected: bool, n_pools:
                 shutil.copy2(DATA_DIR / "public_rounds.jsonl", mirror)
             except Exception as e:
                 log.warning(f"⚠️ audit mirror failed: {e}")
-        ROUND_BYTES_START.update({k: CONTROL_PLANE[k] for k in ROUND_BYTES_START})
+        ROUND_BYTES_START.update({k: TRAFFIC.counts[k] for k in ROUND_BYTES_START})
         log.info(f"🧾 Signed round record {rnd} ({record_hash(rec)[:12]}…)")
     except Exception as e:
         log.warning(f"⚠️ signed round record failed: {e}")
@@ -2121,6 +2126,13 @@ TASKS = TaskDispatcher(
     times=POOL_TIMES, tickets=TICKETS, payload=TASK_PAYLOAD, limits=HARDEN, round_config=ROUND_CONFIG, matchmaking=MATCHMAKING,
     free_disk=lambda: _free_disk_bytes(), persist_round=lambda: _persist_round_state(), shard_lock=shard_lock,
     shortest_s=ROUND_END_MIN_TRAIN_S + ROUND_END_MARGIN_S, hub_only=BLOCK_COORDINATOR_WEIGHT_STREAMS and HF_ENABLED)
+
+ROUND_STATUS = RoundStatus(
+    live=LIVE_CLIENTS, pools=POOLS, model=MODEL, spec=MODEL_SPEC, published=PUBLISHED, downloads=DOWNLOADS, codecs=CODEC_GATE,
+    versions=CLIENT_VERSIONS, momentum=MOMENTUM, average=AVERAGE, queue=AGG_QUEUE, flow=TASKS.flow, gate=GATE, anchor=ANCHOR,
+    refusals=REFUSALS, traffic=TRAFFIC, publog=PUB, round_config=ROUND_CONFIG, matchmaking=MATCHMAKING,
+    persist_round=lambda: _persist_round_state(), shard_lock=shard_lock, stale_steps=HF_STALE_STEPS,
+    upload_steps=HF_UPLOAD_MAX_STEPS, stale_damp_half_steps=STALE_DAMP_HALF_STEPS)
 
 # ============ BACKGROUND THREADS ============
 CLEANUP = Cleanup(
@@ -2865,16 +2877,7 @@ def _duplicate_response(reason: str, client_key: str = "") -> dict:
     quota limits left no trace anywhere.  They are counted in the same ledger as the HTTP
     refusals, so /fl/round_status shows work that was silently thrown away.
     """
-    if client_key:
-        try:
-            with _REFUSED_LOCK:
-                key = f"duplicate|{reason}"
-                n = _REFUSED.get(key, 0) + 1
-                _REFUSED[key] = n
-            if n == 1 or n % 25 == 0:
-                PUB.event("duplicate", reason=reason, n=n, user=PUB.who(client_key))
-        except Exception:
-            pass
+    if client_key: REFUSALS.duplicate(reason, client_key)
     return {"status": "success", "duplicate": True, "reason": reason, "globalStep": MODEL.step,
             "normalized": False, "round": round_state["current_round"], "loss": None, "savedPath": None}
 def _already_submitted(client_key: str, task_id: Optional[str]) -> bool:
@@ -3075,80 +3078,10 @@ app.state.pool_lifecycle = LIFECYCLE
 app.state.pool_completion = COMPLETION
 app.state.weight_streams = STREAMS
 app.include_router(task_router.router)
-@app.middleware("http")
-async def _measure_control_plane(request: Request, call_next):
-    """Count control-plane bytes; bulk object PUTs are deliberately excluded."""
-    path = request.url.path
-    counted = path.startswith("/fl/") and not path.startswith("/fl/object")
-    if counted:
-        try: CONTROL_PLANE["bytesIn"] += int(request.headers.get("content-length") or 0)
-        except ValueError: pass
-    response = await call_next(request)
-    if counted:
-        CONTROL_PLANE["requests"] += 1
-        try: CONTROL_PLANE["bytesOut"] += int(response.headers.get("content-length") or 0)
-        except ValueError: pass
-        CONTROL_PLANE["round"] = round_state["current_round"]
-    return response
-
-# ---- refusal ledger ----------------------------------------------------------------
-# A refused submission is the most expensive failure this system has: the peer has already
-# spent its local steps and its upload, and the pool it belonged to loses a member.  Until
-# now the only trace was a log.warning inside a file dominated by per-poll chatter, so a peer
-# that uploaded dense deltas for twelve hours looked exactly like a peer that never tried —
-# 176 lost training cycles with nothing in /api/public_log or /fl/round_status to show it.
-# Everything answering >= 400 under /fl/ is now counted and published, so one GET on
-# /fl/round_status is enough to diagnose the fleet.
-_REFUSED: Dict[str, int] = {}
-_REFUSED_LOCK = threading.Lock()
-
-
-def _refusal_detail(response) -> str:
-    """The machine-readable reason out of an error response body, if there is one."""
-    try:
-        body = getattr(response, "body", b"") or b""
-        if body[:1] != b"{": return ""
-        detail = json.loads(body).get("detail")
-        if isinstance(detail, dict):
-            detail = detail.get("reason") or detail.get("detail") or detail
-        return str(detail)[:90]
-    except Exception:
-        return ""
-
-
-_PEER_KEY_IN_TEXT = re.compile(r"\b(ip|user):[^\s)]+")
-_UUID_IN_TEXT = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
-
-def _public_refusal_detail(detail: str) -> str:
-    """A refusal reason as /fl/round_status may show it. That route answers anyone, and a ban
-    reason names the peer: `client banned (ip:<address>)`, `account suspended (<uuid>)`."""
-    return _UUID_IN_TEXT.sub("<id>", _PEER_KEY_IN_TEXT.sub(r"\1:<hidden>", detail))
-
-
-@app.middleware("http")
-async def _count_refusals(request: Request, call_next):
-    response = await call_next(request)
-    if response.status_code < 400 or not request.url.path.startswith("/fl/"):
-        return response
-    try:
-        detail = _public_refusal_detail(_refusal_detail(response))
-        key = f"{request.url.path}|{response.status_code}|{detail}"
-        with _REFUSED_LOCK:
-            n = _REFUSED.get(key, 0) + 1
-            _REFUSED[key] = n
-            if len(_REFUSED) > 256:
-                # `detail` can carry client-controlled text (e.g. "Unsupported delta codec: X/Y"),
-                # so the key space is not bounded by us: prune the tail rather than grow forever.
-                for k in sorted(_REFUSED, key=_REFUSED.get)[:64]:
-                    _REFUSED.pop(k, None)
-        if n == 1 or n % 25 == 0:
-            PUB.event("refused", path=request.url.path, status=response.status_code,
-                      detail=detail or "?", n=n, client=PUB.who(get_client_key(request)),
-                      version=request.headers.get("X-Client-Version"),
-                      codec=request.headers.get("X-Client-Delta-Codec"))
-    except Exception:
-        pass
-    return response
+app.state.round_status = ROUND_STATUS
+app.include_router(round_router.router)
+app.middleware("http")(TRAFFIC.middleware)
+app.middleware("http")(REFUSALS.middleware)
 
 @app.middleware("http")
 async def _stamp_country_middleware(request: Request, call_next):
@@ -3166,63 +3099,6 @@ app.add_middleware(
                     "X-Model-Size", "X-Quantized", "X-Round", "X-Status",
                     "X-Pool-Id", "X-Pool-Fill"],
 )
-
-@app.get("/fl/round_status")
-def get_round_status(request: Request):
-    _reason = banned_reason(request)
-    if _reason: raise HTTPException(status_code=403, detail=_reason)
-    client_key = get_client_key(request)
-    active_clients[client_key] = time.time()
-    # Aggregation holds shard_lock for minutes; known clients must not queue behind it on every poll.
-    if client_key not in round_state["participating_clients"]:
-        with shard_lock:
-            if client_key not in round_state["participating_clients"]:
-                round_state["participating_clients"][client_key] = {"joined": time.time(), "submitted": False, "ultimatum_sent": False}
-                _persist_round_state()
-    in_cooldown = (time.time() - round_state["last_aggregation_time"]) < ROUND_CONFIG["AGGREGATION_COOLDOWN_SEC"]
-    round_elapsed_hours = (time.time() - round_state["round_start_time"]) / 3600
-    time_left = round_state["round_duration_hours"] - round_elapsed_hours
-    client_max_round = round_state["round_duration_hours"] if time_left < 0.25 else round_elapsed_hours + ROUND_CONFIG["TARGET_SUBMISSION_HOURS"]
-    with pool_lock:
-        mm = {"poolSize": MATCHMAKING["POOL_SIZE"], "activePools": len(pools),
-            "formingPools": sum(1 for p in pools.values() if p["status"] == "forming"),
-            "trainingPools": sum(1 for p in pools.values() if p["status"] == "training"),
-            "readyPools": len(ready_pools)}
-    # Why work is being dropped, without reading server.log.  `refusals` is every >=400 under
-    # /fl/ since start (path|status|reason -> count); `denseDeltas` is the peers that submitted
-    # a DENSE delta, with their age in seconds — accepted, but they are the ones to nudge.
-    with _REFUSED_LOCK:
-        refusals = dict(sorted(_REFUSED.items(), key=lambda kv: -kv[1])[:20])
-    dense_senders = sorted(CODEC_GATE.dense.recent().items(), key=lambda kv: kv[1])[:20]
-    dense_senders = [(PUB.who(k), int(age)) for k, age in dense_senders]   # anonymous / salted name, never the key
-    return {"current_round": round_state["current_round"], "round_elapsed_hours": round_elapsed_hours,
-        "max_round_hours": client_max_round, "round_duration_hours": round_state["round_duration_hours"],
-        "clients_in_round": len(round_state["participating_clients"]),
-        "submitted_clients": sum(1 for c in round_state["participating_clients"].values() if c["submitted"]),
-        "in_cooldown": in_cooldown, "global_step": MODEL.step, "modelVersion": MODEL_VERSION,
-        "next_round_ready": not in_cooldown and round_state["last_aggregation_time"] > 0,
-        "is_aggregating": round_state.get("is_aggregating", False),
-        "force_end_at": round_state.get("force_end_at"),
-        "hfDirectDownloads": bool(DOWNLOADS.metadata()),
-        "requiredDeltaCodec": CLIENT_CODEC, "sparseFrac": CLIENT_SPARSE_FRAC,
-        "engramCodec": CLIENT_ENGRAM_CODEC, "engramCodecPolicy": ENGRAM_CODEC_POLICY,
-        "outerMomentum": MOMENTUM.beta(), "wteOuterMomentum": MOMENTUM.wte_beta(),
-        "weightEma": {"enabled": AVERAGE.decay() > 0.0, "decay": AVERAGE.decay(),
-                      "minDt": AVERAGE.min_dt(), "pendingDt": round(AVERAGE.pending, 4),
-                      "updates": AVERAGE.updates, "step": AVERAGE.step},
-        "hfStaleSteps": HF_STALE_STEPS, "hfRevisionsCached": len(PUBLISHED.recent),
-        "hfUploadSteps": HF_UPLOAD_MAX_STEPS, "staleDampHalfSteps": STALE_DAMP_HALF_STEPS,
-        "onlineQueueDepth": len(AGG_QUEUE.waiting),
-        "taskFlow": {"streams": TASKS.flow["streams"], "metadataOnly": TASKS.flow["metadata_only"],
-                     "bytesPerStream": (MODEL_SIZE + ENG_PARAMS) * 2,
-                     "taskGB": round(TASKS.flow["streams"] * (MODEL_SIZE + ENG_PARAMS) * 2 / 1e9, 1),
-                     "hfLag": max(0, int(MODEL.step) - int(PUBLISHED.step)) if PUBLISHED.revision else None,
-                     "hfStaleSteps": HF_STALE_STEPS},
-        "minClientVersion": CLIENT_VERSIONS.minimum or None,
-        "cohortSize": MATCHMAKING["POOL_SIZE"], "maxCohortSize": MATCHMAKING["POOL_SIZE"],
-        "matchmaking": mm, "controlPlane": dict(CONTROL_PLANE),
-        "refusals": refusals, "denseDeltaPolicy": DENSE_DELTA_POLICY, "denseDeltas": dense_senders,
-        "objectiveGate": GATE.state(), "anchor": ANCHOR.state()}
 
 # ============ STARTUP ============
 @app.on_event("startup")

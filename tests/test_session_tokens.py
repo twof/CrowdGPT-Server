@@ -13,6 +13,7 @@ from unittest import mock
 try:  # the CI job is standard-library only
     import torch  # noqa: F401
     from crowdgpt_server import server
+    from crowdgpt_server.auth.dependencies import get_client_key
     from crowdgpt_server.auth import service
     from starlette.requests import Request
 except ImportError as _missing:  # pragma: no cover
@@ -42,7 +43,7 @@ class SessionTokens(unittest.TestCase):
         return service.login_user(server.USERS, {"username": "tester_one", "password": "correct horse"})["token"]
 
     def _owner(self, token):
-        return server.get_client_key(_bearer(token))
+        return get_client_key(_bearer(token))
 
     def test_tokens_are_stored_as_hashes(self):
         self.assertNotIn(self.first, server.USERS.db["tokens"])
