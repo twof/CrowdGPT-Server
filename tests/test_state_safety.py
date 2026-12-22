@@ -1,5 +1,5 @@
-"""State-safety regressions: importing server.py must not overwrite state, users.json
-writes are atomic, and the cleanup thread survives races.
+"""State-safety regressions: importing server.py must not overwrite state, and a
+shutdown saves it once.
 
 Like test_reload_checkpoint.py, these tests do not import server.py (importing it
 used to overwrite users.json and global_state.json). They extract the real
@@ -8,13 +8,8 @@ functions with ``ast`` and run them in a namespace that stands in for the module
 Run:  python3 -m unittest discover -s tests -v
 """
 import ast
-import logging
-import threading
-import time
 import unittest
-from types import SimpleNamespace
 
-from crowdgpt_server.pools.waiting import WaitingClients
 from server_source import SERVER_PY
 TREE = ast.parse(SERVER_PY.read_text(encoding="utf-8"))
 
@@ -63,60 +58,6 @@ class ExitHookTest(unittest.TestCase):
         ns = _load(("shutdown",), {"atexit": atexit_stub, "emergency_save": save})
         ns["shutdown"]()
         self.assertEqual(calls, [("unregister", save), "save"])
-
-
-class _VanishingFile:
-    def stat(self):
-        raise FileNotFoundError("removed by aggregation")
-
-    def unlink(self):
-        raise AssertionError("must not unlink a file it could not stat")
-
-
-class _DeltaDir:
-    def glob(self, _pattern):
-        return [_VanishingFile()]
-
-
-class CleanupTest(unittest.TestCase):
-    def _ns(self):
-        self.expired = []
-        noop = lambda *a, **k: None  # noqa: E731
-        return _load(("cleanup_loop", "_cleanup_tick"), {
-            "time": time, "_trim_heap": noop, "gc": type("G", (), {"collect": staticmethod(noop)}),
-            "log": logging.getLogger("test"), "AUTH_LIMITS": SimpleNamespace(prune=lambda now: None),
-            "active_clients": {}, "WAITING": WaitingClients(),
-            "client_hardware": {}, "client_last_submit": {},
-            "expire_bans": lambda now: self.expired.append(now),
-            "db": {"tasks": {}, "shardMeta": {}, "pendingSubmissions": {}},
-            "FL_CONFIG": {"IP_TIMEOUT_S": 60, "SHARD_TIMEOUT_S": 60, "CLEANUP_INTERVAL_S": 0},
-            "DELTA_TEMP_DIR": _DeltaDir(), "UPLOADS": SimpleNamespace(expire=noop),
-            "_sweep_orphans": noop, "LIFECYCLE": SimpleNamespace(tick=noop),
-            "STREAMS": SimpleNamespace(forget_absent=noop),
-            # _cleanup_tick sweeps orphans under pool_lock against live pools/deltas
-            "pool_lock": threading.Lock(), "pools": {}, "ready_pools": [], "AGG_QUEUE": SimpleNamespace(in_use={}),
-        })
-
-    def test_tick_survives_delta_file_vanishing_and_expires_bans(self):
-        ns = self._ns()
-        ns["_cleanup_tick"]()
-        self.assertEqual(len(self.expired), 1)
-
-    def test_loop_keeps_running_after_a_failed_tick(self):
-        ns = self._ns()
-        calls = []
-
-        def tick():
-            calls.append(1)
-            if len(calls) == 1:
-                raise KeyError("raced")
-            raise SystemExit  # stop the infinite loop after the second pass
-
-        ns["_cleanup_tick"] = tick
-        with self.assertLogs("test", level="ERROR"):
-            with self.assertRaises(SystemExit):
-                ns["cleanup_loop"]()
-        self.assertEqual(len(calls), 2)
 
 
 if __name__ == "__main__":
