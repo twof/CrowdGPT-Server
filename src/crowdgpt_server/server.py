@@ -123,8 +123,6 @@ _dg_log("=" * 72)
 
 import os, sys, io, json, zlib, gzip, time, struct, secrets, threading, requests
 import math, hashlib, uuid, shutil, tempfile, gc, atexit, re
-import asyncio, functools
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Dict, List, Tuple
@@ -218,7 +216,9 @@ from crowdgpt_server.model import router as model_router
 from crowdgpt_server.model.dependencies import Hub, ModelFiles, ModelSpec
 from crowdgpt_server.model.norm import WeightNorm, flat_norm
 from crowdgpt_server.model.publication import PublicationState
+from crowdgpt_server.model.snapshots import WeightSnapshots
 from crowdgpt_server.model.state import ModelState
+from crowdgpt_server.model.streaming import WeightStreams
 from crowdgpt_server.model.stats import RunStats, no_lora, no_totals
 from crowdgpt_server.pools.activation import PoolActivator
 from crowdgpt_server.pools.compat import Compatibility, backend_forces_fp32, norm_opt
@@ -1031,13 +1031,11 @@ def _memory_report(stage: str) -> float:
     delta = rss - _RSS_MARK
     _RSS_MARK = rss
     uploads = UPLOADS.by_id
-    snaps = len(globals().get("_WEIGHT_SNAPSHOTS") or {})
-    serving = (globals().get("_SERVING") or {}).get("n", 0)
     avail = _avail_mem_gb()
     log.info("📈 memory %s: RSS %.0f MB (delta %+.0f MB), avail=%.1f GB, uploads=%d buffered=%.0f MB, pools=%d, snaps=%d, serving=%d",
              stage, rss, delta, avail, len(uploads),
              UPLOADS.buffered_bytes() / (1024.0 * 1024.0),
-             len(globals().get("pools") or {}), snaps, serving)
+             len(globals().get("pools") or {}), len(SNAPSHOTS.by_step), STREAMS.serving)
     return rss
 
 
@@ -1319,18 +1317,10 @@ active_clients: Dict[str, float] = {}
 client_hardware: Dict[str, dict] = {}
 
 MODEL = ModelState()
-# Immutable bf16 copy of the resident weights, republished after each aggregation.
-# /fl/task used to serialise 8 MB chunks of the live fp32 tensor while aggregation mutated it
-# in place with add_: a download spanning an update stitched two checkpoints into one client's
-# base, so two members of a pool trained from different mosaics and their deltas were unrelated.
-_WEIGHT_SNAPSHOT = {"model": None, "engram": None, "model_path": None, "engram_path": None, "step": None, "refs": 0, "evicted": False}
-_WEIGHT_SNAPSHOTS: Dict[int, dict] = {}
-SNAPSHOT_DIR = CHECKPOINT_DIR / "snapshots"
 # Default 1 preserves minimal disk footprint; disk-backed snapshots use ~0 MB anonymous RAM
 # even when many slow clients stream overlapping steps simultaneously.
 SNAPSHOT_RING_MAX = max(1, int(os.getenv("CROWDGPT_SNAPSHOT_RING", "1")))
 _LAST_SAVED_STEP: Optional[int] = None
-_STREAM_STEP: Dict[str, int] = {}
 RUN_STATS = RunStats()
 
 DATASET = DatasetState(info={
@@ -1878,28 +1868,9 @@ _commit_lock = threading.Lock()
 #                  /fl/task, /fl/heartbeat, /fl/round_status, /api/*    — milliseconds
 #   upload lane    uploads/lane.py: own ThreadPoolExecutor, sized to the disk concurrency the coordinator
 #                  allows.  Waiting for a slot now costs a queue entry, not a held thread.
-#   bulk lane      own pool for weight-stream chunk encoding, so 100 downloads do not each
+#   bulk lane      model/streaming.py: own pool for weight-stream chunk encoding, so 100 downloads do not each
 #                  pin a worker for the length of a 1.3 GB response.
 UPLOAD_LANE = UploadLane(workers=max(2, int(HARDEN["MAX_CONCURRENT_UPLOADS"])))
-_BULK_WORKERS = 8
-_BULK_EXEC: Optional[ThreadPoolExecutor] = None
-_stream_lock = threading.Lock()
-
-
-def _bulk_executor() -> ThreadPoolExecutor:
-    global _BULK_EXEC
-    with _stream_lock:
-        if _BULK_EXEC is None:
-            _BULK_EXEC = ThreadPoolExecutor(max_workers=_BULK_WORKERS,
-                                            thread_name_prefix="crowd-bulk")
-        return _BULK_EXEC
-
-
-async def _run_bulk(fn, *args):
-    """A weight-stream chunk encode: one chunk of work, then the thread is released."""
-    return await asyncio.get_running_loop().run_in_executor(
-        _bulk_executor(), functools.partial(fn, *args))
-
 
 shard_lock = threading.RLock()
 # Separate lock for multi-second MODEL.weights/MODEL.engram_weights mutations during
@@ -1912,26 +1883,6 @@ weights_lock = threading.RLock()
 # several can be in flight at once.  shard_lock only serialises individual writes: pre_norm and
 # norm are taken in separate locked blocks, so two interleaved aggregations would compare the
 # norm across each other's writes and trip the sanity gate at random.  One serialisation point.
-
-
-# Weight streams in flight.  In round mode the base never moved during a round, so a stream
-# could not be torn; online, an update landing mid-stream would give a client half-old,
-# half-new weights.  An online update waits for this to reach zero (bounded, see below).
-_SERVING = {"n": 0}
-
-
-def _wait_no_serving(timeout_s: float = 30.0) -> None:
-    """Wait, bounded, for weight streams to finish.
-
-    A generator that is abandoned without being closed would leak the counter, so the wait is
-    short and says so: better one torn update than every update stalling behind a dead stream.
-    """
-    t0 = time.time()
-    while _SERVING["n"] > 0 and time.time() - t0 < timeout_s:
-        time.sleep(0.25)
-    if _SERVING["n"] > 0:
-        log.warning(f"⚠️ Aggregating with {_SERVING['n']} weight stream(s) still open "
-                    f"after {timeout_s:.0f}s")
 
 pools: Dict[str, dict] = {}
 client_pool_map: Dict[str, str] = {}
@@ -2271,23 +2222,30 @@ POWER = {
     "JOIN_ANY_POOL": os.getenv("CROWDGPT_POWER_JOIN_ANY_POOL", "0") == "1",
 }
 
+# /fl/task used to serialise 8 MB chunks of the live fp32 tensor while aggregation mutated it
+# in place with add_: a download spanning an update stitched two checkpoints into one client's
+# base, so two members of a pool trained from different mosaics and their deltas were unrelated.
+SNAPSHOTS = WeightSnapshots(CHECKPOINT_DIR / "snapshots", model=MODEL, lock=shard_lock, ring_max=SNAPSHOT_RING_MAX,
+                            free_disk=lambda: _free_disk_bytes(), drop_cache=_drop_page_cache, trim_heap=_trim_heap)
+STREAMS = WeightStreams(SNAPSHOTS, model=MODEL, model_size=MODEL_SIZE, engram_size=ENG_PARAMS, weights_lock=weights_lock, drop_cache=_drop_page_cache)
+
 ACTIVATOR = PoolActivator(
     client_hardware, round_state=round_state, tasks=db["tasks"], dataset=DATASET, chunks=CHUNKS, compat=COMPAT, sizer=SIZER,
     store=POOL_STORE, publog=PUB, model=MODEL, cross_check=CROSS_CHECK,
-    keep_snapshot=(lambda step: _weight_snapshot_for("bf16", target_step=step)) if SNAPSHOT_RING_MAX > 1 else None)
+    keep_snapshot=SNAPSHOTS.for_step if SNAPSHOT_RING_MAX > 1 else None)
 MATCHMAKER = Matchmaker(POOLS, LIVE_CLIENTS, waiting=WAITING, rescue=RESCUE, compat=COMPAT, store=POOL_STORE,
                         activate=ACTIVATOR.activate, tasks=db["tasks"], matchmaking=MATCHMAKING, power=POWER)
 
 MERGER = DeltaMerger(DELTA_TEMP_DIR, model_size=MODEL_SIZE, engram_dim=ENG_DIM, engram_buckets=ENG_NUM_BUCKETS, drop_cache=_drop_page_cache)
 GATE = CrossCheckGate(
-    GeometricCheck(tasks=db["tasks"], hardware=client_hardware, stream_steps=_STREAM_STEP, limits=HARDEN, cross_check=CROSS_CHECK,
+    GeometricCheck(tasks=db["tasks"], hardware=client_hardware, stream_steps=STREAMS.steps, limits=HARDEN, cross_check=CROSS_CHECK,
                    max_norm_ratio=N2_MAX_NORM_RATIO, min_cos=N2_MIN_COS),
     publog=PUB, fallback=CROWDGPT_GATE_FALLBACK)
 CROSS_CHECKS = PoolCrossCheck(GATE, flags=ByzantineFlags(USERS, publog=PUB, ban_threshold=CROSS_CHECK["BAN_THRESHOLD"]), users=USERS,
                               model_size=MODEL_SIZE, mem_guard=_mem_guard)
 VERDICTS = PoolVerdicts(ORCH, publog=PUB, round_state=round_state, model=MODEL)
 AGG_QUEUE = AggregationQueue(POOLS, scheduling=ORCH.scheduling if ORCH is not None else None, model=MODEL,
-                             apply=lambda batch: apply_round_aggregation(batch), wait_idle=_wait_no_serving, max_batch=ONLINE_AGG_MAX_BATCH)
+                             apply=lambda batch: apply_round_aggregation(batch), wait_idle=STREAMS.wait_idle, max_batch=ONLINE_AGG_MAX_BATCH)
 COMPLETION = PoolCompletion(POOLS, cross_checks=CROSS_CHECKS, verdicts=VERDICTS, merger=MERGER, queue=AGG_QUEUE, store=POOL_STORE,
                             times=POOL_TIMES, publog=PUB, online=CROWDGPT_AGG_MODE == "online", model_size=MODEL_SIZE,
                             cross_check=CROSS_CHECK, power=POWER)
@@ -2304,7 +2262,7 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
     hf = _build_hf_weights_metadata("bf16", target_step=_base_step)
     if hf is not None and hf.get("step") is not None:
         _reported_step = int(hf["step"])
-    elif _base_step is not None and int(_base_step) in _WEIGHT_SNAPSHOTS:
+    elif _base_step is not None and SNAPSHOTS.holds(_base_step):
         _reported_step = int(_base_step)
     else:
         _reported_step = int(MODEL.step)
@@ -2372,297 +2330,6 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
     metadata["weights"] = hf or {"source": "coordinator", "reason": "hf_unavailable_or_step_mismatch"}
     return metadata
 
-def _snapshot_unlink(snap: Optional[dict]) -> None:
-    """Mark a disk-backed snapshot evicted and unlink its files once no streams hold it."""
-    if not snap:
-        return
-    snap["evicted"] = True
-    if int(snap.get("refs", 0) or 0) > 0:
-        return
-    for key in ("model_path", "engram_path"):
-        p = snap.get(key)
-        if p:
-            try:
-                os.unlink(p)
-            except FileNotFoundError:
-                pass
-            except Exception:
-                pass
-            snap[key] = None
-
-
-def _snapshot_acquire(snap: Optional[dict]) -> bool:
-    """Pin a disk-backed snapshot for the duration of a streaming response."""
-    if not snap or not snap.get("model_path"):
-        return False
-    with shard_lock:
-        if snap.get("evicted") or not snap.get("model_path"):
-            return False
-        snap["refs"] = int(snap.get("refs", 0) or 0) + 1
-        return True
-
-
-def _snapshot_release(snap: Optional[dict]) -> None:
-    if not snap:
-        return
-    with shard_lock:
-        snap["refs"] = max(0, int(snap.get("refs", 0) or 0) - 1)
-        if snap["refs"] == 0 and snap.get("evicted"):
-            _snapshot_unlink(snap)
-
-
-def _write_bf16_tensor_to_file(path: Path, tensor: torch.Tensor, chunk_elems: int = 4_000_000) -> None:
-    tmp = Path(str(path) + ".tmp")
-    flat = tensor.detach().reshape(-1)
-    n = int(flat.numel())
-    fdatasync = getattr(os, "fdatasync", None) or getattr(os, "fsync", None)
-    fadvise = getattr(os, "posix_fadvise", None)
-    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
-    dirty = 0
-    try:
-        with open(tmp, "wb") as f:
-            fd = f.fileno()
-            for i in range(0, n, chunk_elems):
-                c = flat[i:i + chunk_elems].to(dtype=torch.bfloat16).contiguous()
-                raw = c.view(torch.uint16).numpy().tobytes()
-                f.write(raw)
-                dirty += len(raw)
-                del c, raw
-                if dirty >= 128 * 1024 * 1024:
-                    f.flush()
-                    if fdatasync is not None:
-                        try: fdatasync(fd)
-                        except Exception: pass
-                    if fadvise is not None and dontneed is not None:
-                        try: fadvise(fd, 0, f.tell(), dontneed)
-                        except Exception: pass
-                    dirty = 0
-            f.flush()
-            if fdatasync is not None:
-                try: fdatasync(fd)
-                except Exception: pass
-            _drop_page_cache(fd)
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            tmp.unlink(missing_ok=True)
-        except Exception:
-            pass
-        raise
-
-
-def _write_disk_snapshot(step: int, model_t: torch.Tensor, engram_t: Optional[torch.Tensor]) -> Optional[dict]:
-    """Stream immutable bf16 weights to disk (~24 MB transient RAM, 0 GB pinned RAM per stream)."""
-    need_bytes = int(model_t.numel()) * 2 + (int(engram_t.numel()) * 2 if engram_t is not None else 0)
-    min_free = max(need_bytes * 2, 4 * 1024**3)
-    if _free_disk_bytes() < min_free:
-        log.warning(f"⚠️ Low disk for bf16 weight snapshot ({_free_disk_bytes() / 1024**3:.1f} GB free)")
-        return None
-    SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
-    nonce = secrets.token_hex(6)
-    mp = SNAPSHOT_DIR / f"snap_s{step}_{nonce}_model.bf16"
-    ep = (SNAPSHOT_DIR / f"snap_s{step}_{nonce}_engram.bf16") if engram_t is not None else None
-    try:
-        _write_bf16_tensor_to_file(mp, model_t)
-        if ep is not None:
-            _write_bf16_tensor_to_file(ep, engram_t)
-    except Exception as e:
-        for p in (mp, ep):
-            if p is not None:
-                try: p.unlink(missing_ok=True)
-                except Exception: pass
-        log.warning(f"⚠️ Disk bf16 weight snapshot failed: {e}")
-        return None
-    return {"model": None, "engram": None, "model_path": str(mp),
-            "engram_path": str(ep) if ep is not None else None,
-            "step": step, "refs": 0, "evicted": False}
-
-
-def _restore_tensor_from_bf16_file(path: str, target: torch.Tensor, chunk_elems: int = 4_000_000) -> bool:
-    """Restore a resident fp32 weight tensor from a disk bf16 snapshot in bounded 16 MB chunks."""
-    flat = target.view(-1)
-    n = int(flat.numel())
-    with open(path, "rb") as f:
-        off = 0
-        while off < n:
-            take = min(chunk_elems, n - off)
-            raw = f.read(take * 2)
-            if len(raw) < take * 2:
-                return False
-            c = torch.frombuffer(bytearray(raw), dtype=torch.uint16).view(torch.bfloat16).to(dtype=flat.dtype)
-            flat[off:off + take].copy_(c)
-            del c, raw
-            off += take
-        _drop_page_cache(f.fileno())
-    return True
-
-
-def _publish_weight_snapshot() -> bool:
-    """Freeze the live weights into an immutable bf16 snapshot (disk-backed in production so
-    in-flight /fl/task downloads never pin 2.0 GB tensors in RAM across online aggregations)."""
-    global _WEIGHT_SNAPSHOT
-    if MODEL.weights is None: return False
-    step = int(MODEL.step)
-    _unlink_fn = globals().get("_snapshot_unlink")
-    _disk_fn = globals().get("_write_disk_snapshot")
-    use_disk = callable(_disk_fn) and hasattr(MODEL.weights, "numel")
-    # On reset/rollback, discard snapshots from invalidated future or same steps.
-    for old_step in [s for s in list(_WEIGHT_SNAPSHOTS.keys()) if s >= step]:
-        old = _WEIGHT_SNAPSHOTS.pop(old_step, None)
-        if callable(_unlink_fn): _unlink_fn(old)
-    if SNAPSHOT_RING_MAX <= 1 and (_WEIGHT_SNAPSHOT.get("model") is not None or _WEIGHT_SNAPSHOT.get("engram") is not None
-                                   or _WEIGHT_SNAPSHOT.get("model_path") is not None or _WEIGHT_SNAPSHOTS):
-        prev = _WEIGHT_SNAPSHOT
-        _WEIGHT_SNAPSHOT = {"model": None, "engram": None, "model_path": None, "engram_path": None, "step": None, "refs": 0, "evicted": False}
-        if callable(_unlink_fn):
-            _unlink_fn(prev)
-            for old in list(_WEIGHT_SNAPSHOTS.values()):
-                _unlink_fn(old)
-        _WEIGHT_SNAPSHOTS.clear()
-        gc.collect()
-        if callable(globals().get("_trim_heap")): _trim_heap()
-    if use_disk:
-        snap = _disk_fn(step, MODEL.weights, MODEL.engram_weights)
-        if snap is None:
-            return False
-    else:
-        need = 1.9 if MODEL.engram_weights is not None else 1.3
-        try:
-            # Evict oldest buffered snapshots if RAM is tight before allocating a new one.
-            while _WEIGHT_SNAPSHOTS and _avail_mem_gb() < need + 0.4:
-                oldest = min(_WEIGHT_SNAPSHOTS.keys())
-                old = _WEIGHT_SNAPSHOTS.pop(oldest, None)
-                if callable(_unlink_fn): _unlink_fn(old)
-                gc.collect()
-                if callable(globals().get("_trim_heap")): _trim_heap()
-            if _avail_mem_gb() < need + 0.4:
-                log.warning(f"⚠️ Not enough RAM for a bf16 weight snapshot ({_avail_mem_gb():.1f} GB free)")
-                return False
-            model = MODEL.weights.to(dtype=torch.bfloat16)
-            engram = MODEL.engram_weights.to(dtype=torch.bfloat16) if MODEL.engram_weights is not None else None
-        except Exception as e:
-            log.warning(f"⚠️ bf16 weight snapshot failed: {e}")
-            return False
-        snap = {"model": model, "engram": engram, "model_path": None, "engram_path": None, "step": step, "refs": 0, "evicted": False}
-    _WEIGHT_SNAPSHOT = snap
-    _WEIGHT_SNAPSHOTS[step] = snap
-    while len(_WEIGHT_SNAPSHOTS) > SNAPSHOT_RING_MAX:
-        oldest = min(_WEIGHT_SNAPSHOTS.keys())
-        if oldest == step:
-            break
-        old = _WEIGHT_SNAPSHOTS.pop(oldest, None)
-        if callable(_unlink_fn): _unlink_fn(old)
-    return True
-
-def _release_weight_snapshot() -> None:
-    """Drop stale snapshots (and unlink disk snapshot files once active downloads finish)."""
-    global _WEIGHT_SNAPSHOT
-    had_any = (_WEIGHT_SNAPSHOT.get("model") is not None or _WEIGHT_SNAPSHOT.get("engram") is not None
-               or _WEIGHT_SNAPSHOT.get("model_path") is not None
-               or (SNAPSHOT_RING_MAX <= 1 and bool(_WEIGHT_SNAPSHOTS)))
-    if not had_any: return
-    prev = _WEIGHT_SNAPSHOT
-    _WEIGHT_SNAPSHOT = {"model": None, "engram": None, "model_path": None, "engram_path": None, "step": None, "refs": 0, "evicted": False}
-    _unlink_fn = globals().get("_snapshot_unlink")
-    if SNAPSHOT_RING_MAX <= 1:
-        if callable(_unlink_fn):
-            _unlink_fn(prev)
-            for old in list(_WEIGHT_SNAPSHOTS.values()):
-                _unlink_fn(old)
-        _WEIGHT_SNAPSHOTS.clear()
-    gc.collect()
-    if callable(globals().get("_trim_heap")): _trim_heap()
-
-def _weight_snapshot_for(fmt: str, target_step: Optional[int] = None):
-    """Return a checkpoint that cannot change under the reader, or None to use the live path.
-    When `target_step` is given (e.g. pool['base_step']), prefer that pinned snapshot from the
-    ring buffer so all members of a duo train from the exact same base weights."""
-    if fmt != "bf16": return None
-    def _ready(s):
-        return s is not None and (s.get("model") is not None or s.get("model_path") is not None)
-    with shard_lock:
-        if target_step is not None:
-            pinned = _WEIGHT_SNAPSHOTS.get(int(target_step))
-            if _ready(pinned):
-                return pinned
-        if not _ready(_WEIGHT_SNAPSHOT) or _WEIGHT_SNAPSHOT.get("step") != MODEL.step:
-            if not _publish_weight_snapshot(): return None
-        if target_step is not None:
-            pinned = _WEIGHT_SNAPSHOTS.get(int(target_step))
-            if _ready(pinned):
-                return pinned
-        return _WEIGHT_SNAPSHOT
-
-def _snapshot_bytes(src, start: int, count: int) -> bytes:
-    # No lock: the snapshot is never mutated, only replaced by a new tensor.
-    return src[start:start + count].view(torch.uint16).numpy().tobytes()
-
-def _read_snapshot_file_chunk(f, nbytes: int) -> bytes:
-    return f.read(nbytes)
-
-def _stream_task_weights(metadata: dict, fmt: str = "bf16", client_key: Optional[str] = None,
-                         target_step: Optional[int] = None):
-    snapshot = _weight_snapshot_for(fmt, target_step=target_step)
-    if snapshot is not None:
-        metadata["globalStep"] = int(snapshot["step"])
-        if client_key:
-            _STREAM_STEP[client_key] = snapshot["step"]
-    metadata_json = json.dumps(metadata).encode('utf-8')
-    metadata_length = struct.pack('<I', len(metadata_json))
-
-    def _encode_chunk(src, start, count, fmt):
-        # MODEL.weights is a CPU tensor, so a slice is a view: clone it under weights_lock,
-        # otherwise an online update tears the chunk being serialised.
-        with weights_lock:
-            chunk = src[start:start + count].clone()
-        try:
-            if fmt == "bf16": return chunk.to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
-            return chunk.float().numpy().astype(np.float16).tobytes()
-        finally:
-            del chunk
-
-    async def gen():
-        """Async on purpose.  A sync generator handed to StreamingResponse is driven by
-        `iterate_in_threadpool`, which pins one request-pool thread for the whole 1.3 GB —
-        so 24 concurrent downloads starve every heartbeat.  Yielding through the bulk lane
-        releases the thread between chunks instead."""
-        _SERVING["n"] += 1
-        pinned_disk = False
-        try:
-            yield metadata_length + metadata_json
-            cs = 4_000_000        # 8 MB of bf16: the per-stream buffer 100 peers hold at once
-            if snapshot is not None and snapshot.get("model_path"):
-                if _snapshot_acquire(snapshot):
-                    pinned_disk = True
-                    paths = [snapshot.get("model_path")]
-                    if snapshot.get("engram_path"):
-                        paths.append(snapshot.get("engram_path"))
-                    chunk_bytes = cs * 2
-                    for p in paths:
-                        if not p: continue
-                        with open(p, "rb") as sf:
-                            while True:
-                                buf = await _run_bulk(_read_snapshot_file_chunk, sf, chunk_bytes)
-                                if not buf:
-                                    break
-                                yield buf
-                            _drop_page_cache(sf.fileno())
-                    return
-            if snapshot is not None and snapshot.get("model") is not None:
-                for src, n in ((snapshot["model"], MODEL_SIZE), (snapshot["engram"], ENG_PARAMS)):
-                    if src is None: continue
-                    for i in range(0, n, cs):
-                        yield await _run_bulk(_snapshot_bytes, src, i, min(cs, n - i))
-                return
-            for src, n in ((MODEL.weights, MODEL_SIZE), (MODEL.engram_weights, ENG_PARAMS)):
-                if src is None: continue
-                for i in range(0, n, cs):
-                    yield await _run_bulk(_encode_chunk, src, i, min(cs, n - i), fmt)
-        finally:
-            if pinned_disk:
-                _snapshot_release(snapshot)
-            _SERVING["n"] -= 1
-    return gen()
 
 # ============ PUBLIC LOG HELPERS ============
 def _model_digest() -> str:
@@ -3115,7 +2782,7 @@ def _build_hf_weights_metadata(fmt: str, target_step: Optional[int] = None) -> O
     # Pass 2: post-restart fallback when a restored pool's base_step slightly predates the only
     # known HF commit and no local snapshot exists for target_step (streaming would serve live
     # weights anyway, so serving the closest HF revision avoids a pointless 2.0 GB stream).
-    if target_step is not None and int(target_step) not in _WEIGHT_SNAPSHOTS:
+    if target_step is not None and not SNAPSHOTS.holds(target_step):
         oldest = min(candidates, key=lambda e: abs(ref_step - int(e["step"])))
         if abs(ref_step - int(oldest["step"])) <= HF_STALE_STEPS:
             md = _hf_metadata_from_entry(oldest)
@@ -3712,20 +3379,7 @@ def _sweep_orphans():
     except Exception:
         pass
     try:
-        _snap_dir = globals().get("SNAPSHOT_DIR")
-        if _snap_dir is not None and _snap_dir.exists():
-            live_snaps = set()
-            with shard_lock:
-                for _s in [_WEIGHT_SNAPSHOT] + list(_WEIGHT_SNAPSHOTS.values()):
-                    if not _s: continue
-                    for _k in ("model_path", "engram_path"):
-                        if _s.get(_k): live_snaps.add(str(_s[_k]))
-            for f in _snap_dir.iterdir():
-                try:
-                    if f.is_file() and str(f) not in live_snaps and now - f.stat().st_mtime > 1800:
-                        f.unlink(); n += 1
-                except Exception:
-                    pass
+        n += SNAPSHOTS.sweep(now)
     except Exception:
         pass
     if n:
@@ -3768,10 +3422,7 @@ def _cleanup_tick():
         for k in list(_tt.keys()):
             if now - (_tt[k].get("createdAt", now) if isinstance(_tt[k], dict) else now) > 72 * 3600:
                 _tt.pop(k, None)
-    _ss = globals().get("_STREAM_STEP")
-    if isinstance(_ss, dict):
-        for k in list(_ss.keys()):
-            if k not in active_clients: _ss.pop(k, None)
+    STREAMS.forget_absent(active_clients)
     _dl = globals().get("_DENSE_LIARS")
     if isinstance(_dl, dict):
         for k in list(_dl.keys()):
@@ -5630,21 +5281,10 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
                     PUB.event("aggregation_reverted", step=step_before, norm_before=pre_norm, norm_after=norm, ratio=ratio)
                     log.error(f"🚨🚨 AGGREGATION SANITY FAIL: norm {pre_norm:.1f} → {norm:.1f} (ratio={ratio:.3f}). Reverting, NOT advancing step.")
                     reverted_step = step_before
-                    _pre_snap = _WEIGHT_SNAPSHOTS.get(int(step_before))
                     _restored_snap = False
-                    if CROWDGPT_AGG_MODE == "online" and _LAST_SAVED_STEP != step_before and _pre_snap is not None:
-                        if _pre_snap.get("model_path") and os.path.exists(_pre_snap["model_path"]):
-                            if _restore_tensor_from_bf16_file(_pre_snap["model_path"], MODEL.weights):
-                                if MODEL.engram_weights is not None and _pre_snap.get("engram_path") and os.path.exists(_pre_snap["engram_path"]):
-                                    _restore_tensor_from_bf16_file(_pre_snap["engram_path"], MODEL.engram_weights)
-                                _restored_snap = True
-                                log.warning(f"↩️ Restored exact pre-step weights from disk snapshot (step {step_before})")
-                        elif _pre_snap.get("model") is not None:
-                            MODEL.weights.copy_(_pre_snap["model"].to(dtype=MODEL.weights.dtype))
-                            if MODEL.engram_weights is not None and _pre_snap.get("engram") is not None:
-                                MODEL.engram_weights.copy_(_pre_snap["engram"].to(dtype=MODEL.engram_weights.dtype))
-                            _restored_snap = True
-                            log.warning(f"↩️ Restored exact pre-step weights from in-memory snapshot (step {step_before})")
+                    if CROWDGPT_AGG_MODE == "online" and _LAST_SAVED_STEP != step_before and SNAPSHOTS.restore(step_before):
+                        _restored_snap = True
+                        log.warning(f"↩️ Restored exact pre-step weights from disk snapshot (step {step_before})")
                     if not _restored_snap:
                         if load_model_weights() and load_engram_weights():
                             if _LAST_SAVED_STEP is not None and _LAST_SAVED_STEP < step_before:
@@ -5697,7 +5337,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
         # then persist state and run disk-streamed EMA outside BOTH locks (serialized by AGG_QUEUE.lock)
         # so HTTP /fl/task, pool activation, and /fl/submit/finalize never stall.
         with shard_lock:
-            _release_weight_snapshot()      # stale by construction; rebuilt on demand
+            SNAPSHOTS.release()      # stale by construction; rebuilt on demand
         save_global_state()
         _update_weight_ema(step_fraction, MODEL.step)
     finally:
@@ -6133,7 +5773,7 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
         "X-Global-Step": str(metadata.get("globalStep", MODEL.step)), "X-Pool-Id": pool["pool_id"]}
     if skip_weights:
         _TASK_FLOW["metadata_only"] += 1
-        _STREAM_STEP.pop(client_key, None)
+        STREAMS.steps.pop(client_key, None)
         return JSONResponse(metadata, headers=headers)
     if BLOCK_COORDINATOR_WEIGHT_STREAMS and HF_ENABLED:
         return Response(
@@ -6145,7 +5785,7 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
             headers={"X-Status": "wait"},
         )
     _TASK_FLOW["streams"] += 1
-    return StreamingResponse(_stream_task_weights(metadata, format, client_key, target_step=pool.get("base_step")),
+    return StreamingResponse(STREAMS.stream(metadata, format, client_key, target_step=pool.get("base_step")),
         media_type="application/octet-stream", headers=headers)
 
 
@@ -6240,7 +5880,7 @@ def admin_promote_ema(push: int = 1):
                 gc.collect(); _trim_heap()
             finally:
                 if _wl is not None: _wl.release()
-            _release_weight_snapshot()
+            SNAPSHOTS.release()
             loss_ratchet_state.update({"lastAcceptedLoss": None, "lastAcceptedStep": None}); _save_loss_state()
         save_latest_checkpoint()
     pushed = False
@@ -6506,7 +6146,7 @@ async def startup():
         raise RuntimeError(f"Saved state is at step {MODEL.step} but its checkpoint could not be loaded; "
                            "refusing to continue on random weights. Restore model_latest.bin / "
                            "engram_latest.bin or reset the run.")
-    _release_weight_snapshot()     # lazy: built by _weight_snapshot_for on the first /fl/task that needs it
+    SNAPSHOTS.release()     # lazy: built by SNAPSHOTS.for_step on the first /fl/task that needs it
     # Registered only now: an exit before state is loaded must not overwrite real files with empty state.
     atexit.register(emergency_save)
     COUNTRIES.load()
@@ -6547,8 +6187,8 @@ async def startup():
         log.info("🧹 Cleared old work_tmp files")
     except Exception: pass
     try:
-        if SNAPSHOT_DIR.exists():
-            for f in SNAPSHOT_DIR.iterdir():
+        if SNAPSHOTS.directory.exists():
+            for f in SNAPSHOTS.directory.iterdir():
                 if f.is_file(): f.unlink(missing_ok=True)
             log.info("🧹 Cleared old bf16 snapshot files")
     except Exception: pass

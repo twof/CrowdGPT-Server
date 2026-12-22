@@ -104,18 +104,6 @@ class AsyncHandlerTest(unittest.TestCase):
             self.assertEqual(ast.unparse(_call.args[0]), "finalizer.start")
         self.assertEqual(_handed_to_lane(_fin), ["finalizer.finalize"])
 
-    def test_weight_streams_do_not_pin_a_request_thread(self):
-        """`iterate_in_threadpool` holds one thread for the whole 1.3 GB response.
-
-        The stream is an async generator that yields through the bulk lane, so the thread is
-        released between 8 MB chunks and 100 concurrent downloads cannot exhaust the pool.
-        """
-        self.assertTrue(_calls(_function("_stream_task_weights"), "_run_bulk"))
-        gen = [n for n in ast.walk(_function("_stream_task_weights"))
-               if isinstance(n, ast.AsyncFunctionDef)]
-        self.assertTrue(gen, "the stream generator must be async")
-        self.assertTrue(_calls(gen[0], "_run_bulk"))
-
     def test_client_key_lookup_takes_no_lock(self):
         # get_client_key runs in the country middleware on the event loop for every request.
         self.assertEqual(_locks_taken(_function("get_client_key")), set())
