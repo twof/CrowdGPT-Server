@@ -240,6 +240,8 @@ from crowdgpt_server.uploads.intake import UploadIntake, UploadLimits
 from crowdgpt_server.uploads.lane import UploadLane
 from crowdgpt_server.uploads.sessions import UploadSessions
 from crowdgpt_server.proposals import router as proposals_router
+from crowdgpt_server.publishing.downloads import WeightDownloads
+from crowdgpt_server.publishing.repository import WEIGHT_FILES, HubRepository
 from crowdgpt_server.auth.dependencies import get_current_user
 from crowdgpt_server.auth.service import AuthLimits, ResetMail
 from crowdgpt_server.auth.store import UserStore, trust_score
@@ -447,7 +449,6 @@ ADMIN_SECRET = ""
 # wins, and the Docker and systemd deploys (CROWDGPT_ADMIN_SECRET) still get a panel.
 ADMIN_SECRET = ADMIN_SECRET or os.getenv("CROWDGPT_ADMIN_SECRET", "")
 os.environ.setdefault("CROWDGPT_TRUSTED_PROXIES", "127.0.0.1/32,::1/128")
-HF_WEIGHT_FILES = ["model_bf16.safetensors", "engram_bf16.safetensors"]
 
 # ============ AGGREGATION MODE ============
 # "round"  : one update per round, the N deltas of the round are token-averaged into it
@@ -2212,7 +2213,7 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
     _base_step = pool.get("base_step")
     if _base_step is None:
         _base_step = _task_meta.get("baseStep")
-    hf = _build_hf_weights_metadata("bf16", target_step=_base_step)
+    hf = DOWNLOADS.metadata(_base_step)
     if hf is not None and hf.get("step") is not None:
         _reported_step = int(hf["step"])
     elif _base_step is not None and SNAPSHOTS.holds(_base_step):
@@ -2460,8 +2461,6 @@ PUBLISHED = PublicationState()
 hf_upload_lock = threading.Lock()
 status_upload_lock = threading.Lock()
 
-def _hf_resolve_url(revision: str, filename: str) -> str:
-    return f"https://huggingface.co/{HF_REPO_ID}/resolve/{revision}/{filename}"
 def _extract_commit_sha(commit_info) -> Optional[str]:
     if commit_info is None: return None
     for attr in ("commit_oid", "oid", "commit_id", "sha"):
@@ -2470,69 +2469,11 @@ def _extract_commit_sha(commit_info) -> Optional[str]:
     url = getattr(commit_info, "commit_url", None)
     if url: return str(url).rstrip("/").split("/")[-1]
     return None
-def _latest_hf_revision() -> Optional[str]:
-    if not HF_ENABLED: return None
-    try:
-        r = requests.head(f"https://huggingface.co/{HF_REPO_ID}/resolve/main/training_state.json", allow_redirects=False, timeout=15)
-        sha = r.headers.get("x-repo-commit")
-        if sha and len(sha) >= 12: return sha
-        loc = r.headers.get("location", "")
-        for part in loc.split("/"):
-            if len(part) == 40 and all(c in "0123456789abcdef" for c in part): return part
-    except Exception as e: log.warning(f"Could not determine latest HF revision: {e}")
-    return None
-def _get_hf_config_step(revision: Optional[str]) -> Optional[int]:
-    if not revision: return None
-    try:
-        r = requests.get(_hf_resolve_url(revision, "training_state.json"), timeout=20, allow_redirects=True)
-        if r.ok:
-            j = r.json(); gs = j.get("globalStep")
-            if gs is not None: return int(gs)
-    except Exception as e: log.warning(f"Could not read HF training_state.json: {e}")
-    return None
-def _refresh_hf_file_info(revision: Optional[str]) -> Dict[str, Dict]:
-    info = {}
-    if not revision: return info
-    remote_sha = {}
-    try:
-        r = requests.get(f"https://huggingface.co/api/models/{HF_REPO_ID}/tree/{revision}",
-                         params={"recursive": "true"}, timeout=30)
-        if r.ok:
-            for entry in r.json():
-                if entry.get("path") in HF_WEIGHT_FILES:
-                    oid = (entry.get("lfs") or {}).get("oid") or entry.get("oid")
-                    if oid and len(oid) == 64: remote_sha[entry["path"]] = oid.lower()
-    except Exception as e:
-        log.warning(f"Could not read HF LFS hashes: {e}")
-    for fn in HF_WEIGHT_FILES:
-        try:
-            r = requests.head(_hf_resolve_url(revision, fn), timeout=30, allow_redirects=True)
-            if r.ok:
-                size = int(r.headers.get("content-length", 0) or 0)
-                if size > 0:
-                    info[fn] = {"size": size, "etag": r.headers.get("etag"),
-                                "sha256": remote_sha.get(fn)}
-        except Exception as e: log.warning(f"Could not HEAD HF file {fn}: {e}")
-    return info
-HF_REVISION_RING_MAX = 8
-
-
-def _set_hf_revision(revision: Optional[str], step: int) -> bool:
-    if not revision: return False
-    info = _refresh_hf_file_info(revision)
-    if len(info) < len(HF_WEIGHT_FILES):
-        log.warning("HF file info incomplete; HF direct downloads disabled"); return False
-    entry = {"revision": revision, "step": int(step), "files": dict(info)}
-    with PUBLISHED.lock:
-        PUBLISHED.files = info
-        PUBLISHED.recent[:] = [entry] + [r for r in PUBLISHED.recent if r.get("revision") != revision][:HF_REVISION_RING_MAX - 1]
-    PUBLISHED.revision = revision; PUBLISHED.step = int(step)
-    log.info(f"🤗 HF direct weights enabled: revision={revision[:12]} step={PUBLISHED.step} (ring={len(PUBLISHED.recent)})")
-    return True
-
 # Allow serving HF weights across multi-step online intervals (default 128 gives ample margin
 # above 40-step HF uploads so clients never fall back to 2 GB coordinator streams during upload).
 HF_STALE_STEPS = max(0, _env_int("CROWDGPT_HF_STALE_STEPS", 128))
+HUB_REPO = HubRepository(HF_REPO_ID, enabled=HF_ENABLED)
+DOWNLOADS = WeightDownloads(HUB_REPO, published=PUBLISHED, model=MODEL, snapshots=SNAPSHOTS, max_lag=HF_STALE_STEPS)
 # Routine HF uploads push only bf16 (2 GB, 3x faster & smaller); fp32 (4 GB) archives every 24h
 # by default (0 = every upload, <0 = never).
 HF_FP32_UPLOAD_HOURS = _env_float("CROWDGPT_HF_FP32_UPLOAD_HOURS", 24.0)
@@ -2566,52 +2507,6 @@ def _should_periodic_hf_upload(now_ts: Optional[float] = None) -> bool:
         return True
     return False
 
-
-def _hf_metadata_from_entry(entry: dict) -> Optional[dict]:
-    rev = entry.get("revision")
-    info = entry.get("files") or {}
-    if not rev:
-        return None
-    files = {}
-    for role, fn in (("model", "model_bf16.safetensors"), ("engram", "engram_bf16.safetensors")):
-        fi = info.get(fn)
-        if not fi or not fi.get("size"):
-            return None
-        files[role] = {"path": fn, "url": _hf_resolve_url(rev, fn),
-                       "size": int(fi["size"]), "dtype": "bf16", "layout": "flat",
-                       "tensorKey": "weights", "sha256": fi.get("sha256")}
-    return {"source": "huggingface", "repo": HF_REPO_ID, "revision": rev,
-            "step": int(entry["step"]), "format": "bf16", "files": files}
-
-
-def _build_hf_weights_metadata(fmt: str, target_step: Optional[int] = None) -> Optional[dict]:
-    if fmt != "bf16" or not HF_ENABLED: return None
-    ref_step = int(MODEL.step if target_step is None else target_step)
-    with PUBLISHED.lock:
-        candidates = list(PUBLISHED.recent)
-        if not candidates and PUBLISHED.revision:
-            candidates = [{"revision": PUBLISHED.revision, "step": int(PUBLISHED.step), "files": dict(PUBLISHED.files)}]
-    if not candidates:
-        return None
-    # Pass 1: newest cached immutable HF commit at or before ref_step within HF_STALE_STEPS.
-    # Fixes the lag < 0 miss where a new HF commit landing invalidated all pools opened right
-    # before it and forced Peer 2 to stream 2.0 GB straight from the coordinator.
-    for entry in candidates:
-        lag = ref_step - int(entry["step"])
-        if 0 <= lag <= HF_STALE_STEPS:
-            md = _hf_metadata_from_entry(entry)
-            if md is not None:
-                return md
-    # Pass 2: post-restart fallback when a restored pool's base_step slightly predates the only
-    # known HF commit and no local snapshot exists for target_step (streaming would serve live
-    # weights anyway, so serving the closest HF revision avoids a pointless 2.0 GB stream).
-    if target_step is not None and not SNAPSHOTS.holds(target_step):
-        oldest = min(candidates, key=lambda e: abs(ref_step - int(e["step"])))
-        if abs(ref_step - int(oldest["step"])) <= HF_STALE_STEPS:
-            md = _hf_metadata_from_entry(oldest)
-            if md is not None:
-                return md
-    return None
 
 _ST_DTYPES = {"bf16": ("BF16", 2), "fp32": ("F32", 4), "fp16": ("F16", 2)}
 
@@ -2784,8 +2679,8 @@ def upload_to_huggingface(retries: int = 3) -> bool:
                 if _nutrition.exists(): shutil.copy2(_nutrition, temp_dir / "nutrition.json")
                 commit = api.upload_folder(folder_path=str(temp_dir), repo_id=HF_REPO_ID, repo_type="model",
                     commit_message=f"Update step {step_snap} round {round_snap}")
-                rev = _extract_commit_sha(commit) or _latest_hf_revision()
-                if rev and _set_hf_revision(rev, step_snap):
+                rev = _extract_commit_sha(commit) or HUB_REPO.latest_revision()
+                if rev and DOWNLOADS.announce(rev, step_snap):
                     PUBLISHED.last_upload = time.time()
                     if _save_fp32: _HF_UPLOAD_TIMESTAMPS["fp32"] = PUBLISHED.last_upload
                     if _want_ema: _HF_UPLOAD_TIMESTAMPS["ema"] = PUBLISHED.last_upload
@@ -2805,16 +2700,16 @@ def sync_huggingface_state():
     try:
         api = HfApi(token=HF_TOKEN)
         files = set(api.list_repo_files(HF_REPO_ID, repo_type="model"))
-        required = HF_WEIGHT_FILES + ["training_state.json"]
+        required = WEIGHT_FILES + ["training_state.json"]
         missing = [f for f in required if f not in files]
         if missing:
             log.warning(f"⚠️ Missing HF files: {missing}"); upload_to_huggingface(); return
-        rev = _latest_hf_revision()
+        rev = HUB_REPO.latest_revision()
         if not rev: return
-        cfg_step = _get_hf_config_step(rev)
+        cfg_step = HUB_REPO.step_at(rev)
         if cfg_step is None: return
         if cfg_step == MODEL.step:
-            if _set_hf_revision(rev, MODEL.step) and PUBLISHED.last_upload == 0:
+            if DOWNLOADS.announce(rev, MODEL.step) and PUBLISHED.last_upload == 0:
                 PUBLISHED.last_upload = time.time()
         elif cfg_step < MODEL.step and LATEST_CHECKPOINT_FILE.exists(): upload_to_huggingface()
     except Exception as e: log.error(f"❌ HF sync failed: {e}")
@@ -2850,7 +2745,7 @@ def update_and_save_status(push_hf: bool = True):
         "updatedAt": datetime.now(timezone.utc).isoformat(),
         "currentRound": round_state["current_round"],
         "hfRevision": PUBLISHED.revision, "hfRevisionStep": PUBLISHED.step,
-        "hfDirectDownloads": bool(_build_hf_weights_metadata("bf16")),
+        "hfDirectDownloads": bool(DOWNLOADS.metadata()),
         "crossCheck": {"enabled": CROSS_CHECK["ENABLED"], "cohortSize": CROSS_CHECK["COHORT_SIZE"],
             "maxOverflow": CROSS_CHECK["MAX_OVERFLOW"], "threshold": CROSS_CHECK["DISTANCE_THRESHOLD_RATIO"],
             "targetBatchSize": CROSS_CHECK["TARGET_BATCH_SIZE"], "targetLocalSteps": CROSS_CHECK["TARGET_LOCAL_STEPS"],
@@ -4122,7 +4017,7 @@ app.state.server_info = ServerInfo(version=SERVER_VERSION, started_at=time.time(
 app.state.model_spec = ModelSpec(version=MODEL_VERSION, config=MODEL_CONFIG, size=MODEL_SIZE,
                                  engram_size=ENG_PARAMS, engram_dim=ENG_DIM)
 app.state.hub = Hub(repo_id=HF_REPO_ID, enabled=HF_ENABLED, upload_interval_hours=HF_UPLOAD_INTERVAL_HOURS,
-                    direct_downloads=lambda: bool(_build_hf_weights_metadata("bf16")))
+                    direct_downloads=lambda: bool(DOWNLOADS.metadata()))
 app.state.weight_norm = WEIGHT_NORM
 app.state.pool_lag = POOL_LAG
 app.state.pool_times = POOL_TIMES
@@ -4291,7 +4186,7 @@ def get_round_status(request: Request):
         "next_round_ready": not in_cooldown and round_state["last_aggregation_time"] > 0,
         "is_aggregating": round_state.get("is_aggregating", False),
         "force_end_at": round_state.get("force_end_at"),
-        "hfDirectDownloads": bool(_build_hf_weights_metadata("bf16")),
+        "hfDirectDownloads": bool(DOWNLOADS.metadata()),
         "requiredDeltaCodec": CLIENT_CODEC, "sparseFrac": CLIENT_SPARSE_FRAC,
         "engramCodec": CLIENT_ENGRAM_CODEC, "engramCodecPolicy": ENGRAM_CODEC_POLICY,
         "outerMomentum": MOMENTUM.beta(), "wteOuterMomentum": MOMENTUM.wte_beta(),

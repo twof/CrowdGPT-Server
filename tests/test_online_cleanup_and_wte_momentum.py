@@ -16,7 +16,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Dict, List, Optional
+from typing import Dict, Optional
 
 import numpy as np
 
@@ -213,61 +213,7 @@ class SafetensorsExportTest(unittest.TestCase):
         self.assertTrue(torch.allclose(vals, torch.full((24,), 2.4), atol=0.02))
 
 
-class HfOutboundRingBufferTests(unittest.TestCase):
-    def _make_hf_ns(self, stale_steps=128):
-        log = logging.getLogger("test_hf_ring")
-        log.addHandler(logging.NullHandler())
-        ns = {
-            "Optional": Optional, "List": List, "log": log,
-            "HF_ENABLED": True,
-            "HF_REPO_ID": "Vxtzq/Crowd-v1.6",
-            "HF_WEIGHT_FILES": ["model_bf16.safetensors", "engram_bf16.safetensors"],
-            "HF_STALE_STEPS": stale_steps,
-            "HF_REVISION_RING_MAX": 4,
-            "PUBLISHED": PublicationState(step=0),
-            "SNAPSHOTS": SimpleNamespace(holds=lambda step: False),
-            "MODEL": ModelState(step=2670),
-            "_hf_resolve_url": lambda rev, fn: f"https://hf.co/{rev}/{fn}",
-            "_refresh_hf_file_info": lambda rev: {
-                "model_bf16.safetensors": {"size": 1315574872, "sha256": f"m_{rev}"},
-                "engram_bf16.safetensors": {"size": 700001368, "sha256": f"e_{rev}"},
-            },
-        }
-        return _load_server_funcs(
-            ("_set_hf_revision", "_hf_metadata_from_entry", "_build_hf_weights_metadata"),
-            ns,
-        )
-
-    def test_inflight_pool_resolves_prior_hf_revision_instead_of_lag_negative_miss(self):
-        ns = self._make_hf_ns(stale_steps=128)
-        self.assertTrue(ns["_set_hf_revision"]("rev2626", 2626))
-        self.assertTrue(ns["_set_hf_revision"]("rev2666", 2666))
-        self.assertEqual(len(ns["PUBLISHED"].recent), 2)
-
-        # New pool at step 2670 gets latest HF commit rev2666 (lag = 4)
-        md_new = ns["_build_hf_weights_metadata"]("bf16", target_step=2670)
-        self.assertIsNotNone(md_new)
-        self.assertEqual(md_new["revision"], "rev2666")
-        self.assertEqual(md_new["step"], 2666)
-
-        # In-flight pool opened at step 2650 BEFORE rev2666 landed used to fail lag=-16 < 0
-        # and stream 2.0 GB directly from coordinator; now it resolves cleanly to rev2626!
-        md_old_pool = ns["_build_hf_weights_metadata"]("bf16", target_step=2650)
-        self.assertIsNotNone(md_old_pool)
-        self.assertEqual(md_old_pool["revision"], "rev2626")
-        self.assertEqual(md_old_pool["step"], 2626)
-
-    def test_post_restart_fallback_avoids_coordinator_stream_when_no_local_snapshot(self):
-        ns = self._make_hf_ns(stale_steps=128)
-        ns["MODEL"].step = 2710
-        self.assertTrue(ns["_set_hf_revision"]("rev2710", 2710))
-        # Restored pool has base_step=2705 (no local disk snapshot exists after restart)
-        md = ns["_build_hf_weights_metadata"]("bf16", target_step=2705)
-        self.assertIsNotNone(md)
-        self.assertEqual(md["revision"], "rev2710")
-        # If target_step is way too stale (> HF_STALE_STEPS), still returns None
-        self.assertIsNone(ns["_build_hf_weights_metadata"]("bf16", target_step=2500))
-
+class HfDefaultsTests(unittest.TestCase):
     def test_server_defaults_prevent_outbound_bleed(self):
         self.assertIn('_env_int("CROWDGPT_HF_STALE_STEPS", 128)', SOURCE)
         self.assertIn('_env_float("CROWDGPT_HF_FP32_UPLOAD_HOURS", 24.0)', SOURCE)

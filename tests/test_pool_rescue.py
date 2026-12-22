@@ -621,7 +621,7 @@ class PoolDeadlineTests(unittest.TestCase):
     def test_payload_carries_deadline(self):
         ns = _ns(db={"tasks": {}}, SNAPSHOTS=SimpleNamespace(holds=lambda step: False),
                  round_state={"current_round": 7, "round_duration_hours": 3},
-                 _build_hf_weights_metadata=lambda fmt, target_step=None: None,
+                 DOWNLOADS=SimpleNamespace(metadata=lambda target_step=None: None),
                  MODEL_SIZE=1, ENG_PARAMS=1, MODEL_CONFIG={"maxSeqLen": 2048},
                  DATASET_CONFIG={"repoId": "r", "subChunkMB": 1, "tokensPerSample": 2049,
                                  "tokenBytes": 4},
