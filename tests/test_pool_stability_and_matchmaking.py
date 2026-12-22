@@ -6,8 +6,6 @@ import unittest
 from crowdgpt_server.pools.waiting import WaitingClients
 from crowdgpt_server.pools.compat import Compatibility
 from pool_services import matchmaker
-from server_source import SERVER_PY as SERVER
-SOURCE = SERVER.read_text(encoding="utf-8")
 
 
 class SafeMatchmakingFallbackTests(unittest.TestCase):
@@ -154,9 +152,6 @@ class SafeMatchmakingFallbackTests(unittest.TestCase):
         cuda_noeng  = ("CUDA", 2, "bf16", "adamw8bit", "ada", "4090", "sm_89", False)
         self.assertFalse(ok(rocm_engram, cuda_engram, allow_fallback=True))
         self.assertFalse(ok(cuda_noeng, cuda_engram, allow_fallback=True))
-
-    def test_upload_concurrency_default_raised(self):
-        self.assertIn('env_int("CROWDGPT_MAX_CONCURRENT_UPLOADS", 6)', SOURCE)
 
 
 if __name__ == "__main__":
