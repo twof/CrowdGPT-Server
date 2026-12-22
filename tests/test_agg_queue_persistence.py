@@ -230,7 +230,7 @@ def test_boot_that_cannot_restore_the_round_still_applies_the_waiting_pools(boot
     ns = {"os": os, "time": time, "threading": threading, "log": logging.getLogger("test_agg_queue"), "ORCH": after.orch,
           "DELTA_TEMP_DIR": after.deltas, "AGG_QUEUE": after.agg, "MODEL": after.agg.model,
           "CROWDGPT_AGG_MODE": "online",
-          "_restore_orchestrator_state": lambda: False}
+          "ROUNDS": mock.Mock(restore=lambda: False, last_number=lambda: 7)}
     for name in {n.id for n in ast.walk(startup) if isinstance(n, ast.Name)}:
         if name not in ns and name != clear.name and not hasattr(builtins, name):
             ns[name] = mock.MagicMock(name=name)

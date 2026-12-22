@@ -23,7 +23,10 @@ from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.dataset.chunks import ChunkSchedule, find_local_chunks
 from crowdgpt_server.dataset.state import DatasetState
 from crowdgpt_server.pools.compat import Compatibility, norm_opt
+from crowdgpt_server.geo.dependencies import LiveClients
+from crowdgpt_server.pools.state import PoolState
 from crowdgpt_server.pools.store import PoolStore
+from crowdgpt_server.rounds.store import RoundStore
 from pool_services import activator, lifecycle, rescue_seats
 from server_source import SERVER_PY as SERVER
 SOURCE = SERVER.read_text(encoding="utf-8")
@@ -486,33 +489,21 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
                 })
 
                 # Simulate fresh server process after restart: client_hardware is EMPTY
-                restore_ns = {
-                    "os": os, "time": time, "log": log, "Optional": Optional,
-                    "ORCH": orch_stub, "MODEL_VERSION": "v1.7",
-                    "MODEL": ModelState(step=10), "LEGACY_CLIENT_LR": 1e-4,
-                    "CROSS_CHECK": {
-                        "TARGET_LOCAL_STEPS": 500, "TARGET_BATCH_SIZE": 2,
-                        "TARGET_ACCUM_STEPS": 8, "TARGET_AUTOCAST": "bf16",
-                        "TARGET_OPTIMIZER": "adamw8bit",
-                    },
-                    "pool_lock": threading.RLock(), "shard_lock": threading.RLock(),
-                    "pools": {}, "client_pool_map": {}, "ready_pools": [],
-                    "active_clients": {}, "client_hardware": {}, "TICKETS": mock.Mock(by_client={}),
-                    "db": {"tasks": {}}, "round_state": {},
-                }
-                _load(("_restore_orchestrator_state",), restore_ns)
-                restore_ns["COMPAT"] = Compatibility(restore_ns["client_hardware"], bf16="arch", model_version="v1.7")
-                self.assertTrue(restore_ns["_restore_orchestrator_state"]())
+                hardware, pools, tasks = {}, PoolState(), {}
+                RoundStore(orch_stub, live=LiveClients(active={}, hardware=hardware, round_state={}, config={}), model=ModelState(step=10), pools=pools, tasks=tasks,
+                           tickets=mock.Mock(by_client={}), cross_check={"TARGET_LOCAL_STEPS": 500, "TARGET_BATCH_SIZE": 2, "TARGET_ACCUM_STEPS": 8,
+                                                                         "TARGET_AUTOCAST": "bf16", "TARGET_OPTIMIZER": "adamw8bit"}, lock=threading.RLock()).restore()
+                compat = Compatibility(hardware, bf16="arch", model_version="v1.7")
 
-                p = restore_ns["pools"]["p_fla"]
+                p = pools.by_id["p_fla"]
                 self.assertEqual(p["target_deltanet_kernel"], "fla")
-                self.assertEqual(restore_ns["db"]["tasks"]["round_7_p_fla"]["targetDeltaNetKernel"], "fla")
+                self.assertEqual(tasks["round_7_p_fla"]["targetDeltaNetKernel"], "fla")
 
                 # Even for a restored forming pool before member 1 re-polls, hardware_sig[9] keeps 'fla'
                 forming_pool = {"clients": ["user:a", "user:b"], "hardware_sig": sig10}
-                restore_ns["client_hardware"]["user:b"] = {"deltanet_kernel": "fla"}
-                self.assertEqual(restore_ns["COMPAT"].target_deltanet_kernel(forming_pool, "bf16"), "fla")
-                self.assertEqual(restore_ns["COMPAT"].target_deltanet_kernel(forming_pool, "fp32"), "torch")
+                hardware["user:b"] = {"deltanet_kernel": "fla"}
+                self.assertEqual(compat.target_deltanet_kernel(forming_pool, "bf16"), "fla")
+                self.assertEqual(compat.target_deltanet_kernel(forming_pool, "fp32"), "torch")
             finally:
                 store.close()
 
