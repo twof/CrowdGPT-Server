@@ -17,7 +17,7 @@ from crowdgpt_server.public_log import PublicLog
 
 @dataclass(frozen=True)
 class Settings:
-    """The server's settings, as the dicts server.py fills from the environment."""
+    """The server's settings, as the dicts the config package fills from the environment."""
     cross_check: Dict[str, Any]
     matchmaking: Dict[str, Any]
 

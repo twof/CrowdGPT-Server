@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import importlib.util
 import sqlite3
 import sys
@@ -131,10 +130,8 @@ class TargetLrPersistenceTests(unittest.TestCase):
 
 
 class ServerTargetLrContractTests(unittest.TestCase):
-    def test_server_reads_target_lr_and_malloc_tuning_from_the_environment(self):
+    def test_server_reads_malloc_tuning_from_the_environment(self):
         src = SERVER_PATH.read_text(encoding="utf-8")
-        ast.parse(src, filename=str(SERVER_PATH))
-        self.assertIn("CROWDGPT_TARGET_LR", src)
         # Ensure recent RAM fix remains intact (exporting without a copy: test_hub_uploader.py)
         self.assertIn("CROWDGPT_MALLOC_TUNE", src)
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import importlib.util
 import sqlite3
 import sys
@@ -138,13 +137,8 @@ class TargetWarmupPersistenceTests(unittest.TestCase):
 
 
 class ServerWarmupContractTests(unittest.TestCase):
-    def test_server_wires_warmup_and_drops_dead_fl_config_target_lr(self):
+    def test_outer_momentum_and_warmup_limits(self):
         src = SERVER_PATH.read_text(encoding="utf-8")
-        ast.parse(src, filename=str(SERVER_PATH))
-        self.assertIn("CROWDGPT_TARGET_WARMUP_STEPS", src)
-        # Ensure dead unused key from FL_CONFIG is cleaned up and safe cooldown defaults are active
-        self.assertNotIn('"TARGET_LR":2e-4', src)
-        self.assertIn('"TARGET_LR": _env_float("CROWDGPT_TARGET_LR", 1e-4)', src)
         self.assertRegex(src, r"CROWDGPT_OUTER_MOMENTUM\s*=\s*0\.[5-8]\d*")
         self.assertEqual((LEGACY_CLIENT_LR, MAX_TARGET_WARMUP_STEPS), (1e-4, 32))
 

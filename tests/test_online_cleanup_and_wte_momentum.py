@@ -19,9 +19,9 @@ except ImportError:
 
 class HfDefaultsTests(unittest.TestCase):
     def test_server_defaults_prevent_outbound_bleed(self):
-        self.assertIn('_env_int("CROWDGPT_HF_STALE_STEPS", 128)', SOURCE)
-        self.assertIn('_env_float("CROWDGPT_HF_FP32_UPLOAD_HOURS", 24.0)', SOURCE)
-        self.assertIn('_env_float("CROWDGPT_WEIGHT_EMA_UPLOAD_HOURS", 6.0)', SOURCE)
+        self.assertIn('env_int("CROWDGPT_HF_STALE_STEPS", 128)', SOURCE)
+        self.assertIn('env_float("CROWDGPT_HF_FP32_UPLOAD_HOURS", 24.0)', SOURCE)
+        self.assertIn('env_float("CROWDGPT_WEIGHT_EMA_UPLOAD_HOURS", 6.0)', SOURCE)
         self.assertIn('CROWDGPT_BLOCK_COORDINATOR_WEIGHT_STREAMS', SOURCE)
 
 

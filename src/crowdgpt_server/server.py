@@ -152,11 +152,13 @@ except ImportError:
     HF_AVAILABLE = False
     log.warning("⚠️ huggingface_hub not installed - HF uploads disabled")
 
-from crowdgpt_server import pool_policy as POOL_POLICY
 from crowdgpt_server.public_log import PUB, PublicLog   # public event log + loss history
 from crowdgpt_server import bans
 from crowdgpt_server.bans import byzantine_flag_counts
 from crowdgpt_server.client_version import ClientVersionGate
+from crowdgpt_server.config.crosschecks import cross_check_settings, pool_bf16, two_delta_limits
+from crowdgpt_server.config.env import env_float, env_int
+from crowdgpt_server.config.matchmaking import matchmaking_settings, power_settings, round_end
 from crowdgpt_server.admin import accounts as account_admin_router, geo as geo_admin_router, moderation as moderation_router, pools as pool_admin_router, rounds as round_admin_router
 from crowdgpt_server.admin import disk as disk_admin_router, model as model_admin_router
 from crowdgpt_server.admin.purge import WorkPurge
@@ -207,7 +209,7 @@ from crowdgpt_server.pools.lag import PoolLag
 from crowdgpt_server.pools.lifecycle import PoolLifecycle
 from crowdgpt_server.pools.matchmaker import Matchmaker
 from crowdgpt_server.pools.rescue import RescueSeats
-from crowdgpt_server.pools.sizing import DEFAULT_TARGET_WARMUP_STEPS, LEGACY_CLIENT_LR, MAX_TARGET_LR, MAX_TARGET_WARMUP_STEPS, TaskSizer
+from crowdgpt_server.pools.sizing import TaskSizer
 from crowdgpt_server.pools.state import PoolState
 from crowdgpt_server.pools.store import PoolStore
 from crowdgpt_server.pools.times import PoolTimes
@@ -537,61 +539,55 @@ ROUND_CONFIG = {
 }
 
 # ============ HARDENING ============
-def _env_int(name, default):
-    try: return int(os.getenv(name, str(default)))
-    except Exception: return default
-def _env_float(name, default):
-    try: return float(os.getenv(name, str(default)))
-    except Exception: return default
-ONLINE_AGG_MAX_BATCH = max(1, _env_int("CROWDGPT_ONLINE_AGG_MAX_BATCH", 8))
-OUTER_MEMMAP_EVICT_BELOW_GB = _env_float("CROWDGPT_OUTER_EVICT_BELOW_GB", 3.5)
+ONLINE_AGG_MAX_BATCH = max(1, env_int("CROWDGPT_ONLINE_AGG_MAX_BATCH", 8))
+OUTER_MEMMAP_EVICT_BELOW_GB = env_float("CROWDGPT_OUTER_EVICT_BELOW_GB", 3.5)
 # Smooth async staleness damping for online pools: scale = 1 / (1 + lag_steps / half_steps).
 # At 32, a fresh pool (lag 0..4) keeps 89-100% weight while a severely stale pool (lag 64..107)
 # is damped to 23-33% so stale gradients cannot compound into runaway overshoot. Set 0 to disable.
-STALE_DAMP_HALF_STEPS = _env_float("CROWDGPT_STALE_DAMP_HALF_STEPS", 32.0)
-# FL_CONFIG is built before _env_float exists; apply the env overrides here.
-FL_CONFIG["MAX_DELTA_APPLY_NORM"] = _env_float("CROWDGPT_MAX_DELTA_APPLY_NORM",
+STALE_DAMP_HALF_STEPS = env_float("CROWDGPT_STALE_DAMP_HALF_STEPS", 32.0)
+# FL_CONFIG is built without the environment; apply the env overrides here.
+FL_CONFIG["MAX_DELTA_APPLY_NORM"] = env_float("CROWDGPT_MAX_DELTA_APPLY_NORM",
                                                FL_CONFIG["MAX_DELTA_APPLY_NORM"])
-FL_CONFIG["SERVER_LR"] = _env_float("CROWDGPT_SERVER_LR", FL_CONFIG["SERVER_LR"])
+FL_CONFIG["SERVER_LR"] = env_float("CROWDGPT_SERVER_LR", FL_CONFIG["SERVER_LR"])
 HARDEN = {
-    "MIN_TRAIN_TIME_S": _env_int("CROWDGPT_MIN_TRAIN_TIME_S", 900),
-    "MIN_SUBMIT_INTERVAL_S": _env_int("CROWDGPT_MIN_SUBMIT_INTERVAL_S", 0),
-    "MAX_SUBMISSIONS_PER_CLIENT_ROUND": _env_int("CROWDGPT_MAX_SUBMISSIONS_PER_CLIENT_ROUND", 0),
-    "MAX_SUBMISSIONS_PER_SUBNET_ROUND": _env_int("CROWDGPT_MAX_SUBMISSIONS_PER_SUBNET_ROUND", 500),
-    "MAX_LOCAL_STEPS": _env_int("CROWDGPT_MAX_LOCAL_STEPS", 200_000),
-    "MAX_TOKENS_PER_STEP": _env_int("CROWDGPT_MAX_TOKENS_PER_STEP", int(128 * DATASET_CONFIG["tokensPerSample"] * 1.25)),
-    "MAX_TOKENS_PER_SEC": _env_float("CROWDGPT_MAX_TOKENS_PER_SEC", 1_000_000.0),
+    "MIN_TRAIN_TIME_S": env_int("CROWDGPT_MIN_TRAIN_TIME_S", 900),
+    "MIN_SUBMIT_INTERVAL_S": env_int("CROWDGPT_MIN_SUBMIT_INTERVAL_S", 0),
+    "MAX_SUBMISSIONS_PER_CLIENT_ROUND": env_int("CROWDGPT_MAX_SUBMISSIONS_PER_CLIENT_ROUND", 0),
+    "MAX_SUBMISSIONS_PER_SUBNET_ROUND": env_int("CROWDGPT_MAX_SUBMISSIONS_PER_SUBNET_ROUND", 500),
+    "MAX_LOCAL_STEPS": env_int("CROWDGPT_MAX_LOCAL_STEPS", 200_000),
+    "MAX_TOKENS_PER_STEP": env_int("CROWDGPT_MAX_TOKENS_PER_STEP", int(128 * DATASET_CONFIG["tokensPerSample"] * 1.25)),
+    "MAX_TOKENS_PER_SEC": env_float("CROWDGPT_MAX_TOKENS_PER_SEC", 1_000_000.0),
     "REQUIRE_TASK_TICKET": os.getenv("CROWDGPT_REQUIRE_TASK_TICKET", "0") == "1",
-    "ENGRAM_ROW_NORM_MAX": _env_float("CROWDGPT_ENGRAM_ROW_NORM_MAX", 8.0),
-    "ENGRAM_FULL_TRUST_WEIGHT": _env_float("CROWDGPT_ENGRAM_FULL_TRUST_WEIGHT", 0.2),
-    "KRUM_F": _env_int("CROWDGPT_KRUM_F", 1),
+    "ENGRAM_ROW_NORM_MAX": env_float("CROWDGPT_ENGRAM_ROW_NORM_MAX", 8.0),
+    "ENGRAM_FULL_TRUST_WEIGHT": env_float("CROWDGPT_ENGRAM_FULL_TRUST_WEIGHT", 0.2),
+    "KRUM_F": env_int("CROWDGPT_KRUM_F", 1),
     # 1.5 GiB holds 2-3 sparse deltas at sparseFrac=0.0625 (~941 MB for a duo). A bigger cohort
     # is compared band by band, which is slower and never skipped.
-    "KRUM_RAM_BYTES": _env_int("CROWDGPT_KRUM_RAM_BYTES", 1536 * 1024 * 1024),
-    "TOKEN_CAP_FACTOR": _env_float("CROWDGPT_TOKEN_CAP_FACTOR", 3.0),
-    "DUP_REL_DIST": _env_float("CROWDGPT_DUP_REL_DIST", 0.02),
-    "MIN_FREE_DISK_TASK_BYTES": _env_int("CROWDGPT_MIN_FREE_DISK_TASK_BYTES", 10 * 1024**3),
-    "MIN_FREE_DISK_UPLOAD_BYTES": _env_int("CROWDGPT_MIN_FREE_DISK_UPLOAD_BYTES", 4 * 1024**3),
-    "MAX_OPEN_UPLOADS": _env_int("CROWDGPT_MAX_OPEN_UPLOADS", 0),   # 0 = no cap, everyone can upload
+    "KRUM_RAM_BYTES": env_int("CROWDGPT_KRUM_RAM_BYTES", 1536 * 1024 * 1024),
+    "TOKEN_CAP_FACTOR": env_float("CROWDGPT_TOKEN_CAP_FACTOR", 3.0),
+    "DUP_REL_DIST": env_float("CROWDGPT_DUP_REL_DIST", 0.02),
+    "MIN_FREE_DISK_TASK_BYTES": env_int("CROWDGPT_MIN_FREE_DISK_TASK_BYTES", 10 * 1024**3),
+    "MIN_FREE_DISK_UPLOAD_BYTES": env_int("CROWDGPT_MIN_FREE_DISK_UPLOAD_BYTES", 4 * 1024**3),
+    "MAX_OPEN_UPLOADS": env_int("CROWDGPT_MAX_OPEN_UPLOADS", 0),   # 0 = no cap, everyone can upload
     # Direct (/fl/submit) uploads one sender may have in flight; its body is stored before the ticket
     # can be read. The client answers 429 by switching to the chunked path. 0 = no cap.
-    "DIRECT_UPLOADS_PER_SENDER": _env_int("CROWDGPT_DIRECT_UPLOADS_PER_SENDER", 2),
-    "MAX_CONCURRENT_UPLOADS": _env_int("CROWDGPT_MAX_CONCURRENT_UPLOADS", 6),
-    "UPLOAD_SLOT_WAIT_S": _env_int("CROWDGPT_UPLOAD_SLOT_WAIT_S", 60),
+    "DIRECT_UPLOADS_PER_SENDER": env_int("CROWDGPT_DIRECT_UPLOADS_PER_SENDER", 2),
+    "MAX_CONCURRENT_UPLOADS": env_int("CROWDGPT_MAX_CONCURRENT_UPLOADS", 6),
+    "UPLOAD_SLOT_WAIT_S": env_int("CROWDGPT_UPLOAD_SLOT_WAIT_S", 60),
     # The async finalize runs on a background thread with no proxy in front of it, so it
     # waits for a slot instead of failing fast: the client polls /fl/submit/status until
     # its 900 s deadline (SUBMIT_TRANSIENT_BUDGET_S, client.py `_await_async_finalize`)
     # and treats a stored 503 as a lost round. That budget must also cover assembly
     # (which precedes the wait) and processing after the slot is acquired, so the wait
     # defaults to 480 s, leaving ~420 s of headroom.
-    "UPLOAD_SLOT_WAIT_ASYNC_S": _env_int("CROWDGPT_UPLOAD_SLOT_WAIT_ASYNC_S", 480),
-    "MAX_PENDING_DELTAS": _env_int("CROWDGPT_MAX_PENDING_DELTAS", 0),
+    "UPLOAD_SLOT_WAIT_ASYNC_S": env_int("CROWDGPT_UPLOAD_SLOT_WAIT_ASYNC_S", 480),
+    "MAX_PENDING_DELTAS": env_int("CROWDGPT_MAX_PENDING_DELTAS", 0),
     "LOSS_CHECK_MODE": os.getenv("CROWDGPT_LOSS_CHECK_MODE", "off").strip().lower(),
     "LOSS_CHECK_URL": os.getenv("CROWDGPT_LOSS_CHECK_URL", "").strip(),
     "LOSS_CHECK_TOKEN": os.getenv("CROWDGPT_LOSS_CHECK_TOKEN", "").strip(),
-    "LOSS_TOLERANCE": _env_float("CROWDGPT_LOSS_TOLERANCE", 0.0),
+    "LOSS_TOLERANCE": env_float("CROWDGPT_LOSS_TOLERANCE", 0.0),
     "LOSS_FAIL_OPEN": os.getenv("CROWDGPT_LOSS_FAIL_OPEN", "1") == "1",
-    "LOSS_TIMEOUT_S": _env_int("CROWDGPT_LOSS_TIMEOUT_S", 1800),
+    "LOSS_TIMEOUT_S": env_int("CROWDGPT_LOSS_TIMEOUT_S", 1800),
     "PUBLIC_URL": (CROWDGPT_PUBLIC_URL or "https://server.crowdgpt.net").rstrip("/"),
 }
 if HARDEN["LOSS_CHECK_MODE"] not in LOSS_CHECK_MODES: HARDEN["LOSS_CHECK_MODE"] = "off"
@@ -613,143 +609,16 @@ class _RedactQuerySecrets(logging.Filter):
 logging.getLogger("uvicorn.access").addFilter(_RedactQuerySecrets())
 
 # ============ CROSS-CHECK CONFIG ============
-CROSS_CHECK = {
-    "ENABLED": os.getenv("CROWDGPT_CROSS_CHECK_ENABLED", "1") == "1",
-    "COHORT_SIZE": _env_int("CROWDGPT_COHORT_SIZE", 3),
-    "MAX_OVERFLOW": _env_int("CROWDGPT_COHORT_MAX_OVERFLOW", 1),
-    "TARGET_BATCH_SIZE": _env_int("CROWDGPT_TARGET_BATCH_SIZE", 2),
-    "TARGET_ACCUM_STEPS": _env_int("CROWDGPT_TARGET_ACCUM_STEPS", 8),
-    "TARGET_LOCAL_STEPS": _env_int("CROWDGPT_TARGET_LOCAL_STEPS", 500),
-    "TARGET_AUTOCAST": os.getenv("CROWDGPT_TARGET_AUTOCAST", "any").strip().lower(),
-    "TARGET_OPTIMIZER": os.getenv("CROWDGPT_TARGET_OPTIMIZER", "any").strip().lower(),
-    "TARGET_LR": _env_float("CROWDGPT_TARGET_LR", 1e-4),
-    "TARGET_WARMUP_STEPS": _env_int("CROWDGPT_TARGET_WARMUP_STEPS", DEFAULT_TARGET_WARMUP_STEPS),
-    # v2.0: threshold raised to 5.0 — cross-arch tolerated, same backend/prec/optim
-    "DISTANCE_THRESHOLD_RATIO": _env_float("CROWDGPT_CROSS_CHECK_THRESHOLD", 5.0),
-    "BAN_THRESHOLD": _env_int("CROWDGPT_BYZANTINE_BAN_THRESHOLD", 3),
-}
-if CROSS_CHECK["COHORT_SIZE"] < 2: CROSS_CHECK["COHORT_SIZE"] = 3
+CROSS_CHECK = cross_check_settings()
+COMPAT = Compatibility(client_hardware, bf16=pool_bf16(), model_version=MODEL_VERSION)
 
-# Two-delta pools have no core pair to calibrate a 5x threshold against, so judge the two
-# failure modes separately instead of on a raw L2 distance:
-#   * norm ratio: a delta much smaller than its partner means one client ran far fewer steps,
-#     or a 4.12 (full drift) sits next to a projected 4.13 (~5x smaller). Reject above 4x.
-#   * cosine: the directions genuinely disagree. Reject below 0.5 (more than 60 degrees).
-# A raw distance conflated the two, and after the 4.13 projection the honest deltas are small
-# enough that a legitimate step-count difference looked like divergence.
-N2_MAX_NORM_RATIO = _env_float("CROWDGPT_N2_MAX_NORM_RATIO", 4.0)
-N2_MIN_COS = _env_float("CROWDGPT_N2_MIN_COS", 0.5)
-
-# bf16 in cross-checked pools. bf16 matmuls differ between GPU models/kernels, and over a few hundred
-# steps the tiny differences grow, so honest members get flagged as divergent.
-#   "off"    every cross-checked pool trains in fp32 (clients with bf16 are told to disable autocast)
-#   "arch"   (default) bf16 only between members of the SAME GPU generation (same arch class AND same compute
-#            capability, e.g. Ada with Ada); anything else -> fp32
-#   "strict" like "arch" but also the same card model (4090 with 4090 only)
-#   "on"     previous behaviour (bf16 pools may mix generations)
-# Power-solo pools are not cross-checked, so they keep the client's native precision in every mode.
-POOL_BF16 = (os.getenv("CROWDGPT_POOL_BF16", "arch") or "arch").strip().lower()
-if POOL_BF16 not in ("off", "arch", "strict", "on"): POOL_BF16 = "arch"
-COMPAT = Compatibility(client_hardware, bf16=POOL_BF16, model_version=MODEL_VERSION)
-if CROSS_CHECK["MAX_OVERFLOW"] < 0: CROSS_CHECK["MAX_OVERFLOW"] = 0
-if CROSS_CHECK["MAX_OVERFLOW"] > 2: CROSS_CHECK["MAX_OVERFLOW"] = 2
-if CROSS_CHECK["TARGET_BATCH_SIZE"] < 0: CROSS_CHECK["TARGET_BATCH_SIZE"] = 0
-if CROSS_CHECK["DISTANCE_THRESHOLD_RATIO"] < 1.01: CROSS_CHECK["DISTANCE_THRESHOLD_RATIO"] = 1.01
-if CROSS_CHECK["TARGET_AUTOCAST"] not in ("bf16", "fp32", "any"): CROSS_CHECK["TARGET_AUTOCAST"] = "bf16"
-if CROSS_CHECK["TARGET_OPTIMIZER"] not in ("adamw_fp32", "adamw8bit", "any"):
-    CROSS_CHECK["TARGET_OPTIMIZER"] = "any"
-if (not math.isfinite(CROSS_CHECK["TARGET_LR"])
-        or CROSS_CHECK["TARGET_LR"] <= 0.0
-        or CROSS_CHECK["TARGET_LR"] > MAX_TARGET_LR):
-    CROSS_CHECK["TARGET_LR"] = LEGACY_CLIENT_LR
-if CROSS_CHECK["TARGET_WARMUP_STEPS"] < 0 or CROSS_CHECK["TARGET_WARMUP_STEPS"] > MAX_TARGET_WARMUP_STEPS:
-    CROSS_CHECK["TARGET_WARMUP_STEPS"] = DEFAULT_TARGET_WARMUP_STEPS
 
 # ============ MATCHMAKING CONFIG ============
-# A pool whose training runs past the round boundary is force-completed by the watchdog with
-# however many deltas arrived, and a single delta is never merged: that is how ~25% of pools
-# were discarded (a 30-45 min task started at a uniform point in a 180 min round crosses the
-# end one time in four).  So a pool is only activated with a step count that fits the round
-# that is left, and no task is handed out when the remaining time cannot hold training plus
-# the upload.  MARGIN is the reserve for the delta upload and the merge; MIN_TRAIN is the
-# shortest training that is still worth a pool.
-ROUND_END_MARGIN_S = _env_int("CROWDGPT_ROUND_END_MARGIN_S", 300)
-ROUND_END_MIN_TRAIN_S = _env_int("CROWDGPT_ROUND_END_MIN_TRAIN_S", 600)
-
-MATCHMAKING = {
-    # A pool is a DUO.  The rescue seat made it a trio whenever anybody was starved, and a
-    # trio needs 3/3 deltas before it can complete: measured on 2026-12-02 with 22 clients,
-    # 4 of the 6 training pools were trios and none of them completed, while every
-    # submission landed as "1/3" or "2/3".  A third client only has a job when the two
-    # members DISAGREE (arbitration), never as an up-front seat.
-    "POOL_SIZE":         _env_int("CROWDGPT_POOL_SIZE", 2),
-    "POOL_OVERFLOW_MAX": _env_int("CROWDGPT_POOL_OVERFLOW_MAX", 0),
-    "STARVED_ADMIT_S":   _env_int("CROWDGPT_STARVED_ADMIT_S", 600),
-    # POOL_TIMEOUT_S is the *ticket* TTL and stays longer than a round on purpose: a CPU peer
-    # legitimately needs hours, and shortening it here would answer its upload with 403
-    # ticket_expired.  POOL_COMPLETE_S is the separate completion deadline: a duo must
-    # resolve inside its round instead of waiting for a member that will never deliver.
-    "POOL_TIMEOUT_S":    _env_int("CROWDGPT_POOL_TIMEOUT_S", 4 * 60 * 60),
-    "POOL_COMPLETE_S":   _env_int("CROWDGPT_POOL_COMPLETE_S", 75 * 60),
-    # Share of POOL_COMPLETE_S a pool's slowest MEASURED member may spend training (clients
-    # that send X-Client-Tokens-Per-Sec).  The rest is for the weight download, the upload
-    # and the partner.  0 turns the throughput cap off; values above 1 are clamped to 1.
-    "STEP_BUDGET_FRACTION": _env_float("CROWDGPT_STEP_BUDGET_FRACTION", 0.6),
-    # Assumed tok/s for a member that sent NO measured throughput (first task on a
-    # device, or a client too old to send X-Client-Tokens-Per-Sec).  Such a member
-    # used to be ignored by both step caps, so a fast-looking peer (or nobody)
-    # sized its task and a slow unmeasured member trained flat-out into the
-    # round/pool deadline and had its work discarded.  Now it BINDS at this
-    # assumed rate -- the slowest GPU/CPU measured in the fleet (890M iGPU ~450
-    # tok/s, CPU ~150 tok/s) -- until its first measured task replaces the
-    # assumption.  0 restores the old ignore-unmeasured behaviour.
-    "UNMEASURED_TOK_S": _env_float("CROWDGPT_UNMEASURED_TOK_S", 450.0),
-    "UNMEASURED_CPU_TOK_S": _env_float("CROWDGPT_UNMEASURED_CPU_TOK_S", 150.0),
-    "FORMING_TIMEOUT_S": _env_int("CROWDGPT_FORMING_TIMEOUT_S", 30 * 60),
-    "HW_BS_TOLERANCE":   _env_float("CROWDGPT_HW_BS_TOLERANCE", 1.0),
-    # v2.2: solo BF16 pools dissolve after BF16_SOLO_DISSOLVE_S.
-    "BF16_SOLO_DISSOLVE_S": _env_int("CROWDGPT_BF16_SOLO_DISSOLVE_S", 30 * 60),
-    # v2.2: solo FP32 pools dissolve after FP32_SOLO_DISSOLVE_S.
-    # Default = 60 min so bf16 clients in solo bf16 pools (dissolving at 30 min)
-    # have time to free up and join a still-forming fp32 pool before it dissolves.
-    # Prevents the pathological loop where 1 fp32 + 1 bf16 client both dissolve
-    # at the same time, both retry, both create solo pools, repeat forever.
-    "FP32_SOLO_DISSOLVE_S": _env_int("CROWDGPT_FP32_SOLO_DISSOLVE_S", 60 * 60),
-    # After waiting solo for FALLBACK_WAIT_S, allow cross-generation bf16 peers to pair in
-    # forced-fp32 and adamw8bit/adamw_fp32 peers to pair in forced-adamw_fp32 so multi-GPU
-    # and mixed-hardware fleets don't deadlock for 30 min. Same-actor guard and mandatory
-    # cross-check remain strictly enforced. 0 disables fallback.
-    "FALLBACK_WAIT_S": _env_int("CROWDGPT_MATCH_FALLBACK_S", 90),
-    # When a duo is left with one useful member (the other went silent, handed its task back,
-    # or is too slow for POOL_COMPLETE_S), the empty seat is offered with the SAME task to
-    # another client instead of discarding the delta already delivered.  Unlike the old
-    # overflow seat this never grows the pool's target: it still closes at POOL_SIZE deltas.
-    "RESCUE_ENABLED":     os.getenv("CROWDGPT_POOL_RESCUE", "1") != "0",
-    # Round time a rescue seat needs to be worth opening, after ROUND_END_MARGIN_S.
-    "RESCUE_MIN_LEFT_S":  _env_int("CROWDGPT_RESCUE_MIN_LEFT_S", 15 * 60),
-    # Added to a candidate's projected training time for the weight download.
-    "RESCUE_DL_MARGIN_S": _env_int("CROWDGPT_RESCUE_DL_MARGIN_S", 300),
-}
-if MATCHMAKING["FALLBACK_WAIT_S"] < 0: MATCHMAKING["FALLBACK_WAIT_S"] = 0
-if MATCHMAKING["POOL_SIZE"] < 2: MATCHMAKING["POOL_SIZE"] = 2
-if MATCHMAKING["BF16_SOLO_DISSOLVE_S"] < 60: MATCHMAKING["BF16_SOLO_DISSOLVE_S"] = 60
-if MATCHMAKING["FP32_SOLO_DISSOLVE_S"] < 60: MATCHMAKING["FP32_SOLO_DISSOLVE_S"] = 60
-_sbf = MATCHMAKING["STEP_BUDGET_FRACTION"]
-MATCHMAKING["STEP_BUDGET_FRACTION"] = min(1.0, max(0.0, _sbf)) if math.isfinite(_sbf) else 0.6
-for _uk, _ud in (("UNMEASURED_TOK_S", 450.0), ("UNMEASURED_CPU_TOK_S", 150.0)):
-    _uv = MATCHMAKING[_uk]
-    MATCHMAKING[_uk] = _uv if (math.isfinite(_uv) and _uv >= 0) else _ud
-# Sanity: fp32 solo must outlast bf16 solo, otherwise the mixed-client
-# infinite-loop case comes back. If someone configured them backwards,
-# bump FP32 to BF16 + FORMING_TIMEOUT_S.
-if MATCHMAKING["FP32_SOLO_DISSOLVE_S"] <= MATCHMAKING["BF16_SOLO_DISSOLVE_S"]:
-    MATCHMAKING["FP32_SOLO_DISSOLVE_S"] = (
-        MATCHMAKING["BF16_SOLO_DISSOLVE_S"] + MATCHMAKING["FORMING_TIMEOUT_S"]
-    )
-MATCHMAKING["POOL_OVERFLOW_MAX"] = POOL_POLICY.resolve_overflow_max(MATCHMAKING["POOL_OVERFLOW_MAX"])
-MATCHMAKING["STARVED_ADMIT_S"] = POOL_POLICY.resolve_starved_s(MATCHMAKING["STARVED_ADMIT_S"])
+ROUND_END = round_end()
+MATCHMAKING = matchmaking_settings()
+POWER = power_settings()
 SIZER = TaskSizer(client_hardware, round_state=round_state, cross_check=CROSS_CHECK, matchmaking=MATCHMAKING,
-                  max_seq_len=MODEL_CONFIG["maxSeqLen"], round_end_margin_s=ROUND_END_MARGIN_S)
+                  max_seq_len=MODEL_CONFIG["maxSeqLen"], round_end_margin_s=ROUND_END.margin_s)
 
 WAITING = WaitingClients()
 POOL_TIMES = PoolTimes(quiet_s=FL_CONFIG["IP_TIMEOUT_S"])
@@ -793,7 +662,7 @@ TICKETS = TaskTickets(ORCH, model=MODEL, round_state=round_state, pools=POOLS, l
                       matchmaking=MATCHMAKING, max_stale_steps=CROWDGPT_MAX_STALE_STEPS)
 
 # ============ AUTH ============
-USERS = UserStore(PATHS.users_file, sessions_per_account=_env_int("CROWDGPT_SESSIONS_PER_ACCOUNT", 50))  # 0 = no cap
+USERS = UserStore(PATHS.users_file, sessions_per_account=env_int("CROWDGPT_SESSIONS_PER_ACCOUNT", 50))  # 0 = no cap
 PUB.resolver = lambda uid: (USERS.db["users"].get(uid) or {}).get("username")
 stats_lock = threading.Lock()
 
@@ -845,26 +714,7 @@ ROUNDS = RoundStore(ORCH, live=LIVE_CLIENTS, model=MODEL, pools=POOLS, tasks=db[
 RESCUE = RescueSeats(POOLS, client_hardware, waiting=WAITING, model=MODEL, compat=COMPAT, sizer=SIZER, store=POOL_STORE,
                      publog=PUB, round_state=round_state, cross_check=CROSS_CHECK, matchmaking=MATCHMAKING,
                      max_seq_len=MODEL_CONFIG["maxSeqLen"], max_stale_steps=CROWDGPT_MAX_STALE_STEPS,
-                     round_end_margin_s=ROUND_END_MARGIN_S)
-
-# ============ POWER USERS ============
-# Admin-designated accounts (see /api/admin/power_user).  They behave exactly like everybody else when a pool is
-# available, but never have to wait for peers: with no suitable pool they train SOLO immediately and can submit
-# back-to-back.  Solo deltas skip the cohort cross-check (there is nobody to compare with), so they are fenced:
-#   * only logged-in accounts can be power users (never anonymous ip: clients),
-#   * the usual submit-time checks still apply (finite, norm clamp, token clamp, ban/quota),
-#   * the aggregation re-checks norms, clips, and the loss ratchet can still roll everything back,
-#   * ALL solo power deltas of a round are merged into ONE pseudo-pool, so however often a power user submits,
-#     the group counts once, scaled by POWER_SOLO_WEIGHT (default 0.5 = half a cross-checked pool).
-POWER = {
-    "SOLO_WEIGHT": min(1.0, max(0.05, _env_float("CROWDGPT_POWER_SOLO_WEIGHT", 1.0))),
-    # Solo has no cross-check partner, so it is accepted after the finite/norm sanity check.
-    # On by default; set CROWDGPT_POWER_SOLO_ENABLED=0 to require a peer.
-    "SOLO_ENABLED": os.getenv("CROWDGPT_POWER_SOLO_ENABLED", "1") == "1",
-    # 1 (default): a power user joins ANY compatible forming pool that already has someone in it.
-    # 0: only join a pool that their arrival completes; otherwise train solo right away (never waits).
-    "JOIN_ANY_POOL": os.getenv("CROWDGPT_POWER_JOIN_ANY_POOL", "0") == "1",
-}
+                     round_end_margin_s=ROUND_END.margin_s)
 
 CHECKPOINTS = Checkpoints(ModelFiles(directory=CHECKPOINT_DIR, latest=PATHS.latest_checkpoint, engram_latest=PATHS.engram_checkpoint,
                                      size=MODEL_SIZE, engram_size=ENG_PARAMS),
@@ -893,7 +743,7 @@ MOMENTUM = OuterMomentum(CHECKPOINT_DIR / "outer_momentum.f32", model_size=MODEL
 MERGER = DeltaMerger(DELTA_TEMP_DIR, model_size=MODEL_SIZE, engram_dim=ENG_DIM, engram_buckets=ENG_NUM_BUCKETS, drop_cache=drop_page_cache)
 GATE = CrossCheckGate(
     GeometricCheck(tasks=db["tasks"], hardware=client_hardware, stream_steps=STREAMS.steps, limits=HARDEN, cross_check=CROSS_CHECK,
-                   max_norm_ratio=N2_MAX_NORM_RATIO, min_cos=N2_MIN_COS),
+                   **two_delta_limits()._asdict()),
     publog=PUB, fallback=CROWDGPT_GATE_FALLBACK)
 CROSS_CHECKS = PoolCrossCheck(GATE, flags=ByzantineFlags(USERS, publog=PUB, ban_threshold=CROSS_CHECK["BAN_THRESHOLD"]), users=USERS,
                               model_size=MODEL_SIZE, mem_guard=mem_guard)
@@ -928,17 +778,17 @@ PUBLISHED = PublicationState()
 
 # Allow serving HF weights across multi-step online intervals (default 128 gives ample margin
 # above 40-step HF uploads so clients never fall back to 2 GB coordinator streams during upload).
-HF_STALE_STEPS = max(0, _env_int("CROWDGPT_HF_STALE_STEPS", 128))
+HF_STALE_STEPS = max(0, env_int("CROWDGPT_HF_STALE_STEPS", 128))
 HUB_REPO = HubRepository(HF_REPO_ID, enabled=HF_ENABLED)
 DOWNLOADS = WeightDownloads(HUB_REPO, published=PUBLISHED, model=MODEL, snapshots=SNAPSHOTS, max_lag=HF_STALE_STEPS)
 # Routine HF uploads push only bf16 (2 GB, 3x faster & smaller); fp32 (4 GB) archives every 24h
 # by default (0 = every upload, <0 = never).
-HF_FP32_UPLOAD_HOURS = _env_float("CROWDGPT_HF_FP32_UPLOAD_HOURS", 24.0)
-WEIGHT_EMA_UPLOAD_HOURS = _env_float("CROWDGPT_WEIGHT_EMA_UPLOAD_HOURS", 6.0)
+HF_FP32_UPLOAD_HOURS = env_float("CROWDGPT_HF_FP32_UPLOAD_HOURS", 24.0)
+WEIGHT_EMA_UPLOAD_HOURS = env_float("CROWDGPT_WEIGHT_EMA_UPLOAD_HOURS", 6.0)
 # Periodic lightweight bf16 HF sync in online mode so clients never train 60-107 steps behind
 # live weights between 3h round boundaries. Cooldown (default 25 min) caps commit rate.
-HF_UPLOAD_MAX_STEPS = max(0, _env_int("CROWDGPT_HF_UPLOAD_STEPS", 20))
-HF_UPLOAD_MIN_INTERVAL_S = max(60.0, _env_float("CROWDGPT_HF_UPLOAD_MIN_MINUTES", 25.0) * 60.0)
+HF_UPLOAD_MAX_STEPS = max(0, env_int("CROWDGPT_HF_UPLOAD_STEPS", 20))
+HF_UPLOAD_MIN_INTERVAL_S = max(60.0, env_float("CROWDGPT_HF_UPLOAD_MIN_MINUTES", 25.0) * 60.0)
 BLOCK_COORDINATOR_WEIGHT_STREAMS = os.getenv("CROWDGPT_BLOCK_COORDINATOR_WEIGHT_STREAMS", "0") == "1"
 MODEL_SPEC = ModelSpec(version=MODEL_VERSION, config=MODEL_CONFIG, size=MODEL_SIZE, engram_size=ENG_PARAMS, engram_dim=ENG_DIM)
 UPLOADER = WeightUploader(
@@ -983,7 +833,7 @@ TASKS = TaskDispatcher(
     live=LIVE_CLIENTS, pools=POOLS, users=USERS, dataset=DATASET, chunks=CHUNKS, sizer=SIZER, lifecycle=LIFECYCLE, matchmaker=MATCHMAKER,
     times=POOL_TIMES, tickets=TICKETS, payload=TASK_PAYLOAD, limits=HARDEN, round_config=ROUND_CONFIG, matchmaking=MATCHMAKING,
     free_disk=lambda: _free_disk_bytes(), persist_round=ROUNDS.save, shard_lock=shard_lock,
-    shortest_s=ROUND_END_MIN_TRAIN_S + ROUND_END_MARGIN_S, hub_only=BLOCK_COORDINATOR_WEIGHT_STREAMS and HF_ENABLED)
+    shortest_s=ROUND_END.min_train_s + ROUND_END.margin_s, hub_only=BLOCK_COORDINATOR_WEIGHT_STREAMS and HF_ENABLED)
 
 ROUND_STATUS = RoundStatus(
     live=LIVE_CLIENTS, pools=POOLS, model=MODEL, spec=MODEL_SPEC, published=PUBLISHED, downloads=DOWNLOADS, codecs=CODEC_GATE,
