@@ -241,7 +241,8 @@ from crowdgpt_server.uploads.lane import UploadLane
 from crowdgpt_server.uploads.sessions import UploadSessions
 from crowdgpt_server.proposals import router as proposals_router
 from crowdgpt_server.publishing.downloads import WeightDownloads
-from crowdgpt_server.publishing.repository import WEIGHT_FILES, HubRepository
+from crowdgpt_server.publishing.repository import HubRepository
+from crowdgpt_server.publishing.uploader import WeightUploader
 from crowdgpt_server.auth.dependencies import get_current_user
 from crowdgpt_server.auth.service import AuthLimits, ResetMail
 from crowdgpt_server.auth.store import UserStore, trust_score
@@ -2458,17 +2459,8 @@ def initialize_model():
 
 # ============ HUGGINGFACE UPLOAD ============
 PUBLISHED = PublicationState()
-hf_upload_lock = threading.Lock()
 status_upload_lock = threading.Lock()
 
-def _extract_commit_sha(commit_info) -> Optional[str]:
-    if commit_info is None: return None
-    for attr in ("commit_oid", "oid", "commit_id", "sha"):
-        v = getattr(commit_info, attr, None)
-        if v: return str(v)
-    url = getattr(commit_info, "commit_url", None)
-    if url: return str(url).rstrip("/").split("/")[-1]
-    return None
 # Allow serving HF weights across multi-step online intervals (default 128 gives ample margin
 # above 40-step HF uploads so clients never fall back to 2 GB coordinator streams during upload).
 HF_STALE_STEPS = max(0, _env_int("CROWDGPT_HF_STALE_STEPS", 128))
@@ -2482,237 +2474,18 @@ WEIGHT_EMA_UPLOAD_HOURS = _env_float("CROWDGPT_WEIGHT_EMA_UPLOAD_HOURS", 6.0)
 # live weights between 3h round boundaries. Cooldown (default 25 min) caps commit rate.
 HF_UPLOAD_MAX_STEPS = max(0, _env_int("CROWDGPT_HF_UPLOAD_STEPS", 20))
 HF_UPLOAD_MIN_INTERVAL_S = max(60.0, _env_float("CROWDGPT_HF_UPLOAD_MIN_MINUTES", 25.0) * 60.0)
-_last_periodic_hf_attempt = 0.0
 BLOCK_COORDINATOR_WEIGHT_STREAMS = os.getenv("CROWDGPT_BLOCK_COORDINATOR_WEIGHT_STREAMS", "0") == "1"
-_HF_UPLOAD_TIMESTAMPS = {"fp32": 0.0, "ema": 0.0}
+MODEL_SPEC = ModelSpec(version=MODEL_VERSION, config=MODEL_CONFIG, size=MODEL_SIZE, engram_size=ENG_PARAMS, engram_dim=ENG_DIM)
+UPLOADER = WeightUploader(
+    repo=HUB_REPO, downloads=DOWNLOADS, published=PUBLISHED, api=lambda: HfApi(token=HF_TOKEN),
+    model=MODEL, spec=MODEL_SPEC, looped=_is_v17_config(MODEL_CONFIG), engram_buckets=ENG_NUM_BUCKETS, average=AVERAGE,
+    latest_checkpoint=LATEST_CHECKPOINT_FILE, work_dir=CHECKPOINT_DIR, data_dir=DATA_DIR,
+    round_state=round_state, queue_lock=AGG_QUEUE.lock, publog=PUB,
+    fp32_hours=HF_FP32_UPLOAD_HOURS, average_hours=WEIGHT_EMA_UPLOAD_HOURS,
+    max_steps=HF_UPLOAD_MAX_STEPS, min_interval_s=HF_UPLOAD_MIN_INTERVAL_S, interval_hours=HF_UPLOAD_INTERVAL_HOURS,
+    available_gb=_avail_mem_gb, free_disk=lambda: _free_disk_bytes(), drop_cache=_drop_page_cache, trim_heap=_trim_heap)
 _TASK_FLOW = {"streams": 0, "metadata_only": 0}
 
-
-def _should_periodic_hf_upload(now_ts: Optional[float] = None) -> bool:
-    """Return True when online steps have drifted far enough behind HF to push a bf16 update."""
-    if not HF_ENABLED or round_state.get("is_aggregating") or hf_upload_lock.locked():
-        return False
-    if int(MODEL.step) <= 0:
-        return False
-    steps_behind = int(MODEL.step) - int(PUBLISHED.step)
-    if steps_behind <= 0:
-        return False
-    now = time.time() if now_ts is None else float(now_ts)
-    if _last_periodic_hf_attempt > 0.0 and (now - _last_periodic_hf_attempt) < 300.0:
-        return False
-    since_s = max(0.0, now - float(PUBLISHED.last_upload))
-    if HF_UPLOAD_MAX_STEPS > 0 and steps_behind >= HF_UPLOAD_MAX_STEPS and since_s >= HF_UPLOAD_MIN_INTERVAL_S:
-        return True
-    if HF_UPLOAD_INTERVAL_HOURS > 0 and since_s >= float(HF_UPLOAD_INTERVAL_HOURS) * 3600.0:
-        return True
-    return False
-
-
-_ST_DTYPES = {"bf16": ("BF16", 2), "fp32": ("F32", 4), "fp16": ("F16", 2)}
-
-def _write_flat_safetensors(path, n, st_dtype, chunk_bytes, piece=8_000_000, key="weights"):
-    """Write ONE flat 1-D tensor as a safetensors file, `piece` elements at a time.
-
-    `safetensors.torch.save_file` serialises the whole tensor into a bytes object first, so saving
-    the 2.6 GB fp32 model (or a 1.3 GB bf16 copy of it) costs another 1.3-2.6 GB of RAM on top of
-    the resident weights. The format is a u64 header length, a JSON header padded to 8 bytes, then
-    the raw little-endian data, so a single tensor can be streamed with a ~16 MB working set.
-    `chunk_bytes(start, count)` returns the raw bytes of elements [start, start+count).
-    """
-    tag, bpe = _ST_DTYPES[st_dtype]
-    nbytes = int(n) * bpe
-    header = json.dumps({key: {"dtype": tag, "shape": [int(n)], "data_offsets": [0, nbytes]}},
-                        separators=(",", ":")).encode("utf-8")
-    header += b" " * ((8 - len(header) % 8) % 8)
-    written = 0
-    dirty = 0
-    fdatasync = getattr(os, "fdatasync", None) or getattr(os, "fsync", None)
-    fadvise = getattr(os, "posix_fadvise", None)
-    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
-    with open(path, "wb") as f:
-        fd = f.fileno()
-        f.write(struct.pack("<Q", len(header))); f.write(header)
-        for i in range(0, int(n), piece):
-            b = chunk_bytes(i, min(piece, int(n) - i))
-            f.write(b); written += len(b); dirty += len(b)
-            if dirty >= 128 * 1024 * 1024:
-                f.flush()
-                if fdatasync is not None:
-                    try: fdatasync(fd)
-                    except Exception: pass
-                if fadvise is not None and dontneed is not None:
-                    try: fadvise(fd, 0, f.tell(), dontneed)
-                    except Exception: pass
-                dirty = 0
-        f.flush()
-        if fdatasync is not None:
-            try: fdatasync(fd)
-            except Exception: pass
-        if fadvise is not None and dontneed is not None:
-            try: fadvise(fd, 0, 0, dontneed)
-            except Exception: pass
-    if written != nbytes or os.path.getsize(path) != 8 + len(header) + nbytes:
-        raise RuntimeError(f"streamed safetensors size mismatch for {path}: wrote {written} of {nbytes} bytes")
-    return os.path.getsize(path)
-
-def _save_flat_safetensors_torch(path, src, dtype):
-    """Stream a CPU torch tensor (any shape, flattened) into `path` without a full-size copy."""
-    flat = src.detach().reshape(-1)
-    if dtype == torch.bfloat16:
-        name = "bf16"; conv = lambda c: c.to(torch.bfloat16).contiguous().view(torch.int16).numpy().tobytes()
-    elif dtype == torch.float32:
-        name = "fp32"; conv = lambda c: c.to(torch.float32).contiguous().numpy().tobytes()
-    else:
-        raise ValueError(f"unsupported dtype {dtype}")
-    return _write_flat_safetensors(path, flat.numel(), name, lambda i, k: conv(flat[i:i + k]))
-
-
-def _save_flat_safetensors_from_f32_file(out_path, f32_path, n, dtype, piece=4_000_000):
-    """Stream a flat little-endian float32 disk file directly into safetensors (~16 MB peak RAM)."""
-    if dtype == torch.bfloat16:
-        name = "bf16"
-    elif dtype == torch.float32:
-        name = "fp32"
-    else:
-        raise ValueError(f"unsupported dtype {dtype}")
-    fadvise = getattr(os, "posix_fadvise", None)
-    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
-    with open(f32_path, "rb") as src_f:
-        src_fd = src_f.fileno()
-        def _read_chunk(i, k):
-            src_f.seek(i * 4)
-            raw = src_f.read(k * 4)
-            if len(raw) < k * 4:
-                raise RuntimeError(f"short read from {f32_path}: got {len(raw)} of {k * 4} bytes")
-            if fadvise is not None and dontneed is not None:
-                try: fadvise(src_fd, i * 4, k * 4, dontneed)
-                except Exception: pass
-            if dtype == torch.float32:
-                return raw
-            t = torch.from_numpy(np.frombuffer(raw, dtype="<f4").copy())
-            return t.to(torch.bfloat16).contiguous().view(torch.int16).numpy().tobytes()
-        sz = _write_flat_safetensors(out_path, int(n), name, _read_chunk, piece=piece)
-    _drop_page_cache(f32_path)
-    return sz
-
-def upload_to_huggingface(retries: int = 3) -> bool:
-    if not HF_ENABLED: return False
-    with hf_upload_lock:
-        for attempt in range(1, retries + 1):
-            temp_dir = None
-            try:
-                log.info(f"🤗 Uploading to HF (attempt {attempt}/{retries})")
-                api = HfApi(token=HF_TOKEN)
-                temp_dir = Path(tempfile.mkdtemp(prefix="hf_upload_", dir=str(CHECKPOINT_DIR)))
-                now_ts = time.time()
-                _want_fp32 = (HF_FP32_UPLOAD_HOURS >= 0.0) and (
-                    HF_FP32_UPLOAD_HOURS == 0.0
-                    or _HF_UPLOAD_TIMESTAMPS["fp32"] == 0.0
-                    or (now_ts - _HF_UPLOAD_TIMESTAMPS["fp32"]) >= HF_FP32_UPLOAD_HOURS * 3600.0
-                )
-                _save_fp32 = _want_fp32 and _avail_mem_gb() > 4.5 and _free_disk_bytes() > 25 * 1024**3
-                _want_ema = (
-                    AVERAGE.decay() > 0.0
-                    and AVERAGE.updates > 0
-                    and AVERAGE.path.exists()
-                    and WEIGHT_EMA_UPLOAD_HOURS >= 0.0
-                    and (
-                        WEIGHT_EMA_UPLOAD_HOURS == 0.0
-                        or _HF_UPLOAD_TIMESTAMPS["ema"] == 0.0
-                        or (now_ts - _HF_UPLOAD_TIMESTAMPS["ema"]) >= WEIGHT_EMA_UPLOAD_HOURS * 3600.0
-                    )
-                    and _free_disk_bytes() > 15 * 1024**3
-                )
-                formats = [("model_bf16.safetensors", torch.bfloat16, "model"),
-                           ("engram_bf16.safetensors", torch.bfloat16, "engram")]
-                if _save_fp32:
-                    formats.extend([("model_fp32.safetensors", torch.float32, "model"),
-                                    ("engram_fp32.safetensors", torch.float32, "engram")])
-                elif _want_fp32:
-                    log.info("⚠️ Skipping FP32 HF uploads to preserve RAM/disk")
-                if _want_ema:
-                    formats.append(("model_ema_bf16.safetensors", torch.bfloat16, "ema_model"))
-                    if AVERAGE.engram_path.exists() and MODEL.engram_weights is not None:
-                        formats.append(("engram_ema_bf16.safetensors", torch.bfloat16, "ema_engram"))
-                # Snapshot under AGG_QUEUE.lock so online updates cannot tear the checkpoint
-                # mid-serialization or desync model_bf16, engram_bf16, and globalStep.
-                with AGG_QUEUE.lock:
-                    step_snap = int(MODEL.step)
-                    round_snap = int(round_state["current_round"])
-                    for fn, dtype, kind in formats:
-                        if kind == "model":
-                            _save_flat_safetensors_torch(temp_dir / fn, MODEL.weights.cpu(), dtype)
-                        elif kind == "engram":
-                            if MODEL.engram_weights is None: continue
-                            _save_flat_safetensors_torch(temp_dir / fn, MODEL.engram_weights.cpu(), dtype)
-                        elif kind == "ema_model":
-                            _save_flat_safetensors_from_f32_file(temp_dir / fn, AVERAGE.path, MODEL_SIZE, dtype)
-                        else:
-                            if MODEL.engram_weights is None: continue
-                            _save_flat_safetensors_from_f32_file(temp_dir / fn, AVERAGE.engram_path, int(MODEL.engram_weights.numel()), dtype)
-                        _drop_page_cache(temp_dir / fn, sync=True)
-                        gc.collect(); _trim_heap()
-                config_data = {"modelVersion": MODEL_VERSION,
-                    "architecture": MODEL_CONFIG["architecture"], "vocabSize": MODEL_CONFIG["vocabSize"],
-                    "dim": MODEL_CONFIG["dim"], "nLayers": MODEL_CONFIG["nLayers"],
-                    "nHeads": MODEL_CONFIG["nHeads"], "nKvHeads": MODEL_CONFIG["nKvHeads"],
-                    "headDim": MODEL_CONFIG["headDim"], "maxSeqLen": MODEL_CONFIG["maxSeqLen"],
-                    "mlpHidden": MODEL_CONFIG["mlpHidden"], "weightTying": MODEL_CONFIG["weightTying"],
-                    "engramBuckets": ENG_NUM_BUCKETS, "engramDim": ENG_DIM,
-                    **({"numEntryLayers": MODEL_CONFIG["numEntryLayers"],
-                        "numCoreLayers": MODEL_CONFIG["numCoreLayers"],
-                        "numExitLayers": MODEL_CONFIG["numExitLayers"],
-                        "numLoops": MODEL_CONFIG["numLoops"],
-                        "maxLoops": MODEL_CONFIG["maxLoops"],
-                        "effectiveLayers": MODEL_CONFIG["effectiveLayers"],
-                        "engramLayer": MODEL_CONFIG["engramLayer"],
-                        "mtpWeight": MODEL_CONFIG["mtpWeight"],
-                        "zLossWeight": MODEL_CONFIG["zLossWeight"],
-                        "embShared": MODEL_CONFIG["embShared"]} if _is_v17_config(MODEL_CONFIG) else {}),
-                    "globalStep": step_snap, "modelSize": MODEL_SIZE, "engramParams": ENG_PARAMS,
-                    "weightEmaUpdates": AVERAGE.updates,
-                    "uploadedAt": datetime.now(timezone.utc).isoformat()}
-                with open(temp_dir / "training_state.json", 'w', encoding='utf-8') as f: json.dump(config_data, f, indent=2)
-                _audit_jsonl = DATA_DIR / "public_rounds.jsonl"
-                if _audit_jsonl.exists(): shutil.copy2(_audit_jsonl, temp_dir / "rounds.jsonl")
-                _nutrition = DATA_DIR / "nutrition.json"
-                if _nutrition.exists(): shutil.copy2(_nutrition, temp_dir / "nutrition.json")
-                commit = api.upload_folder(folder_path=str(temp_dir), repo_id=HF_REPO_ID, repo_type="model",
-                    commit_message=f"Update step {step_snap} round {round_snap}")
-                rev = _extract_commit_sha(commit) or HUB_REPO.latest_revision()
-                if rev and DOWNLOADS.announce(rev, step_snap):
-                    PUBLISHED.last_upload = time.time()
-                    if _save_fp32: _HF_UPLOAD_TIMESTAMPS["fp32"] = PUBLISHED.last_upload
-                    if _want_ema: _HF_UPLOAD_TIMESTAMPS["ema"] = PUBLISHED.last_upload
-                    PUB.event("hf_upload", step=step_snap, fp32=bool(_save_fp32), ema=bool(_want_ema))
-                    log.info(f"✅ Uploaded to HF at step {step_snap} (fp32={_save_fp32}, ema={_want_ema})")
-                    return True
-            except Exception as e:
-                log.error(f"❌ HF upload failed (attempt {attempt}): {e}")
-                if attempt < retries: time.sleep(5 * attempt)
-            finally:
-                if temp_dir is not None and temp_dir.exists():
-                    shutil.rmtree(temp_dir, ignore_errors=True)
-        return False
-
-def sync_huggingface_state():
-    if not HF_ENABLED: return
-    try:
-        api = HfApi(token=HF_TOKEN)
-        files = set(api.list_repo_files(HF_REPO_ID, repo_type="model"))
-        required = WEIGHT_FILES + ["training_state.json"]
-        missing = [f for f in required if f not in files]
-        if missing:
-            log.warning(f"⚠️ Missing HF files: {missing}"); upload_to_huggingface(); return
-        rev = HUB_REPO.latest_revision()
-        if not rev: return
-        cfg_step = HUB_REPO.step_at(rev)
-        if cfg_step is None: return
-        if cfg_step == MODEL.step:
-            if DOWNLOADS.announce(rev, MODEL.step) and PUBLISHED.last_upload == 0:
-                PUBLISHED.last_upload = time.time()
-        elif cfg_step < MODEL.step and LATEST_CHECKPOINT_FILE.exists(): upload_to_huggingface()
-    except Exception as e: log.error(f"❌ HF sync failed: {e}")
 
 # ============ STATUS ============
 def update_and_save_status(push_hf: bool = True):
@@ -3094,7 +2867,7 @@ def _bg_hf_upload_and_status():
         log.warning("⚠️ Skipping HF weights upload — memory pressure.")
         return
     try:
-        if upload_to_huggingface(retries=3): log.info("✅ HF weights synced (bg)")
+        if UPLOADER.upload(retries=3): log.info("✅ HF weights synced (bg)")
         else: log.warning("❌ HF sync failed (bg)")
     except Exception as e: log.error(f"❌ BG HF upload error: {e}")
     try: update_and_save_status(push_hf=True)
@@ -3227,8 +3000,8 @@ def round_watchdog():
                         round_state["round_start_time"] = time.time()
                         round_state["participating_clients"] = {}
                         _persist_round_state()
-            elif _should_periodic_hf_upload(time.time()):
-                globals()["_last_periodic_hf_attempt"] = time.time()
+            elif UPLOADER.due(time.time()):
+                UPLOADER.last_attempt = time.time()
                 log.info(f"🤗 Triggering periodic HF bf16 sync (step={MODEL.step}, hfStep={PUBLISHED.step}, lag={MODEL.step - PUBLISHED.step})")
                 threading.Thread(target=_bg_hf_upload_and_status, daemon=True).start()
         except Exception as e:
@@ -4014,8 +3787,7 @@ app.include_router(pool_admin_router.router)
 app.state.model_files = CHECKPOINTS.files
 app.include_router(model_router.router)
 app.state.server_info = ServerInfo(version=SERVER_VERSION, started_at=time.time())
-app.state.model_spec = ModelSpec(version=MODEL_VERSION, config=MODEL_CONFIG, size=MODEL_SIZE,
-                                 engram_size=ENG_PARAMS, engram_dim=ENG_DIM)
+app.state.model_spec = MODEL_SPEC
 app.state.hub = Hub(repo_id=HF_REPO_ID, enabled=HF_ENABLED, upload_interval_hours=HF_UPLOAD_INTERVAL_HOURS,
                     direct_downloads=lambda: bool(DOWNLOADS.metadata()))
 app.state.weight_norm = WEIGHT_NORM
@@ -4417,13 +4189,13 @@ def reload_checkpoint(step: int = -1):
             CHECKPOINTS.save()
         finally:
             if _wl is not None: _wl.release()
-    sync_huggingface_state(); update_and_save_status(push_hf=True)
+    UPLOADER.sync(); update_and_save_status(push_hf=True)
     return {"status": "reloaded", "step": MODEL.step}
 
 @app.post("/api/admin/push_hf", dependencies=[Depends(require_admin)])
 def force_hf_push():
     PUBLISHED.last_upload = 0
-    ok = upload_to_huggingface()
+    ok = UPLOADER.upload()
     update_and_save_status(push_hf=True)
     return {"status": "uploaded" if ok else "failed"}
 
@@ -4457,7 +4229,7 @@ def admin_promote_ema(push: int = 1):
     pushed = False
     if push:
         PUBLISHED.last_upload = 0
-        pushed = bool(upload_to_huggingface())
+        pushed = bool(UPLOADER.upload())
         update_and_save_status(push_hf=True)
     else:
         update_and_save_status(push_hf=False)
@@ -4519,7 +4291,7 @@ def admin_reset(push: int = 1):
             if _wl is not None: _wl.release()
     CHECKPOINTS.save()
     if push:
-        sync_huggingface_state(); update_and_save_status(push_hf=True)
+        UPLOADER.sync(); update_and_save_status(push_hf=True)
     else:
         update_and_save_status(push_hf=False)
     return {"status": "reset", "pushedToHuggingFace": bool(push), "globalStep": MODEL.step}
@@ -4555,7 +4327,7 @@ def admin_reset_run(dataset: int = 1, pools_and_round: int = 1, push: int = 0):
     except Exception: pass
     CHECKPOINTS.save()
     if push:
-        sync_huggingface_state(); update_and_save_status(push_hf=True)
+        UPLOADER.sync(); update_and_save_status(push_hf=True)
     else:
         update_and_save_status(push_hf=False)
     log.warning(f"🔁 admin reset_run: {cleared} push={bool(push)}")
@@ -4632,7 +4404,7 @@ def admin_restore_from_hf(revision: str = "", step: int = -1):
                 log.info(f"🧠 Restored engram step {step}")
     except Exception as e: log.warning(f"⚠️ Engram restore skipped: {e}")
     CHECKPOINTS.save()
-    pushed = upload_to_huggingface()
+    pushed = UPLOADER.upload()
     try: update_and_save_status(push_hf=True)
     except Exception as e: log.error(f"status: {e}")
     wte_norm = flat_norm(MODEL.weights[:MODEL_CONFIG["vocabSize"] * MODEL_CONFIG["dim"]])
@@ -4702,7 +4474,7 @@ async def startup():
             log.info("🧹 Cleared old bf16 snapshot files")
     except Exception: pass
     AVERAGE.load_counters()
-    sync_huggingface_state(); update_and_save_status(push_hf=True)
+    UPLOADER.sync(); update_and_save_status(push_hf=True)
     log.info("=" * 60)
     log.info(f"🚀 CrowdGPT Coordinator on port {PORT} (v2.3 solo-rematch + optim-normalize)")
     log.info(f"⏱️  Round: {round_state['round_duration_hours']}h")

@@ -137,9 +137,8 @@ class ServerTargetLrContractTests(unittest.TestCase):
         self.assertIn("CROWDGPT_TARGET_LR", src)
         self.assertIn("X-Client-Target-Lr", src)
         self.assertIn('"targetLr": pool.get("target_lr")', src)
-        # Ensure recent RAM fix remains intact
+        # Ensure recent RAM fix remains intact (exporting without a copy: test_hub_uploader.py)
         self.assertIn("CROWDGPT_MALLOC_TUNE", src)
-        self.assertIn("def _save_flat_safetensors_torch(", src)
 
 
 if __name__ == "__main__":
