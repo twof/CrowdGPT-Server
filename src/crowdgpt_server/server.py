@@ -161,6 +161,7 @@ from crowdgpt_server.bans import byzantine_flag_counts
 from crowdgpt_server.client_version import ClientVersionGate
 from crowdgpt_server.admin import accounts as account_admin_router, geo as geo_admin_router, moderation as moderation_router, pools as pool_admin_router, rounds as round_admin_router
 from crowdgpt_server.admin import disk as disk_admin_router, model as model_admin_router
+from crowdgpt_server.admin.purge import WorkPurge
 from crowdgpt_server.admin.weights import WeightAdmin
 from crowdgpt_server.admin.dependencies import Coordinator
 from crowdgpt_server.aggregation.anchor import Anchor
@@ -169,7 +170,6 @@ from crowdgpt_server.aggregation.momentum import OuterMomentum
 from crowdgpt_server.aggregation.queue import AggregationQueue
 from crowdgpt_server.aggregation.step import AggregationStep
 from crowdgpt_server.auth import router as auth_router
-from crowdgpt_server.auth.dependencies import user_id_from_key
 from crowdgpt_server.public_records import router as records_router
 from crowdgpt_server.crosschecks.flags import ByzantineFlags
 from crowdgpt_server.crosschecks.gate import CrossCheckGate
@@ -178,7 +178,6 @@ from crowdgpt_server.crosschecks.pools import PoolCrossCheck
 from crowdgpt_server.crosschecks.verdicts import PoolVerdicts
 from crowdgpt_server.dataset.chunks import ChunkSchedule, find_hf_chunks, find_local_chunks
 from crowdgpt_server.dataset.state import DatasetState
-from crowdgpt_server.deltas.files import read_metadata
 from crowdgpt_server.deltas.merge import DeltaMerger
 from crowdgpt_server.dependencies import Settings
 from crowdgpt_server.boot_log import BootLog
@@ -950,40 +949,6 @@ CODEC_GATE = CodecGate(DeltaCodecs(base=CLIENT_CODEC, sparse_frac=CLIENT_SPARSE_
 def ban_subnet(ip: str, reason: str, hours: int = 24):
     bans.ban_subnet(PUB, ip, reason, hours)
 
-def _purge_user_work(user_id: str) -> int:
-    """Drop a banned user's pending deltas and pool seats. Returns how many deltas were dropped."""
-    purged = 0
-    with shard_lock:
-        kept = []
-        for p in round_state["pending_deltas"]:
-            m = read_metadata(p)
-            if m and user_id_from_key(m.get("nodeKey", "")) == user_id:
-                try: os.remove(p)
-                except Exception: pass
-                purged += 1
-            else: kept.append(p)
-        round_state["pending_deltas"] = kept
-    with pool_lock:
-        for pid, pool in list(pools.items()):
-            if pool["status"] == "forming":
-                gone = [c for c in pool["clients"] if user_id_from_key(c) == user_id]
-                for c in gone:
-                    pool["clients"].remove(c)
-                    if client_pool_map.get(c) == pid: client_pool_map.pop(c, None)
-                if gone and not pool["clients"]:
-                    pools.pop(pid, None); POOL_STORE.removed(pid)
-                elif gone:
-                    POOL_STORE.joined(pool, pool["clients"][0])
-            for ck in list(pool["deltas"].keys()):
-                if user_id_from_key(ck) == user_id:
-                    try: os.remove(pool["deltas"][ck])
-                    except Exception: pass
-                    del pool["deltas"][ck]
-                    purged += 1
-    return purged
-
-
-
 # ============ DATASET ============
 CHUNKS = ChunkSchedule(DATASET, lock=shard_lock, cache_file=DATASET_CACHE_FILE, config=FL_CONFIG,
                        fallback_total=max(0, int(DATASET_CONFIG.get("totalChunks", 0) or 0)),
@@ -1222,7 +1187,7 @@ app.state.country_lookup = COUNTRY_LOOKUP
 app.state.live_clients = LIVE_CLIENTS
 app.include_router(geo_router.router)
 app.state.coordinator = Coordinator(round_state=round_state, round_lock=shard_lock,
-                                    persist_round_state=ROUNDS.save, purge_user_work=_purge_user_work,
+                                    persist_round_state=ROUNDS.save, purge_user_work=WorkPurge(POOLS, round_state, store=POOL_STORE, lock=shard_lock).purge,
                                     persist_pool_removed=POOL_STORE.removed,
                                     refresh_status=lambda: STATUS_FILES.write(push_hf=False), power_config=POWER)
 app.state.public_url = HARDEN["PUBLIC_URL"]
