@@ -28,6 +28,8 @@ from crowdgpt_server.aggregation.weighting import round_ref_steps, step_scale
 from crowdgpt_server.deltas.files import delta_opt_steps, pool_delta_stats
 from crowdgpt_server.deltas.merge import DeltaMerger
 from crowdgpt_server.krum_stream import open_delta
+from crowdgpt_server.model.init import expected_init_norm  # noqa: E402
+from crowdgpt_server.model.layout import calculate_model_size, flat_ln_slices  # noqa: E402
 from crowdgpt_server.model.state import ModelState
 
 
@@ -92,7 +94,6 @@ class AggregationV2Test(unittest.TestCase):
                        "MAX_DELTA_APPLY_NORM": 12000.0},
             HARDEN={**server.HARDEN, "LOSS_CHECK_MODE": "on",
                     "MIN_FREE_DISK_UPLOAD_BYTES": 0},
-            INIT_MODE=server.INIT_MODE,
             CROWDGPT_AGG_MODE="round",
             MOMENTUM=OuterMomentum(Path(self.tmp) / "outer_momentum.f32", model_size=MODEL_SIZE, config=server.MODEL_CONFIG, default=0.0,
                                    wte_default=0.0, cross_check=server.CROSS_CHECK, step_tokens=0, mem_guard=lambda *_args: True,
@@ -615,7 +616,7 @@ class AggregationV2Test(unittest.TestCase):
                 n *= s
             expected[name] = (off, n)
             off += n
-        self.assertEqual(off, server.calculate_model_size(real))
+        self.assertEqual(off, calculate_model_size(real))
         self.assertEqual(off, 657_787_392)          # = MODEL_SIZE of the shipped model
         got = {}
         for name in ("ln1.weight", "ln1.bias", "ln2.weight", "ln2.bias"):
@@ -624,25 +625,23 @@ class AggregationV2Test(unittest.TestCase):
                     got[key] = (o, n)
         for key in ("ln.weight", "ln.bias"):
             got[key] = expected[key]
-        slices = {(o, n, f) for o, n, f in server.flat_ln_slices(real)}
+        slices = {(o, n, f) for o, n, f in flat_ln_slices(real)}
         for name, (o, n) in got.items():
             fill = 1.0 if name.endswith(".weight") else 0.0
             self.assertIn((o, n, fill), slices, f"{name} at offset {o} missing from flat_ln_slices")
         self.assertEqual(len(slices), len(got))
 
     def test_expected_init_norm_matches_the_documented_init(self):
-        server.INIT_MODE = "ln_identity"
         real = self._full_model_config
-        n_ln_w = sum(n for _o, n, f in server.flat_ln_slices(real) if f == 1.0)
-        total = server.calculate_model_size(real)
+        n_ln_w = sum(n for _o, n, f in flat_ln_slices(real) if f == 1.0)
+        total = calculate_model_size(real)
         layers = real["nLayers"]
         scaled = layers * real["dim"] * (real["dim"] + real["mlpHidden"])
         full_variance = 4e-4 * (total - 2 * n_ln_w - scaled)
         residual_variance = 4e-4 * scaled / (2 * layers)
-        self.assertAlmostEqual(server.expected_init_norm(real),
+        self.assertAlmostEqual(expected_init_norm(real, "ln_identity"),
                                math.sqrt(full_variance + residual_variance + n_ln_w), places=3)
-        server.INIT_MODE = "flat"
-        self.assertAlmostEqual(server.expected_init_norm(real), 512.95, places=1)
+        self.assertAlmostEqual(expected_init_norm(real, "flat"), 512.95, places=1)
 
 
 if __name__ == "__main__":

@@ -199,7 +199,10 @@ from crowdgpt_server.model import router as model_router
 from crowdgpt_server.model.average import WeightAverage
 from crowdgpt_server.model.checkpoints import Checkpoints, ModelFiles
 from crowdgpt_server.model.dependencies import Hub, ModelSpec
-from crowdgpt_server.model.norm import WeightNorm, flat_norm
+from crowdgpt_server.model.init import FreshWeights
+from crowdgpt_server.model.layout import calculate_model_size
+from crowdgpt_server.model.norm import WeightNorm
+from crowdgpt_server.model.presets import MODEL_PRESETS, is_v17_config, normalize_model_version
 from crowdgpt_server.model.publication import PublicationState
 from crowdgpt_server.model.snapshots import WeightSnapshots
 from crowdgpt_server.model.state import ModelState
@@ -254,15 +257,6 @@ from crowdgpt_server.auth.service import AuthLimits, ResetMail
 from crowdgpt_server.auth.store import UserStore
 from crowdgpt_server.password_recovery import ResetMailer
 
-def _normalize_model_version(raw: Optional[str]) -> str:
-    """Normalize CROWDGPT_MODEL_VERSION ('v1.6' default, or 'v1.7')."""
-    v = (raw or "v1.6").strip().lower()
-    if v in ("1.6", "v1.6"):
-        return "v1.6"
-    if v in ("1.7", "v1.7"):
-        return "v1.7"
-    raise ValueError(f"Unsupported CROWDGPT_MODEL_VERSION={raw!r} (expected 'v1.6' or 'v1.7')")
-
 def _resolve_state_dir(base_dir: Path, model_version: str, env_override: str = "", data_root: str = "") -> Path:
     """Isolate non-v1.6 training state under ``runs/<version>`` so flipping CROWDGPT_MODEL_VERSION
     never collides with existing v1.6 checkpoints, momentum, EMA, dataset state, or loss history.
@@ -305,7 +299,7 @@ def _resolve_object_dir(data_dir: Path, model_version: str, env_override: str = 
 
 # Single server-side architecture switch. Defaults to 'v1.6' so Crowd-v1.7 stays
 # completely dormant until the operator flips CROWDGPT_MODEL_VERSION=v1.7.
-MODEL_VERSION = _normalize_model_version(os.getenv("CROWDGPT_MODEL_VERSION", "v1.6"))
+MODEL_VERSION = normalize_model_version(os.getenv("CROWDGPT_MODEL_VERSION", "v1.6"))
 DATA_ROOT = (os.getenv("CROWDGPT_DATA_ROOT", "") or "").strip()
 
 # ============ CONFIGURATION ============
@@ -578,43 +572,6 @@ ENGRAM_CODEC_POLICY = (os.getenv("CROWDGPT_ENGRAM_CODEC_POLICY", "prefer") or "p
 if ENGRAM_CODEC_POLICY not in ("prefer", "reject"): ENGRAM_CODEC_POLICY = "prefer"
 
 # ============ MODEL ============
-def _is_v17_config(cfg: Optional[dict]) -> bool:
-    if not cfg:
-        return False
-    return str(cfg.get("architecture") or "") == "CrowdV17" or str(cfg.get("modelVersion") or "").lower() == "v1.7"
-
-MODEL_PRESETS = {
-    "v1.6": {
-        "vocabSize": 151669, "dim": 1536, "nLayers": 24, "nHeads": 16,
-        "nKvHeads": 4, "headDim": 96, "maxSeqLen": 2048, "mlpHidden": 2560,
-        "weightTying": True, "architecture": "SotaGPT",
-        "features": {"groupedQueryAttention": True, "rotaryPositionEmbedding": True,
-                     "swiGLU": True, "weightTying": True, "chunkedAttention": True},
-    },
-    "v1.7": {
-        "modelVersion": "v1.7",
-        "architecture": "CrowdV17",
-        "vocabSize": 65536, "dim": 1536, "nLayers": 20,
-        "numEntryLayers": 6, "numCoreLayers": 8, "numExitLayers": 6,
-        "numLoops": 2, "maxLoops": 3, "effectiveLayers": 28,
-        "nHeads": 16, "nKvHeads": 4, "headDim": 96,
-        "maxSeqLen": 4096, "mlpHidden": 4352,
-        "ropeTheta": 50000.0, "rmsNormEps": 1e-6,
-        "qkNorm": True, "useLoopFilm": True, "useValueResidual": True,
-        "useDeltanet": True, "deltanetFullEvery": 4, "deltanetChunkSize": 64,
-        "mtpWeight": 0.2, "zLossWeight": 1e-4, "chunkedCeTokens": 1024,
-        "engramBuckets": 683593, "engramDim": 512, "engramLayer": 2,
-        "embShared": float(os.getenv("CROWDGPT_EMB_SHARED", "0.1")),
-        "weightTying": True,
-        "features": {
-            "groupedQueryAttention": True, "rotaryPositionEmbedding": True,
-            "swiGLU": True, "weightTying": True, "chunkedAttention": True,
-            "gatedDeltaNet": True, "loopedTransformer": True,
-            "multiTokenPrediction": True, "valueResidual": True,
-            "engram23Gram": True,
-        },
-    },
-}
 MODEL_CONFIG = dict(MODEL_PRESETS[MODEL_VERSION])
 LORA_CONFIG = {
     "FULL_RANK": MODEL_CONFIG["dim"],
@@ -641,133 +598,6 @@ DATASET_CONFIG = {
 DATASET_REFRESH_INTERVAL_S = int(os.getenv("CROWDGPT_DATASET_REFRESH_S", "1800") or "1800")
 
 
-def _v17_effective_layers(cfg: dict) -> int:
-    if cfg.get("effectiveLayers"):
-        return int(cfg["effectiveLayers"])
-    n_entry = int(cfg.get("numEntryLayers", 6))
-    n_core = int(cfg.get("numCoreLayers", 8))
-    n_exit = int(cfg.get("numExitLayers", 6))
-    n_loops = int(cfg.get("numLoops", 2))
-    return n_entry + n_core * n_loops + n_exit
-
-
-def _v17_param_layout(cfg: dict):
-    """Exact flat parameter walk matching HF CrowdV17ForCausalLM.core_named_parameters().
-
-    Returns list of ``(offset, numel, kind, value)`` where:
-      - ``kind == "rand"``     : N(0, 0.02)
-      - ``kind == "res"``      : N(0, 0.02 / sqrt(2 * effective_layers))
-      - ``kind == "eng_proj"`` : N(0, 0.01)  (gain 0.5 relative to 0.02)
-      - ``kind == "const"``    : filled uniformly with ``value``
-    """
-    d = int(cfg["dim"])
-    h = int(cfg.get("mlpHidden", 4352))
-    hd = int(cfg["headDim"])
-    nh = int(cfg["nHeads"])
-    nkv = int(cfg["nKvHeads"])
-    n_entry = int(cfg.get("numEntryLayers", 6))
-    n_core = int(cfg.get("numCoreLayers", 8))
-    n_exit = int(cfg.get("numExitLayers", 6))
-    max_loops = int(cfg.get("maxLoops", 3))
-    use_film = bool(cfg.get("useLoopFilm", True))
-    use_vres = bool(cfg.get("useValueResidual", True))
-    qk_norm = bool(cfg.get("qkNorm", True))
-    use_dn = bool(cfg.get("useDeltanet", True))
-    dn_every = int(cfg.get("deltanetFullEvery", 4))
-    eng_buckets = int(cfg.get("engramBuckets", 683593))
-    eng_dim = int(cfg.get("engramDim", 512))
-
-    out = []
-    off = 0
-
-    def _add(n: int, kind: str, val: float = 0.0):
-        nonlocal off
-        out.append((off, n, kind, val))
-        off += n
-
-    # 1. embed_tokens.weight (strictly index 0 for wte momentum decoupling & embShared)
-    _add(int(cfg["vocabSize"]) * d, "rand")
-
-    def _add_block(is_core: bool, is_dn: bool, accept_vres: bool):
-        if is_core and use_film:
-            _add(max_loops * d, "const", 0.0)        # loop_film_attn
-            _add(max_loops * d, "const", 0.0)        # loop_film_mlp
-        if (not is_dn) and use_vres and accept_vres:
-            _add(1, "const", 0.5)                    # v_res_alpha
-        _add(d, "const", 1.0)                        # norm1.weight
-        _add(d, "const", 1.0)                        # norm2.weight
-        qkv_d = nh * hd
-        if is_dn:
-            _add(qkv_d * d, "rand")                  # deltanet.q_proj.weight
-            _add(qkv_d * d, "rand")                  # deltanet.k_proj.weight
-            _add(qkv_d * d, "rand")                  # deltanet.v_proj.weight
-            _add(qkv_d * d, "rand")                  # deltanet.g_proj.weight
-            _add(nh * d, "rand")                     # deltanet.alpha_proj.weight
-            _add(nh, "const", 2.8)                   # deltanet.alpha_proj.bias
-            _add(nh * d, "rand")                     # deltanet.beta_proj.weight
-            _add(nh, "const", -1.6)                  # deltanet.beta_proj.bias
-            _add(hd, "const", 1.0)                   # deltanet.o_norm.weight
-            _add(d * qkv_d, "res")                   # deltanet.proj.weight
-        else:
-            _add(qkv_d * d, "rand")                  # q_proj.weight
-            _add((nkv * hd) * d, "rand")             # k_proj.weight
-            _add((nkv * hd) * d, "rand")             # v_proj.weight
-            _add(d * qkv_d, "res")                   # o_proj.weight
-            if qk_norm:
-                _add(hd, "const", 1.0)               # q_norm.weight
-                _add(hd, "const", 1.0)               # k_norm.weight
-        _add(h * d, "rand")                          # gate_proj.weight
-        _add(h * d, "rand")                          # up_proj.weight
-        _add(d * h, "res")                           # down_proj.weight
-
-    # 2. entry_blocks, core_blocks, exit_blocks
-    for i in range(n_entry):
-        _add_block(False, False, i > 0)
-    for i in range(n_core):
-        is_dn = use_dn and ((i + 1) % dn_every != 0)
-        _add_block(True, is_dn, True)
-    for _ in range(n_exit):
-        _add_block(False, False, True)
-
-    # 3. loop_cond
-    _add(max_loops * d, "const", 0.0)                # loop_cond.loop_emb
-    _add(max_loops, "const", 0.8)                    # loop_cond.loop_alpha
-    _add(d, "const", 1.0)                            # loop_cond.loop_norm.weight
-
-    # 4. final RMSNorm
-    _add(d, "const", 1.0)                            # norm.weight
-
-    # 5. mtp_head
-    _add(d, "const", 1.0)                            # mtp_head.norm_h.weight
-    _add(d, "const", 1.0)                            # mtp_head.norm_e.weight
-    _add(d * (2 * d), "rand")                        # mtp_head.proj.weight
-    _add(d, "const", 1.0)                            # mtp_head.out_norm.weight
-
-    # 6. engram core projections (engram.table lives separately in engram_bf16)
-    if eng_buckets > 0:
-        _add(1, "const", 0.0)                        # engram.gate
-        _add(eng_dim, "const", 1.0)                  # engram.norm.weight
-        _add(d * eng_dim, "eng_proj", 0.5)           # engram.proj.weight (std=0.01)
-
-    if not cfg.get("weightTying", True):
-        _add(int(cfg["vocabSize"]) * d, "rand")      # untied lm_head.weight
-    return out
-
-
-def calculate_model_size(cfg: dict) -> int:
-    if _is_v17_config(cfg):
-        layout = _v17_param_layout(cfg)
-        return (layout[-1][0] + layout[-1][1]) if layout else 0
-    size = cfg["vocabSize"] * cfg["dim"]
-    for _ in range(cfg["nLayers"]):
-        d = cfg["dim"]
-        size += d * 2 + d * (cfg["nHeads"] * cfg["headDim"]) + d * (cfg["nKvHeads"] * cfg["headDim"]) * 2 + d * d + d * 2
-        mlp_hidden = cfg.get("mlpHidden", 4 * d)
-        size += d * mlp_hidden * 2 + mlp_hidden * d
-    size += cfg["dim"] * 2
-    if not cfg.get("weightTying", False): size += cfg["dim"] * cfg["vocabSize"]
-    return size
-
 MODEL_SIZE = calculate_model_size(MODEL_CONFIG)
 log.info(f"🧮 {MODEL_CONFIG['architecture']} ({MODEL_VERSION}) size: {MODEL_SIZE:,} params (~{MODEL_SIZE*4/1024/1024:.2f} MB FP32)")
 ENG_NUM_BUCKETS = int(MODEL_CONFIG.get("engramBuckets", 227865))
@@ -783,110 +613,7 @@ log.info(f"🧠 Engram size: {ENG_PARAMS:,} params ({ENG_NUM_BUCKETS:,} x {ENG_D
 INIT_MODE = (os.getenv("CROWDGPT_INIT_MODE", "ln_identity") or "ln_identity").strip().lower()
 if INIT_MODE not in ("ln_identity", "flat"): INIT_MODE = "ln_identity"
 
-def flat_ln_slices(cfg: dict):
-    """(offset, numel, fill) of every constant-initialized norm/gate/bias slice in flat weights.
-
-    For SotaGPT: LayerNorm weight=1.0 / bias=0.0 in client `named_parameters()` order.
-    For CrowdV17: RMSNorm weights=1.0, zero-filled FiLM/loop_emb/engram.gate, plus exact
-    constant biases/gates (`v_res_alpha=0.5`, `alpha_proj.bias=2.8`, `beta_proj.bias=-1.6`,
-    `loop_alpha=0.8`).
-    """
-    if _is_v17_config(cfg):
-        return [(off, n, val) for off, n, kind, val in _v17_param_layout(cfg) if kind == "const"]
-    d = cfg["dim"]; h = cfg.get("mlpHidden", 4 * d)
-    hd = cfg["headDim"]; nh = cfg["nHeads"]; nkv = cfg["nKvHeads"]
-    out = []
-    off = cfg["vocabSize"] * d
-    for _ in range(cfg["nLayers"]):
-        out.append((off, d, 1.0)); off += d          # ln1.weight
-        out.append((off, d, 0.0)); off += d          # ln1.bias
-        off += d * nh * hd + d * nkv * hd * 2 + d * d
-        out.append((off, d, 1.0)); off += d          # ln2.weight
-        out.append((off, d, 0.0)); off += d          # ln2.bias
-        off += d * h * 2 + h * d
-    out.append((off, d, 1.0)); off += d              # ln.weight
-    out.append((off, d, 0.0)); off += d              # ln.bias
-    assert off == calculate_model_size(cfg), (off, calculate_model_size(cfg))
-    return out
-
-
-def flat_residual_out_slices(cfg: dict):
-    """(offset, numel) of the projections that write back into the residual stream.
-
-    Same walk as flat_ln_slices, returning attention out-proj (`wo` / `o_proj` / `deltanet.proj`)
-    and MLP out-proj (`w3` / `down_proj`) scaled by `1/sqrt(2*effective_layers)`.
-    """
-    if _is_v17_config(cfg):
-        return [(off, n) for off, n, kind, _ in _v17_param_layout(cfg) if kind == "res"]
-    d = cfg["dim"]; h = cfg.get("mlpHidden", 4 * d)
-    hd = cfg["headDim"]; nh = cfg["nHeads"]; nkv = cfg["nKvHeads"]
-    out = []
-    off = cfg["vocabSize"] * d
-    for _ in range(cfg["nLayers"]):
-        off += d + d                       # ln1.weight, ln1.bias
-        off += d * nh * hd + d * nkv * hd * 2      # q, k, v
-        out.append((off, d * d)); off += d * d     # o
-        off += d + d                       # ln2.weight, ln2.bias
-        off += d * h * 2                   # w1, w2
-        out.append((off, h * d)); off += h * d     # w3
-    # the walk stops before the final ln.weight/ln.bias, which flat_ln_slices covers
-    assert off + 2 * d == calculate_model_size(cfg), (off, calculate_model_size(cfg))
-    assert len(out) == 2 * cfg["nLayers"]
-    return out
-
-
-def flat_extra_scaled_slices(cfg: dict):
-    """(offset, numel, gain) of non-residual projections with custom init std (e.g. v1.7 engram.proj std=0.01)."""
-    if _is_v17_config(cfg):
-        return [(off, n, val) for off, n, kind, val in _v17_param_layout(cfg) if kind == "eng_proj"]
-    return []
-
-
-def residual_init_gain(cfg: dict) -> float:
-    """1/sqrt(2*effective_layers): the residual-output scale that keeps ||x|| flat across depth."""
-    eff_layers = _v17_effective_layers(cfg) if _is_v17_config(cfg) else cfg["nLayers"]
-    return 1.0 / math.sqrt(2.0 * max(1, eff_layers))
-
-
-def expected_init_norm(cfg: dict, mode: Optional[str] = None) -> float:
-    """‖W‖ a fresh run should report from its initialisation (G0)."""
-    mode = (mode or INIT_MODE)
-    total = calculate_model_size(cfg)
-    if mode == "flat":
-        return math.sqrt(4e-4 * total)
-    slices = flat_ln_slices(cfg)
-    const_n = sum(n for _o, n, _f in slices)
-    const_sq = sum(n * (float(f) * float(f)) for _o, n, f in slices)
-    var = 4e-4 * (total - const_n)
-    if mode == "ln_identity":
-        # the residual out-projections no longer carry the full 4e-4 variance
-        g = residual_init_gain(cfg)
-        scaled = sum(n for _o, n in flat_residual_out_slices(cfg))
-        var += 4e-4 * (g * g - 1.0) * scaled
-        for _o, n, eg in flat_extra_scaled_slices(cfg):
-            var += 4e-4 * (eg * eg - 1.0) * n
-    return math.sqrt(var + const_sq)
-
-
 WEIGHT_NORM = WeightNorm()
-
-def build_init_weights(cfg: Optional[dict] = None, mode: Optional[str] = None):
-    """The exact buffer a fresh run starts from (seeded, so it is reproducible)."""
-    cfg = cfg or MODEL_CONFIG
-    mode = (mode or INIT_MODE)
-    total = calculate_model_size(cfg)
-    torch.manual_seed(42)
-    w = (torch.randn(total) * 0.02).float()
-    if mode == "ln_identity":
-        g = residual_init_gain(cfg)
-        for off, n in flat_residual_out_slices(cfg):
-            w[off:off + n] *= g
-        for off, n, eg in flat_extra_scaled_slices(cfg):
-            w[off:off + n] *= eg
-        for off, n, fill in flat_ln_slices(cfg):
-            w[off:off + n] = fill
-    return w
-
 
 # ============ MEMORY GUARDS ============
 def _rss_mb() -> float:
@@ -1094,6 +821,7 @@ active_clients: Dict[str, float] = {}
 client_hardware: Dict[str, dict] = {}
 
 MODEL = ModelState()
+FRESH_WEIGHTS = FreshWeights(MODEL, config=MODEL_CONFIG, engram_size=ENG_PARAMS, mode=INIT_MODE)
 # Default 1 preserves minimal disk footprint; disk-backed snapshots use ~0 MB anonymous RAM
 # even when many slow clients stream overlapping steps simultaneously.
 SNAPSHOT_RING_MAX = max(1, int(os.getenv("CROWDGPT_SNAPSHOT_RING", "1")))
@@ -1552,27 +1280,6 @@ LIFECYCLE = PoolLifecycle(POOLS, LIVE_CLIENTS, rescue=RESCUE, activate=ACTIVATOR
                           model_version=MODEL_VERSION, complete=COMPLETION.spawn)
 
 # ============ MODEL WEIGHTS ============
-def initialize_model():
-    MODEL.weights = build_init_weights()
-    # Deterministic: a fresh run must reproduce the published engram checksum.
-    # Without this the table was a different draw on every cold start, so the
-    # "verify against the SHA-256" promise in the README could never hold, and two
-    # servers booted from the same empty state disagreed on the engram base its
-    # clients compute their sparse deltas against.
-    # NOTE: this only affects a cold start. CHECKPOINTS.load_engram() replaces it from
-    # the checkpoint right after, so a live run is untouched.
-    # Distinct seed from build_init_weights() (seed 42) so the first 151,669 engram
-    # rows do not start bit-for-bit identical to wte.weight.
-    torch.manual_seed(43)
-    engram_init_std = 0.01 if _is_v17_config(MODEL_CONFIG) else 0.02
-    MODEL.engram_weights = (torch.randn(ENG_PARAMS) * engram_init_std).float()
-    wn = flat_norm(MODEL.weights)
-    exp = expected_init_norm(MODEL_CONFIG)
-    log.info(f"🎲 initialized {MODEL_SIZE:,} base + {ENG_PARAMS:,} engram weights (FP32 master), "
-             f"mode={INIT_MODE}, ‖W‖={wn:.2f} (expected ≈{exp:.2f})")
-    if abs(wn - exp) > 0.5:
-        log.warning(f"⚠️ G0 init check failed: ‖W‖={wn:.2f}, expected ≈{exp:.2f} for mode={INIT_MODE}")
-
 # ============ HUGGINGFACE UPLOAD ============
 PUBLISHED = PublicationState()
 
@@ -1593,7 +1300,7 @@ BLOCK_COORDINATOR_WEIGHT_STREAMS = os.getenv("CROWDGPT_BLOCK_COORDINATOR_WEIGHT_
 MODEL_SPEC = ModelSpec(version=MODEL_VERSION, config=MODEL_CONFIG, size=MODEL_SIZE, engram_size=ENG_PARAMS, engram_dim=ENG_DIM)
 UPLOADER = WeightUploader(
     repo=HUB_REPO, downloads=DOWNLOADS, published=PUBLISHED, api=lambda: HfApi(token=HF_TOKEN),
-    model=MODEL, spec=MODEL_SPEC, looped=_is_v17_config(MODEL_CONFIG), engram_buckets=ENG_NUM_BUCKETS, average=AVERAGE,
+    model=MODEL, spec=MODEL_SPEC, looped=is_v17_config(MODEL_CONFIG), engram_buckets=ENG_NUM_BUCKETS, average=AVERAGE,
     latest_checkpoint=LATEST_CHECKPOINT_FILE, work_dir=CHECKPOINT_DIR, data_dir=DATA_DIR,
     round_state=round_state, queue_lock=AGG_QUEUE.lock, publog=PUB,
     fp32_hours=HF_FP32_UPLOAD_HOURS, average_hours=WEIGHT_EMA_UPLOAD_HOURS,
@@ -1687,7 +1394,7 @@ FINALIZER = UploadFinalizer(
 
 # ============ FASTAPI + /fl/* ENDPOINTS ============
 LIFESPAN = ServerLifespan(
-    chunks=CHUNKS, users=USERS, checkpoints=CHECKPOINTS, ratchet=RATCHET, model=MODEL, initialize_model=initialize_model, snapshots=SNAPSHOTS,
+    chunks=CHUNKS, users=USERS, checkpoints=CHECKPOINTS, ratchet=RATCHET, model=MODEL, initialize_model=FRESH_WEIGHTS.fill, snapshots=SNAPSHOTS,
     momentum=MOMENTUM, countries=COUNTRIES, rounds=ROUNDS, live=LIVE_CLIENTS, pools=POOLS, queue=AGG_QUEUE, average=AVERAGE, uploader=UPLOADER,
     status_files=STATUS_FILES, publog=PUB, round_config=ROUND_CONFIG, deltas=DELTA_TEMP_DIR, upload_dir=UPLOAD_DIR, work=WORK_TMP,
     boot_log=BootLog(port=PORT, live=LIVE_CLIENTS, dataset=DATASET, codecs=CODEC_GATE.codecs, versions=CLIENT_VERSIONS, model_size=MODEL_SIZE,
@@ -1735,7 +1442,7 @@ app.state.status_files = STATUS_FILES
 app.state.weight_admin = WeightAdmin(
     model=MODEL, checkpoints=CHECKPOINTS, momentum=MOMENTUM, average=AVERAGE, snapshots=SNAPSHOTS, ratchet=RATCHET, budget=BUDGET,
     weight_norm=WEIGHT_NORM, stats=RUN_STATS, round_state=round_state, dataset=DATASET, chunks=CHUNKS, pools=POOLS, tickets=TICKETS.by_client,
-    init_weights=lambda: build_init_weights(), fetch=_fetch_published, persist_round=ROUNDS.save,
+    init_weights=FRESH_WEIGHTS.base_weights, fetch=_fetch_published, persist_round=ROUNDS.save,
     queue_lock=AGG_QUEUE.lock, shard_lock=shard_lock, weights_lock=weights_lock, stats_lock=stats_lock,
     drop_cache=_drop_page_cache, trim_heap=_trim_heap)
 app.include_router(model_admin_router.router)
