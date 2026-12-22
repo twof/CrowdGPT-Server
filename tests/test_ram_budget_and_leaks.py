@@ -2,34 +2,24 @@
 
 Covers:
 1. Disk-backed bf16 weight snapshots: see test_weight_snapshots.py.
-2. Container-aware `_avail_mem_gb()` (cgroup / CROWDGPT_MEM_LIMIT_GB) and 12 GB-safe
-   HF upload guard thresholds.
+2. Container-aware memory limits: see test_memory.py.
 3. Streaming chunked engram tail write, pool merge, and round aggregation
    (multi-chunk, multi-band, unsorted indices, row-norm clipping, NaN/Inf
    filtering, trust ramp) matching the exact mathematical reference.
 4. Chunked `krum_stream.streaming_pairwise_sq_l2` for dense, mixed sparse+dense,
    and corrupt/NaN peers without holding full fp32 vectors simultaneously.
-5. Zero-copy checkpoint loading and `gc.collect()`
-   heap-trim hygiene.
 """
 
-import ast
 import json
-import os
 import struct
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Optional
 from unittest import mock
 
 import numpy as np
 
-from server_source import SERVER_PY
-SOURCE = SERVER_PY.read_text(encoding="utf-8")
-TREE = ast.parse(SOURCE, filename=str(SERVER_PY))
 
 
 try:
@@ -39,20 +29,6 @@ try:
     HAS_TORCH = True
 except ImportError:
     HAS_TORCH = False
-
-
-def _load_server_funcs(names, ns):
-    body = []
-    for node in TREE.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names:
-            node.decorator_list = []
-            body.append(node)
-    found = {n.name for n in body}
-    missing = set(names) - found
-    if missing:
-        raise AssertionError(f"Missing functions in server.py: {sorted(missing)}")
-    exec(compile(ast.Module(body=body, type_ignores=[]), str(SERVER_PY), "exec"), ns)
-    return ns
 
 
 @unittest.skipUnless(HAS_TORCH, "needs torch")
@@ -230,42 +206,6 @@ class ChunkedKrumPairwiseTests(unittest.TestCase):
         self.assertAlmostEqual(float(dist[0, 1]), float(((q0 - q1) ** 2).sum()), places=2)
         self.assertAlmostEqual(float(dist[0, 2]), float(sq[0]), places=2)
         self.assertAlmostEqual(float(dist[1, 2]), float(sq[1]), places=2)
-
-
-class MemoryGuardsAndTelemetryTests(unittest.TestCase):
-    def test_avail_mem_gb_respects_env_limit_and_cgroup_helper(self):
-        ns = _load_server_funcs(("_avail_mem_gb",), {
-            "os": os, "Optional": Optional,
-            "_HAS_PSUTIL": False,
-            "_cgroup_avail_mem_gb": lambda: 7.2,
-            "_rss_mb": lambda: 5120.0,  # 5.0 GiB
-        })
-        old = os.environ.get("CROWDGPT_MEM_LIMIT_GB")
-        try:
-            os.environ["CROWDGPT_MEM_LIMIT_GB"] = "12"
-            # min(cgroup=7.2, env=12-5=7.0) == 7.0
-            self.assertAlmostEqual(ns["_avail_mem_gb"](), 7.0, places=3)
-            os.environ["CROWDGPT_MEM_LIMIT_GB"] = "0"
-            self.assertAlmostEqual(ns["_avail_mem_gb"](), 7.2, places=3)
-        finally:
-            if old is None:
-                os.environ.pop("CROWDGPT_MEM_LIMIT_GB", None)
-            else:
-                os.environ["CROWDGPT_MEM_LIMIT_GB"] = old
-
-    def test_hf_upload_guard_is_12gb_container_compatible_and_gc_trims(self):
-        self.assertIn("_cgroup_avail_mem_gb", SOURCE)
-        self.assertNotIn("torch.from_numpy(buf.copy())", SOURCE)
-        self.assertNotIn("torch.from_numpy(buf_eng.copy())", SOURCE)
-        # No bare gc.collect() without _trim_heap() on same or next line
-        lines = SOURCE.splitlines()
-        missing = []
-        for i, line in enumerate(lines):
-            if "gc.collect()" in line and "_trim_heap()" not in line:
-                nxt = lines[i + 1] if i + 1 < len(lines) else ""
-                if "_trim_heap()" not in nxt:
-                    missing.append(i + 1)
-        self.assertEqual(missing, [], f"Bare gc.collect() at lines {missing}")
 
 
 if __name__ == "__main__":

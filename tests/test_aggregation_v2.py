@@ -28,6 +28,7 @@ from crowdgpt_server.aggregation.weighting import round_ref_steps, step_scale
 from crowdgpt_server.deltas.files import delta_opt_steps, pool_delta_stats
 from crowdgpt_server.deltas.merge import DeltaMerger
 from crowdgpt_server.krum_stream import open_delta
+from crowdgpt_server.memory import drop_page_cache  # noqa: E402
 from crowdgpt_server.model.init import expected_init_norm  # noqa: E402
 from crowdgpt_server.model.layout import calculate_model_size, flat_ln_slices  # noqa: E402
 from crowdgpt_server.model.state import ModelState
@@ -97,10 +98,9 @@ class AggregationV2Test(unittest.TestCase):
             CROWDGPT_AGG_MODE="round",
             MOMENTUM=OuterMomentum(Path(self.tmp) / "outer_momentum.f32", model_size=MODEL_SIZE, config=server.MODEL_CONFIG, default=0.0,
                                    wte_default=0.0, cross_check=server.CROSS_CHECK, step_tokens=0, mem_guard=lambda *_args: True,
-                                   free_disk=server._free_disk_bytes, disk_reserve=0, drop_cache=server._drop_page_cache),
+                                   free_disk=server._free_disk_bytes, disk_reserve=0, drop_cache=drop_page_cache),
             BUDGET=RoundBudget(Path(self.tmp) / "round_tokens.json", target=1_000_000),
             ANCHOR=Anchor(),
-            _mem_guard=lambda *_args: True,
             AVERAGE=Mock(updates=0, step=0, pending=0.0, decay=lambda: 0.0, min_dt=lambda: 0.0),
             CHECKPOINTS=Mock(saved_step=None, load_model=lambda: False),
         )
