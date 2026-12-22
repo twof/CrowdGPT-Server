@@ -19,7 +19,7 @@ from crowdgpt_server import server
 print(json.dumps({
     "base": str(server.BASE_DIR.resolve()),
     "state": str(server.STATE_DIR.resolve()),
-    "users": str(server.USERS_DB_FILE.resolve()),
+    "users": str(server.PATHS.users_file.resolve()),
     "checkpoints": str(server.CHECKPOINT_DIR.resolve()),
     "public_log": str(server.PUB.base.resolve()),
     "diag": str(server._DG_BASE.resolve()),

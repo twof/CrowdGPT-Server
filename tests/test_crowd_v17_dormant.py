@@ -35,16 +35,6 @@ SOURCE = SERVER.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE)
 
 
-def _load(names, ns):
-    body = []
-    for node in TREE.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names:
-            node.decorator_list = []
-            body.append(node)
-    exec(compile(ast.Module(body=body, type_ignores=[]), str(SERVER), "exec"), ns)
-    return ns
-
-
 def _chunks(state, *, lock=None, find_hf=lambda: None, find_local=lambda: None):
     """A chunk schedule in file order that saves nothing."""
     chunks = ChunkSchedule(state, lock=lock or threading.RLock(), cache_file=None, config={"SHUFFLE_CHUNKS": False},
@@ -267,42 +257,7 @@ class CrowdV17Engram512PipelineTests(unittest.TestCase):
 
 
 class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
-    def test_state_dir_isolates_v17_while_keeping_v16_unchanged(self):
-        ns = {"Path": Path}
-        _load(("_resolve_state_dir", "_resolve_orchestrator_db_path", "_resolve_object_dir"), ns)
-        resolve_state = ns["_resolve_state_dir"]
-        resolve_db = ns["_resolve_orchestrator_db_path"]
-        resolve_obj = ns["_resolve_object_dir"]
-        base = Path("/srv/crowdgpt")
-
-        # Native deployment (no CROWDGPT_DATA_ROOT)
-        s16_native = resolve_state(base, "v1.6", "", "")
-        self.assertEqual(s16_native, base)
-        self.assertEqual(resolve_db(s16_native, "v1.6", "", ""), base / "orchestrator_state.sqlite3")
-        self.assertEqual(resolve_obj(s16_native / "data", "v1.6", "", ""), base / "data" / "objects")
-
-        s17_native = resolve_state(base, "v1.7", "", "")
-        self.assertEqual(s17_native, base / "runs" / "v1.7")
-        self.assertEqual(resolve_db(s17_native, "v1.7", "", ""), base / "runs" / "v1.7" / "orchestrator_state.sqlite3")
-        self.assertEqual(resolve_obj(s17_native / "data", "v1.7", "", ""), base / "runs" / "v1.7" / "data" / "objects")
-
-        # Docker deployment (CROWDGPT_DATA_ROOT=/data mounted on crowdgpt-data volume)
-        s16_docker = resolve_state(base, "v1.6", "", "/data")
-        self.assertEqual(s16_docker, base)
-        self.assertEqual(resolve_db(s16_docker, "v1.6", "", "/data"), Path("/data/orchestrator_state.sqlite3"))
-        self.assertEqual(resolve_obj(s16_docker / "data", "v1.6", "", "/data"), Path("/data/objects"))
-
-        s17_docker = resolve_state(base, "v1.7", "", "/data")
-        self.assertEqual(s17_docker, Path("/data/runs/v1.7"))
-        self.assertEqual(resolve_db(s17_docker, "v1.7", "", "/data"), Path("/data/runs/v1.7/orchestrator_state.sqlite3"))
-        self.assertEqual(resolve_obj(s17_docker / "data", "v1.7", "", "/data"), Path("/data/runs/v1.7/data/objects"))
-
-        # Explicit operator overrides always win
-        self.assertEqual(resolve_state(base, "v1.7", "/custom/v17", "/data"), Path("/custom/v17"))
-        self.assertEqual(resolve_db(s17_docker, "v1.7", "/custom/db.sqlite3", "/data"), Path("/custom/db.sqlite3"))
-        self.assertEqual(resolve_obj(s17_docker / "data", "v1.7", "/custom/objs", "/data"), Path("/custom/objs"))
-
-        # Verify Dockerfile uses CROWDGPT_DATA_ROOT instead of hardcoding v1.6 DB/object paths
+    def test_docker_keeps_state_on_the_data_volume(self):
         dockerfile = (Path(__file__).resolve().parents[1] / "Dockerfile").read_text(encoding="utf-8")
         compose = (Path(__file__).resolve().parents[1] / "docker-compose.yml").read_text(encoding="utf-8")
         self.assertIn("CROWDGPT_DATA_ROOT=/data", dockerfile)

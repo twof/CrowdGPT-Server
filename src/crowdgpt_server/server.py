@@ -124,7 +124,6 @@ _dg_log("=" * 72)
 import os, time, secrets, threading
 import math, shutil, tempfile, re
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Dict, List
 
 import logging
@@ -250,75 +249,22 @@ from crowdgpt_server.publishing.uploader import WeightUploader
 from crowdgpt_server.auth.service import AuthLimits, ResetMail
 from crowdgpt_server.auth.store import UserStore
 from crowdgpt_server.password_recovery import ResetMailer
-
-def _resolve_state_dir(base_dir: Path, model_version: str, env_override: str = "", data_root: str = "") -> Path:
-    """Isolate non-v1.6 training state under ``runs/<version>`` so flipping CROWDGPT_MODEL_VERSION
-    never collides with existing v1.6 checkpoints, momentum, EMA, dataset state, or loss history.
-    v1.6 stays on ``base_dir`` unchanged; user accounts (users.json) remain shared on ``base_dir``.
-    In Docker (where ``CROWDGPT_DATA_ROOT=/data`` is mounted on a persistent volume), non-v1.6
-    runs automatically persist under ``<data_root>/runs/<version>`` unless ``CROWDGPT_STATE_DIR``
-    explicitly overrides the directory.
-    """
-    override = (env_override or "").strip()
-    if override:
-        return Path(override)
-    if model_version == "v1.6":
-        return base_dir
-    root = (data_root or "").strip()
-    if root:
-        return Path(root) / "runs" / model_version
-    return base_dir / "runs" / model_version
-
-
-def _resolve_orchestrator_db_path(state_dir: Path, model_version: str, env_override: str = "", data_root: str = "") -> Path:
-    """Resolve SQLite orchestrator DB path without leaking Docker's v1.6 path into non-v1.6 runs."""
-    override = (env_override or "").strip()
-    if override:
-        return Path(override)
-    root = (data_root or "").strip()
-    if model_version == "v1.6" and root:
-        return Path(root) / "orchestrator_state.sqlite3"
-    return state_dir / "orchestrator_state.sqlite3"
-
-
-def _resolve_object_dir(data_dir: Path, model_version: str, env_override: str = "", data_root: str = "") -> Path:
-    """Resolve local object store path without leaking Docker's v1.6 path into non-v1.6 runs."""
-    override = (env_override or "").strip()
-    if override:
-        return Path(override)
-    root = (data_root or "").strip()
-    if model_version == "v1.6" and root:
-        return Path(root) / "objects"
-    return data_dir / "objects"
+from crowdgpt_server.paths import StatePaths
 
 # Single server-side architecture switch. Defaults to 'v1.6' so Crowd-v1.7 stays
 # completely dormant until the operator flips CROWDGPT_MODEL_VERSION=v1.7.
 MODEL_VERSION = normalize_model_version(os.getenv("CROWDGPT_MODEL_VERSION", "v1.6"))
-DATA_ROOT = (os.getenv("CROWDGPT_DATA_ROOT", "") or "").strip()
 
 # ============ CONFIGURATION ============
 PORT = 5006
 # Checkpoints, users.json, logs and the orchestrator files: CROWDGPT_HOME, else the working directory
 # (crowdgpt_server.paths). Never beside this source file.
-BASE_DIR = _dg_home()
-STATE_DIR = _resolve_state_dir(BASE_DIR, MODEL_VERSION, os.getenv("CROWDGPT_STATE_DIR", ""), DATA_ROOT)
-STATE_DIR.mkdir(parents=True, exist_ok=True)
+PATHS = StatePaths.from_env(MODEL_VERSION)
+PATHS.create()
+BASE_DIR, STATE_DIR, CHECKPOINT_DIR, DATA_DIR = PATHS.base, PATHS.state, PATHS.checkpoints, PATHS.data
+DELTA_TEMP_DIR, UPLOAD_DIR, WORK_TMP = PATHS.deltas, PATHS.uploads, PATHS.work
 if STATE_DIR.resolve() != BASE_DIR.resolve():
     PUB = PublicLog(STATE_DIR)
-CHECKPOINT_DIR = STATE_DIR / "checkpoints"
-DATA_DIR = STATE_DIR / "data"
-LATEST_CHECKPOINT_FILE = CHECKPOINT_DIR / "model_latest.bin"
-ENGRAM_CHECKPOINT_FILE = CHECKPOINT_DIR / "engram_latest.bin"
-DATASET_CACHE_FILE = DATA_DIR / "dataset_info.json"
-USERS_DB_FILE = BASE_DIR / "users.json"
-
-CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
-DATA_DIR.mkdir(parents=True, exist_ok=True)
-DELTA_TEMP_DIR = CHECKPOINT_DIR / "pending_deltas"
-DELTA_TEMP_DIR.mkdir(parents=True, exist_ok=True)
-UPLOAD_DIR = STATE_DIR / "pending_uploads"
-UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-WORK_TMP = STATE_DIR / "work_tmp"; WORK_TMP.mkdir(parents=True, exist_ok=True)
 tempfile.tempdir = str(WORK_TMP)   # NamedTemporaryFile(...) now lands here: swept at startup and by the cleanup loop
 
 # Durable orchestrator core (P1.1).  The package is optional so a deployment
@@ -340,9 +286,6 @@ else:
 ORCH = None
 OBJECT_STORE = None
 NODE_ID = None
-ORCH_DB_PATH = _resolve_orchestrator_db_path(
-    STATE_DIR, MODEL_VERSION, os.getenv("CROWDGPT_ORCHESTRATOR_DB", ""), DATA_ROOT
-)
 
 # Password recovery mail. Fill these in on the deployed copy; leave them empty in git.
 # A value written above wins; an empty value falls back to the environment (Docker/.env).
@@ -365,14 +308,11 @@ def _open_orchestrator():
         log.warning(f"⚠️ orchestrator package unavailable ({_ORCH_IMPORT_ERROR}); state is memory-only")
         return None
     try:
-        ORCH = Orchestrator.open(ORCH_DB_PATH,
+        ORCH = Orchestrator.open(PATHS.orchestrator_db,
                                  publication_jsonl=DATA_DIR / "public_rounds.jsonl",
                                  identity_path=BASE_DIR / "orchestrator_node_key.pem")
-        log.info(f"🗄️ Orchestrator state: {ORCH_DB_PATH} (SQLite WAL, schema {ORCH.store.schema_version()})")
+        log.info(f"🗄️ Orchestrator state: {PATHS.orchestrator_db} (SQLite WAL, schema {ORCH.store.schema_version()})")
         if Orchestrator is not None and "LocalObjectStore" in globals():
-            obj_dir = _resolve_object_dir(
-                DATA_DIR, MODEL_VERSION, os.getenv("CROWDGPT_OBJECT_DIR", ""), DATA_ROOT
-            )
             secret_path = BASE_DIR / "orchestrator_object_secret"
             if secret_path.exists():
                 secret = secret_path.read_bytes()
@@ -382,9 +322,9 @@ def _open_orchestrator():
                 try: os.chmod(secret_path, 0o600)
                 except OSError: pass
             OBJECT_STORE = LocalObjectStore(
-                obj_dir, secret=secret,
+                PATHS.objects, secret=secret,
                 url_base=os.getenv("CROWDGPT_OBJECT_URL_BASE", "/fl/object"))
-            log.info(f"📦 Object store: {obj_dir} (presigned PUT)")
+            log.info(f"📦 Object store: {PATHS.objects} (presigned PUT)")
         try:
             global NODE_ID
             reg = NodeRegistry(ORCH.store)
@@ -399,7 +339,7 @@ def _open_orchestrator():
             log.warning(f"⚠️ node registration failed: {e}")
         return ORCH
     except Exception as e:
-        log.error(f"❌ Could not open orchestrator state {ORCH_DB_PATH}: {e}")
+        log.error(f"❌ Could not open orchestrator state {PATHS.orchestrator_db}: {e}")
         ORCH = None
         return None
 _open_orchestrator()
@@ -911,7 +851,7 @@ TICKETS = TaskTickets(ORCH, model=MODEL, round_state=round_state, pools=POOLS, l
                       matchmaking=MATCHMAKING, max_stale_steps=CROWDGPT_MAX_STALE_STEPS)
 
 # ============ AUTH ============
-USERS = UserStore(USERS_DB_FILE, sessions_per_account=_env_int("CROWDGPT_SESSIONS_PER_ACCOUNT", 50))  # 0 = no cap
+USERS = UserStore(PATHS.users_file, sessions_per_account=_env_int("CROWDGPT_SESSIONS_PER_ACCOUNT", 50))  # 0 = no cap
 PUB.resolver = lambda uid: (USERS.db["users"].get(uid) or {}).get("username")
 stats_lock = threading.Lock()
 
@@ -950,7 +890,7 @@ def ban_subnet(ip: str, reason: str, hours: int = 24):
     bans.ban_subnet(PUB, ip, reason, hours)
 
 # ============ DATASET ============
-CHUNKS = ChunkSchedule(DATASET, lock=shard_lock, cache_file=DATASET_CACHE_FILE, config=FL_CONFIG,
+CHUNKS = ChunkSchedule(DATASET, lock=shard_lock, cache_file=PATHS.dataset_cache, config=FL_CONFIG,
                        fallback_total=max(0, int(DATASET_CONFIG.get("totalChunks", 0) or 0)),
                        find_hf=lambda: find_hf_chunks(HfApi(token=HF_TOKEN or None), DATASET_REPO_ID) if HF_AVAILABLE else None,
                        find_local=lambda: find_local_chunks(STATE_DIR / "chunks"))
@@ -984,7 +924,7 @@ POWER = {
     "JOIN_ANY_POOL": os.getenv("CROWDGPT_POWER_JOIN_ANY_POOL", "0") == "1",
 }
 
-CHECKPOINTS = Checkpoints(ModelFiles(directory=CHECKPOINT_DIR, latest=LATEST_CHECKPOINT_FILE, engram_latest=ENGRAM_CHECKPOINT_FILE,
+CHECKPOINTS = Checkpoints(ModelFiles(directory=CHECKPOINT_DIR, latest=PATHS.latest_checkpoint, engram_latest=PATHS.engram_checkpoint,
                                      size=MODEL_SIZE, engram_size=ENG_PARAMS),
                           model=MODEL, stats=RUN_STATS, config=MODEL_CONFIG, keep=FL_CONFIG["MAX_CHECKPOINTS"],
                           drop_cache=drop_page_cache, trim_heap=MEMORY.trim_heap)
@@ -1062,7 +1002,7 @@ MODEL_SPEC = ModelSpec(version=MODEL_VERSION, config=MODEL_CONFIG, size=MODEL_SI
 UPLOADER = WeightUploader(
     repo=HUB_REPO, downloads=DOWNLOADS, published=PUBLISHED, api=lambda: HfApi(token=HF_TOKEN),
     model=MODEL, spec=MODEL_SPEC, looped=is_v17_config(MODEL_CONFIG), engram_buckets=ENG_NUM_BUCKETS, average=AVERAGE,
-    latest_checkpoint=LATEST_CHECKPOINT_FILE, work_dir=CHECKPOINT_DIR, data_dir=DATA_DIR,
+    latest_checkpoint=PATHS.latest_checkpoint, work_dir=CHECKPOINT_DIR, data_dir=DATA_DIR,
     round_state=round_state, queue_lock=AGG_QUEUE.lock, publog=PUB,
     fp32_hours=HF_FP32_UPLOAD_HOURS, average_hours=WEIGHT_EMA_UPLOAD_HOURS,
     max_steps=HF_UPLOAD_MAX_STEPS, min_interval_s=HF_UPLOAD_MIN_INTERVAL_S, interval_hours=HF_UPLOAD_INTERVAL_HOURS,
@@ -1084,7 +1024,7 @@ def _fetch_published(filename: str, revision: str) -> str:
 RATCHET = LossRatchet(CHECKPOINTS.files, model=MODEL, checkpoints=CHECKPOINTS, config=HARDEN, round_state=round_state, publog=PUB,
                       shard_lock=shard_lock, stats_lock=stats_lock)
 ROUND_LOG = RoundLog(ORCH, node_id=NODE_ID, publog=PUB, model=MODEL, ratchet=RATCHET, traffic=TRAFFIC, run_stats=RUN_STATS, published=PUBLISHED,
-                     evaluator=RoundEvaluator(HARDEN, round_state=round_state, model=MODEL, checkpoint=LATEST_CHECKPOINT_FILE),
+                     evaluator=RoundEvaluator(HARDEN, round_state=round_state, model=MODEL, checkpoint=PATHS.latest_checkpoint),
                      tasks=db["tasks"], repo_id=HF_REPO_ID, data_dir=DATA_DIR)
 
 # ============ CHUNKED UPLOAD STATE ============
