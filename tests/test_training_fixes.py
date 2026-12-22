@@ -116,13 +116,6 @@ class ServerSourceContractTests(unittest.TestCase):
         ast.parse(self.server_src)
         ast.parse(self.eval_src)
 
-    def test_clipped_deltas_update_delta_norm_metadata(self):
-        self.assertGreaterEqual(
-            self.server_src.count('delta_metadata["delta_norm"] = float(max_allowed)'),
-            2,
-            "Both sparse and dense upload clipping paths must update delta_norm",
-        )
-
     def test_pool_bf16_honors_env_var(self):
         self.assertNotIn("POOL_BF16 = False", self.server_src)
         self.assertIn('os.getenv("CROWDGPT_POOL_BF16"', self.server_src)

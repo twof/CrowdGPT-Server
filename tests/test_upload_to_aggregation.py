@@ -33,8 +33,10 @@ from crowdgpt_server.deltas.files import pool_delta_stats, stored_norm  # noqa: 
 from crowdgpt_server.krum_stream import open_delta  # noqa: E402
 from crowdgpt_server.model.state import ModelState  # noqa: E402
 from crowdgpt_server.pools.state import PoolState  # noqa: E402
+from crowdgpt_server.tasks.requirements import CodecGate, DeltaCodecs  # noqa: E402
 from crowdgpt_server.tasks.tickets import TaskTickets  # noqa: E402
 from crowdgpt_server.uploads import finalize, owners  # noqa: E402
+from crowdgpt_server.uploads.delta import DeltaReader  # noqa: E402
 from crowdgpt_server.uploads.ledger import SubmissionLedger  # noqa: E402
 
 MODEL_SIZE = 8
@@ -89,8 +91,7 @@ class UploadToAggregationTest(unittest.TestCase):
         self._saved = {k: getattr(server, k) for k in (
             "MODEL_SIZE", "ENG_NUM_BUCKETS", "MODEL",
             "get_current_user", "AVERAGE", "CHECKPOINTS", "round_state", "db", "pools", "TICKETS",
-            "client_hardware", "ready_pools", "ORCH", "CLIENT_CODEC", "CLIENT_SPARSE_FRAC",
-            "DENSE_DELTA_POLICY", "CROWDGPT_AGG_MODE", "MOMENTUM",
+            "client_hardware", "ready_pools", "ORCH", "DELTA_READER", "CROWDGPT_AGG_MODE", "MOMENTUM",
             "BUDGET", "ONLINE_STEP_TOKENS",
             "DELTA_TEMP_DIR", "active_clients", "LEDGER")}
         self._cfg = dict(server.MODEL_CONFIG)
@@ -100,9 +101,8 @@ class UploadToAggregationTest(unittest.TestCase):
 
         server.MODEL_SIZE = MODEL_SIZE
         # These cases exercise the *dense* path, so the deployment accepts dense here. The
-        # refusal itself is covered by the two tests below.
-        server.CLIENT_CODEC = "off"
-        server.DENSE_DELTA_POLICY = "deprecated"
+        # refusal itself is covered below.
+        self._read_deltas(base="off", dense_policy="deprecated")
         server.CROWDGPT_AGG_MODE = "online"
         server.MOMENTUM = mock.Mock(wte_end=0, beta=lambda: 0.0)
         # The adaptive round-EMA denominator below; the fixed 50M-token step unit is covered by
@@ -154,6 +154,12 @@ class UploadToAggregationTest(unittest.TestCase):
         server.FINALIZER.submissions = None
         server.FINALIZER.already_submitted, server.FINALIZER.duplicate_response = server.LEDGER.already_submitted, server.LEDGER.duplicate
         server.client_hardware = {CLIENT_KEY: {"autocast": "bf16", "optim": "adamw32"}}
+
+    def _read_deltas(self, base, dense_policy):
+        """The codecs this deployment asks for."""
+        gate = CodecGate(DeltaCodecs(base=base, sparse_frac=0.02, dense_policy=dense_policy, engram="q4", engram_policy="prefer"))
+        server.DELTA_READER = DeltaReader(gate, model_size=MODEL_SIZE, engram_dim=ENG_DIM, engram_buckets=ENG_BUCKETS, limits=server.HARDEN,
+                                          publog=server.PUB, work=Path(self.tmp), mem_guard=lambda gb, what: True)
 
     def _ask_as(self, client_key):
         """The finalize requests that follow come from this client."""
@@ -688,8 +694,7 @@ class UploadToAggregationTest(unittest.TestCase):
 
     def test_a_dense_delta_is_refused_when_the_deployment_requires_sparse(self):
         """The point of the gate: 2.5 GB of disk per submission does not fit 100 clients."""
-        server.CLIENT_CODEC = "sparse"
-        server.DENSE_DELTA_POLICY = "reject"
+        self._read_deltas(base="sparse", dense_policy="reject")
         with self.assertRaises(server.HTTPException) as cm:
             self._submit([0.5] * MODEL_SIZE)
         self.assertEqual(cm.exception.status_code, 426)
