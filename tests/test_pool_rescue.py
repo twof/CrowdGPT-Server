@@ -631,7 +631,7 @@ class PoolDeadlineTests(unittest.TestCase):
                               "TARGET_OPTIMIZER": "adamw8bit"},
                  LEGACY_CLIENT_LR=1e-4, CLIENT_CODEC="sparse", CLIENT_SPARSE_FRAC=0.01,
                  CLIENT_ENGRAM_CODEC="q4",
-                 _ticket_info=lambda c, t: None)
+                 TICKETS=SimpleNamespace(info=lambda c, t: None))
         _load(("_build_task_payload",), ns)
         pool = _pool(clients=["a", "b"], task_id="t1", chunk_idx=0, target_seed=1,
                      activated_at=time.time() - 600)

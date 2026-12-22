@@ -236,6 +236,7 @@ from crowdgpt_server.status.files import StatusFiles
 from crowdgpt_server.status.dependencies import ServerInfo
 from crowdgpt_server.storage.cleanup import Cleanup
 from crowdgpt_server.storage.usage import DiskUsage
+from crowdgpt_server.tasks.tickets import TaskTickets
 from crowdgpt_server.uploads import objects as object_router
 from crowdgpt_server.uploads import router as upload_router
 from crowdgpt_server.uploads.dependencies import ObjectUploads
@@ -1305,136 +1306,6 @@ def _clear_pending_deltas() -> None:
     for f in DELTA_TEMP_DIR.glob("*.bin"):
         if str(f) not in AGG_QUEUE.in_use: f.unlink()
 
-def _ticket_key(client_key: str, task_id: str) -> str:
-    return f"{client_key}|{task_id}"
-
-def _remember_ticket(client_key: str, task_id: str, ticket) -> None:
-    """Keep the ticket that was issued for this (client, task) pair."""
-    if ticket is None: return
-    with shard_lock:
-        tickets_by_task[_ticket_key(client_key, task_id)] = ticket
-        if len(tickets_by_task) > 5000:
-            now = time.time()
-            for k, v in list(tickets_by_task.items()):
-                if getattr(v, "expires_at", 0) < now: tickets_by_task.pop(k, None)
-            if len(tickets_by_task) > 5000:
-                for k, _ in sorted(tickets_by_task.items(),
-                                   key=lambda kv: getattr(kv[1], "expires_at", 0))[:1000]:
-                    tickets_by_task.pop(k, None)
-
-def _ticket_for_task(client_key: str, task_id: str):
-    """The ticket this client was given for this exact task, if it is still valid."""
-    if not task_id: return None
-    t = tickets_by_task.get(_ticket_key(client_key, task_id))
-    if t is None: return None
-    if getattr(t, "expires_at", 0) < time.time():
-        tickets_by_task.pop(_ticket_key(client_key, task_id), None)
-        return None
-    return t
-
-def _persist_ticket(client_key: str, task_id: str, pool: Optional[dict] = None):
-    if ORCH is None: return None
-    try:
-        ticket = ORCH.admission.issue(client_key, task_id, round_state["current_round"],
-                                     pool_id=(pool or {}).get("pool_id"),
-                                     step_budget=(pool or {}).get("target_steps", CROSS_CHECK["TARGET_LOCAL_STEPS"]),
-                                     token_budget=HARDEN["MAX_TOKENS_PER_STEP"] * max(1, (pool or {}).get("target_steps", 1)),
-                                     ttl_s=MATCHMAKING["POOL_TIMEOUT_S"],
-                                     base_weights=f"step:{MODEL.step}")
-        _remember_ticket(client_key, task_id, ticket)
-        t = task_tickets.get(client_key)
-        if t is not None and t.get("taskId") == task_id:
-            t["expiresAt"] = ticket.expires_at
-            t["ticketId"] = ticket.ticket_id
-            t["signature"] = ticket.signature
-            t["publicKey"] = ticket.public_key
-        return ticket
-    except Exception as e:
-        log.warning(f"⚠️ ticket persist failed: {e}")
-        return None
-
-def _ticket_info(client_key: str, task_id: str) -> Optional[dict]:
-    if ORCH is None: return None
-    try:
-        t = ORCH.admission.get(client_key)
-        if not t or t.task_id != task_id: t = _ticket_for_task(client_key, task_id)
-        if t is None: return None
-        return {"schema": "ng-ticket-1", "ticketId": t.ticket_id, "nonce": t.nonce,
-                "round": t.round, "taskId": t.task_id, "poolId": t.pool_id,
-                "stepBudget": t.step_budget, "tokenBudget": t.token_budget,
-                "createdAt": t.created_at, "expiresAt": t.expires_at,
-                "baseWeights": t.base_weights,
-                "signature": t.signature, "publicKey": t.public_key}
-    except Exception as e:
-        log.warning(f"⚠️ ticket lookup failed: {e}")
-        return None
-
-def _ticket_rejection(client_key: str, task_id: Optional[str] = None,
-                      ticket_id: Optional[str] = None) -> Optional[str]:
-    """Return a machine-readable reason when the ticket cannot be used."""
-    if ORCH is None:
-        t = task_tickets.get(client_key)
-        if t is None: return None if not HARDEN["REQUIRE_TASK_TICKET"] else "ticket_missing"
-        if task_id and t.get("taskId") != task_id: return "ticket_task_mismatch"
-        exp = t.get("expiresAt")
-        if exp is not None and exp < time.time(): return "ticket_expired"
-        return None
-    try:
-        t = ORCH.admission.get(client_key)
-        # The client re-polls /fl/task as soon as a task ends, which replaces its single
-        # admission ticket while the delta of the previous task is still uploading.  The
-        # submission is legitimate: validate it against the ticket issued for that task.
-        if t is None or (task_id and t.task_id != task_id):
-            t = _ticket_for_task(client_key, task_id or "") or t
-        if t is None: return "ticket_missing" if HARDEN["REQUIRE_TASK_TICKET"] else None
-        if ticket_id and t.ticket_id != ticket_id: return "ticket_mismatch"
-        if task_id and t.task_id != task_id: return "ticket_task_mismatch"
-        if t.base_weights:
-            _bs = None
-            try: _bs = int(str(t.base_weights).split(":")[-1])
-            except (TypeError, ValueError): _bs = None
-            # Equality would refuse every ticket the moment MODEL.step advances, and in online
-            # mode it advances once per pool.  Refuse only training that is genuinely stale.
-            if _bs is not None and MODEL.step - _bs > CROWDGPT_MAX_STALE_STEPS:
-                return "base_weights_changed"
-        if t.expires_at < time.time(): return "ticket_expired"
-        if t.consumed: return "ticket_consumed"
-        return None
-    except Exception as e:
-        log.warning(f"⚠️ ticket validation failed: {e}")
-        return "ticket_unavailable"
-
-def _check_receipt(client_key: str, init_meta: Optional[dict]) -> Optional[str]:
-    receipt = (init_meta or {}).get("receipt")
-    if not receipt: return None
-    if ORCH is None: return "receipt_unavailable"
-    sig = (init_meta or {}).get("receiptSig") or ""
-    pub = (init_meta or {}).get("clientPubkey") or ""
-    if not sig or len(pub) != 64: return "receipt_signature_missing"
-    ok, reason = ORCH.receipts.verify_and_record(client_key, receipt, sig, pub)
-    if not ok: return reason
-    ticket = ORCH.admission.get(client_key)
-    if ticket is None: return "receipt_ticket_missing"
-    if receipt.get("ticket_id") != ticket.ticket_id: return "receipt_ticket_mismatch"
-    if int(receipt.get("round", -1)) != round_state["current_round"]: return "receipt_round_mismatch"
-    # The receipt carries sha256("step:N"), not N, so a staleness window means hashing the
-    # recent steps.  ~64 short hashes, microseconds, and it keeps the anti-staleness check
-    # alive while MODEL.step advances per pool in online mode.
-    _claimed = receipt.get("base_weights")
-    _lo = max(0, MODEL.step - CROWDGPT_MAX_STALE_STEPS)
-    _ok_base = any(hashlib.sha256(f"step:{s}".encode()).hexdigest() == _claimed
-                   for s in range(_lo, MODEL.step + 1))
-    if not _ok_base: return "receipt_base_mismatch"
-    fr = receipt.get("fingerprint_root")
-    if fr is not None and (not isinstance(fr, str) or len(fr) != 64):
-        return "receipt_fingerprint_invalid"
-    return None
-
-def _persist_ticket_consumed(client_key: str, task_id: Optional[str]):
-    if ORCH is None: return
-    try: ORCH.admission.consume(client_key, task_id)
-    except Exception as e: log.warning(f"⚠️ ticket consume persist failed: {e}")
-
 def _persist_submission(pool: dict, client_key: str, delta_path: str, meta: dict,
                         user_uuid: Optional[str] = None):
     if ORCH is None: return
@@ -1527,11 +1398,7 @@ def _restore_orchestrator_state() -> bool:
                         "baseStep": pv.base_step,
                     }
         with shard_lock:
-            task_tickets.clear()
-            for client_key, t in tickets.items():
-                if t.round == rnd.round and not t.consumed and t.expires_at > time.time():
-                    task_tickets[client_key] = {"taskId": t.task_id, "createdAt": t.created_at,
-                                                "round": t.round}
+            TICKETS.restore(tickets, rnd.round)
             round_state["current_round"] = rnd.round
             round_state["round_start_time"] = rnd.started_at
             round_state["round_duration_hours"] = rnd.duration_hours
@@ -1540,7 +1407,7 @@ def _restore_orchestrator_state() -> bool:
             round_state["participating_clients"] = dict(rnd.participating)
             round_state["is_aggregating"] = False
         log.info(f"🗄️ Restored round {rnd.round}: {len(pools_view)} pool(s), "
-                 f"{len(task_tickets)} live ticket(s), {len(submissions)} submission record(s)")
+                 f"{len(TICKETS.by_client)} live ticket(s), {len(submissions)} submission record(s)")
         return True
     except Exception as e:
         log.error(f"❌ Orchestrator restore failed: {e}")
@@ -1787,12 +1654,6 @@ WAITING = WaitingClients()
 POOL_TIMES = PoolTimes(quiet_s=FL_CONFIG["IP_TIMEOUT_S"])
 
 
-task_tickets: Dict[str, dict] = {}
-# The admission store keeps one ticket per client_key, so the next /fl/task replaces the
-# ticket of a task whose delta is still uploading and its finalize answers 403
-# ticket_task_mismatch.  Keep the last ticket per task as well, for the length of one
-# upload, so a legitimate in-flight submission still validates.
-tickets_by_task: Dict[str, object] = {}
 submit_counts_client: Dict[tuple, int] = {}
 submit_counts_subnet: Dict[tuple, int] = {}
 client_last_submit: Dict[str, float] = {}
@@ -1831,6 +1692,8 @@ client_pool_map: Dict[str, str] = {}
 ready_pools: List[dict] = []
 pool_lock = threading.RLock()
 POOLS = PoolState(by_id=pools, by_client=client_pool_map, ready=ready_pools, lock=pool_lock)
+TICKETS = TaskTickets(ORCH, model=MODEL, round_state=round_state, pools=POOLS, lock=shard_lock, limits=HARDEN, cross_check=CROSS_CHECK,
+                      matchmaking=MATCHMAKING, max_stale_steps=CROWDGPT_MAX_STALE_STEPS)
 
 # ============ AUTH ============
 USERS = UserStore(USERS_DB_FILE, sessions_per_account=_env_int("CROWDGPT_SESSIONS_PER_ACCOUNT", 50))  # 0 = no cap
@@ -2286,7 +2149,7 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
                 "(crowd_sparse) at targetSparseFrac of the coordinates, with error feedback; "
                 "omit the field to keep the local codec.")},
     }
-    ticket = _ticket_info(client_key, pool["task_id"])
+    ticket = TICKETS.info(client_key, pool["task_id"])
     if ticket: metadata["ticket"] = ticket
     metadata["weights"] = hf or {"source": "coordinator", "reason": "hf_unavailable_or_step_mismatch"}
     return metadata
@@ -2536,7 +2399,7 @@ DISK_USAGE = DiskUsage(BASE_DIR, checkpoints=CHECKPOINT_DIR, deltas=DELTA_TEMP_D
 CLEANUP = Cleanup(
     deltas=DELTA_TEMP_DIR, work=WORK_TMP, usage=DISK_USAGE, free_disk=lambda: _free_disk_bytes(), pools=POOLS, queue=AGG_QUEUE, live=LIVE_CLIENTS,
     waiting=WAITING, uploads=UPLOADS, snapshots=SNAPSHOTS, streams=STREAMS, lifecycle=LIFECYCLE, auth_limits=AUTH_LIMITS,
-    db=db, tickets=task_tickets, tickets_by_task=tickets_by_task, round_state=round_state,
+    db=db, tickets=TICKETS.by_client, tickets_by_task=TICKETS.by_task, round_state=round_state,
     last_seen=[client_last_submit, _DENSE_LIARS], per_round=[submit_counts_client, submit_counts_subnet],
     config=FL_CONFIG, trim_heap=_trim_heap)
 
@@ -2717,13 +2580,13 @@ def _read_submit_header_task_id(dec_path: str) -> Optional[str]:
         return None
 
 def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str, request: Request, init_meta: Optional[dict] = None):
-    _ticket_reason = _ticket_rejection(client_key,
+    _ticket_reason = TICKETS.rejection(client_key,
         task_id=((init_meta or {}).get("taskId")),
         ticket_id=((init_meta or {}).get("ticketId")))
     if _ticket_reason in ("ticket_expired", "ticket_mismatch", "ticket_task_mismatch",
                           "ticket_consumed", "base_weights_changed"):
         _fb_tid = (init_meta or {}).get("taskId") or _read_submit_header_task_id(dec_path)
-        # base_weights_changed is checked before `consumed` in _ticket_rejection, so a
+        # base_weights_changed is checked before `consumed` in TaskTickets.rejection, so a
         # landed delta retried late (online mode advances MODEL.step per pool) must
         # still replay when _already_submitted proves the delta landed.
         if _ticket_reason in ("ticket_consumed", "ticket_expired", "base_weights_changed") and _already_submitted(client_key, _fb_tid):
@@ -2731,7 +2594,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
             return _duplicate_response("already_submitted", client_key)
         log.warning(f"🚫 {client_key}: ticket rejected ({_ticket_reason})")
         raise HTTPException(status_code=403, detail={"reason": _ticket_reason})
-    _receipt_reason = _check_receipt(client_key, init_meta)
+    _receipt_reason = TICKETS.receipt_rejection(client_key, init_meta)
     if _receipt_reason:
         log.warning(f"🚫 {client_key}: receipt rejected ({_receipt_reason})")
         raise HTTPException(status_code=403, detail={"reason": _receipt_reason})
@@ -3022,9 +2885,9 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                     )
                 except (TypeError, ValueError): cc_matches_ticket = False
             if HARDEN["MIN_TRAIN_TIME_S"] > 0 and not cc_matches_ticket:
-                t = task_tickets.get(client_key)
-                if t and t.get("taskId") == task_id:
-                    elapsed = time.time() - t["createdAt"]
+                issued_at = TICKETS.issued_at(client_key, task_id)
+                if issued_at is not None:
+                    elapsed = time.time() - issued_at
                     if elapsed < HARDEN["MIN_TRAIN_TIME_S"]:
                         retry_after = int(HARDEN["MIN_TRAIN_TIME_S"] - elapsed) + 1
                         log.warning(f"🚫 {client_key}: submit after {elapsed:.0f}s < {HARDEN['MIN_TRAIN_TIME_S']}s")
@@ -3266,10 +3129,7 @@ def _count_submission(client_key: str, client_ip: str, task_id: Optional[str]):
     if len(submit_counts_client) > 5000:
         for d in (submit_counts_client, submit_counts_subnet):
             for k in [k for k in d if k[0] < rnd]: del d[k]
-    t = task_tickets.get(client_key)
-    if t and t.get("taskId") == task_id:
-        task_tickets.pop(client_key, None)
-        _persist_ticket_consumed(client_key, task_id)
+    TICKETS.submitted(client_key, task_id)
 def _duplicate_response(reason: str, client_key: str = "") -> dict:
     """A refusal that answers HTTP 200 {"status": "success"} — the peer believes it worked.
 
@@ -3318,22 +3178,12 @@ def _already_submitted(client_key: str, task_id: Optional[str]) -> bool:
             return False
     return False
 
-def _issue_ticket(client_key: str, task_id: str):
-    with shard_lock:
-        t = task_tickets.get(client_key)
-        if (t and t.get("taskId") == task_id
-                and t.get("expiresAt", float("inf")) > time.time()): return
-        task_tickets[client_key] = {"taskId": task_id, "createdAt": time.time(), "round": round_state["current_round"]}
-        _persist_ticket(client_key, task_id, pools.get(client_pool_map.get(client_key, "")))
-        if len(task_tickets) > 20000:
-            for k in sorted(task_tickets, key=lambda k: task_tickets[k]["createdAt"])[:5000]:
-                task_tickets.pop(k, None)
 def _bounded_tokens(body: dict, client_key: str, local_steps: int) -> int:
     try: claimed = max(0, int(body.get("tokensProcessed", 0) or 0))
     except Exception: claimed = 0
-    t = task_tickets.get(client_key)
-    if t and t.get("taskId") == body.get("taskId"):
-        age = max(1.0, time.time() - t["createdAt"])
+    issued_at = TICKETS.issued_at(client_key, body.get("taskId"))
+    if issued_at is not None:
+        age = max(1.0, time.time() - issued_at)
     else:
         if HARDEN["REQUIRE_TASK_TICKET"]: raise HTTPException(status_code=403, detail="No task issued to this client")
         age = ROUND_CONFIG["MAX_ROUND_HOURS"] * 3600.0
@@ -3466,7 +3316,7 @@ app.state.uploader = UPLOADER
 app.state.status_files = STATUS_FILES
 app.state.weight_admin = WeightAdmin(
     model=MODEL, checkpoints=CHECKPOINTS, momentum=MOMENTUM, average=AVERAGE, snapshots=SNAPSHOTS, ratchet=RATCHET, budget=BUDGET,
-    weight_norm=WEIGHT_NORM, stats=RUN_STATS, round_state=round_state, dataset=DATASET, chunks=CHUNKS, pools=POOLS, tickets=task_tickets,
+    weight_norm=WEIGHT_NORM, stats=RUN_STATS, round_state=round_state, dataset=DATASET, chunks=CHUNKS, pools=POOLS, tickets=TICKETS.by_client,
     init_weights=lambda: build_init_weights(), fetch=_fetch_published, persist_round=_persist_round_state,
     queue_lock=AGG_QUEUE.lock, shard_lock=shard_lock, weights_lock=weights_lock, stats_lock=stats_lock,
     drop_cache=_drop_page_cache, trim_heap=_trim_heap)
@@ -3811,7 +3661,7 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
             headers={"X-Status": "wait", "X-Pool-Id": pool["pool_id"], "X-Pool-Fill": str(len(pool["clients"]))})
     task_id = pool["task_id"]
     POOL_TIMES.issued(client_key, pool)
-    _issue_ticket(client_key, task_id)
+    TICKETS.issue(client_key, task_id)
     metadata = _build_task_payload(pool, client_key)
     with shard_lock:
         entry = round_state["participating_clients"].get(client_key)
