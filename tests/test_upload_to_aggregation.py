@@ -2,7 +2,7 @@
 
 This drives `process_decompressed_payload` (the code path a real submission takes) with a
 payload built in the *client's* wire format (gzip: json header + bf16 base + engram tail),
-then feeds the resulting delta file into `apply_round_aggregation`.  It covers the parts a
+then feeds the resulting delta file into the aggregation step.  It covers the parts a
 unit test of either side alone cannot: that `optimizerSteps`/`accum` survive the upload
 handler into the delta metadata, that the server re-frames the engram tail with a count,
 and that the applied update is exactly `lr * pool_w * step_scale * delta`.
@@ -26,8 +26,11 @@ from unittest import mock
 import numpy as np
 import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "CrowdGPT"))
+from aggregation_step import aggregate
 from crowdgpt_server import krum_stream, server  # noqa: E402
 from crowdgpt_server.aggregation.budget import RoundBudget  # noqa: E402
+from crowdgpt_server.deltas.files import pool_delta_stats, stored_norm  # noqa: E402
+from crowdgpt_server.krum_stream import open_delta  # noqa: E402
 from crowdgpt_server.model.state import ModelState  # noqa: E402
 from crowdgpt_server.uploads import finalize, owners  # noqa: E402
 
@@ -184,7 +187,7 @@ class UploadToAggregationTest(unittest.TestCase):
         self.assertEqual(md["localSteps"], 500)
         self.assertEqual(md["tokensProcessed"], 1_000_000)
         # the server re-frames the engram tail with a count, so the reader can find it again
-        df = server.open_delta(path, MODEL_SIZE)
+        df = open_delta(path, MODEL_SIZE)
         idx, vals = krum_stream.read_engram_tail(df, ENG_DIM)
         self.assertEqual(idx.tolist(), [1])
         self.assertTrue(torch.allclose(vals.float(), torch.tensor([[3.0, 4.0]]), atol=1e-2))
@@ -557,10 +560,10 @@ class UploadToAggregationTest(unittest.TestCase):
         vec = [0.05 * (i + 1) for i in range(MODEL_SIZE)]
         self._submit(vec, opt_steps=1)             # one step where the pool expected two
         dpath = server.pools["p1"]["deltas"][CLIENT_KEY]
-        stats = server.pool_delta_stats([(dpath, 1.0)])
+        stats = pool_delta_stats([(dpath, 1.0)])
         self.assertEqual(stats["optimizerSteps"], 1)
         self.assertEqual(stats["tokens"], 1_000_000)
-        server.apply_round_aggregation([{"pool_id": "p1", "chunk_idx": 0,
+        aggregate(server, [{"pool_id": "p1", "chunk_idx": 0,
                                          "deltas": [(dpath, 1.0)], "target_steps": 64, **stats}])
         applied = server.MODEL.weights.clone()
         # A 1-million-token pool has weight 1/4 of an estimated 4-million-token round.
@@ -603,7 +606,7 @@ class UploadToAggregationTest(unittest.TestCase):
         self._submit_raw({"deltaCodec": "sparse", "baseCodec": "sparse",
                           "baseBytes": len(block), "baseCount": 2}, block)
         dpath = server.pools["p1"]["deltas"][CLIENT_KEY]
-        df = server.open_delta(dpath, MODEL_SIZE)
+        df = open_delta(dpath, MODEL_SIZE)
         self.assertEqual(df.base_codec, "sparse")
         self.assertEqual(df.base_bytes, 12 + 2 * 6)      # header + 2 entries, not MODEL_SIZE*2
         with open(dpath, "rb") as f:
@@ -623,7 +626,7 @@ class UploadToAggregationTest(unittest.TestCase):
         expected = [0.0] * MODEL_SIZE
         expected[1], expected[5] = -0.5, 0.25
         self.assertEqual([round(float(x), 3) for x in w.tolist()], expected)
-        self.assertAlmostEqual(server.stored_norm(dpath, MODEL_SIZE),
+        self.assertAlmostEqual(stored_norm(dpath, MODEL_SIZE),
                                math.sqrt(0.5 ** 2 + 0.25 ** 2), places=3)
         os.remove(dpath)
 
@@ -640,7 +643,7 @@ class UploadToAggregationTest(unittest.TestCase):
         self._submit_raw({"deltaCodec": "sparse", "baseCodec": "sparse",
                           "baseBytes": len(block), "baseCount": 2}, block)
         dpath = server.pools["p1"]["deltas"][CLIENT_KEY]
-        df = server.open_delta(dpath, MODEL_SIZE)
+        df = open_delta(dpath, MODEL_SIZE)
         with open(dpath, "rb") as f:
             f.seek(df.base_offset)
             raw = f.read(df.base_bytes)
@@ -651,7 +654,7 @@ class UploadToAggregationTest(unittest.TestCase):
         # the recorded norm is the norm of the vector that will be applied (3.0), not of the
         # entry list it arrived as (sqrt(5) = 2.24)
         self.assertAlmostEqual(md["delta_norm"], 3.0, places=3)
-        self.assertAlmostEqual(server.stored_norm(dpath, MODEL_SIZE), 3.0, places=3)
+        self.assertAlmostEqual(stored_norm(dpath, MODEL_SIZE), 3.0, places=3)
         os.remove(dpath)
 
     def test_sparse_engram_tail_survives_the_sparse_base(self):
@@ -674,7 +677,7 @@ class UploadToAggregationTest(unittest.TestCase):
             f.write(gzip.compress(raw))
         server.process_compressed_payload(path, "127.0.0.1", CLIENT_KEY, _Req(), None)
         dpath = server.pools["p1"]["deltas"][CLIENT_KEY]
-        df = server.open_delta(dpath, MODEL_SIZE)
+        df = open_delta(dpath, MODEL_SIZE)
         eidx, evals = krum_stream.read_engram_tail(df, ENG_DIM)
         self.assertEqual(eidx.tolist(), [3])
         self.assertTrue(torch.allclose(evals.float(), torch.tensor([[0.5, -0.5]]), atol=1e-2))

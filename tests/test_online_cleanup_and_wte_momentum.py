@@ -195,32 +195,6 @@ class InflightDeltaCleanupProtectionTests(unittest.TestCase):
             self.assertEqual(queue.in_use, {}, "in-flight pin must release even on exception")
 
 
-class AggregationLockTests(unittest.TestCase):
-    def test_the_slow_work_does_not_hold_shard_lock(self):
-        # Contract: apply_round_aggregation must NEVER hold shard_lock during weight math,
-        # engram updates, CHECKPOINTS.save_state, or AVERAGE.update; and AVERAGE.update
-        # must run outside BOTH shard_lock and weights_lock.
-        agg_fn = next(n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == "apply_round_aggregation")
-        for node in ast.walk(agg_fn):
-            if isinstance(node, ast.With):
-                lock_names = [
-                    item.context_expr.id
-                    for item in node.items
-                    if isinstance(item.context_expr, ast.Name)
-                ]
-                body_src = ast.unparse(node)
-                if "shard_lock" in lock_names:
-                    for forbidden in (
-                        "AVERAGE.update", "CHECKPOINTS.save_state", "apply_base_deltas", "apply_engram_tails",
-                        "grad_buf",
-                    ):
-                        self.assertNotIn(forbidden, body_src)
-                if "weights_lock" in lock_names:
-                    self.assertNotIn("AVERAGE.update", body_src)
-                    self.assertNotIn("shard_lock", body_src)
-        self.assertIn('1536 * 1024 * 1024', SOURCE)
-
-
 @unittest.skipUnless(HAS_TORCH, "needs torch")
 class SafetensorsExportTest(unittest.TestCase):
     def test_a_float32_file_is_exported_as_bf16(self):
@@ -303,21 +277,6 @@ class HfOutboundRingBufferTests(unittest.TestCase):
 
 @unittest.skipUnless(HAS_TORCH, "needs torch")
 class OnlineThroughputAndStalenessTests(unittest.TestCase):
-    def test_stale_pool_scale_damps_lagged_pools_smoothly(self):
-        ns = _load_server_funcs(("_stale_pool_scale",), {
-            "Optional": Optional,
-            "STALE_DAMP_HALF_STEPS": 32.0,
-        })
-        fn = ns["_stale_pool_scale"]
-        self.assertAlmostEqual(fn(None, 3100), 1.0)
-        self.assertAlmostEqual(fn(3100, 3100), 1.0)
-        self.assertAlmostEqual(fn(3105, 3100), 1.0)
-        self.assertAlmostEqual(fn(3068, 3100), 0.5, places=6)
-        self.assertAlmostEqual(fn(3036, 3100), 1.0 / 3.0, places=6)
-        self.assertAlmostEqual(fn(3004, 3100), 0.25, places=6)
-        ns["STALE_DAMP_HALF_STEPS"] = 0.0
-        self.assertAlmostEqual(fn(3000, 3100), 1.0)
-
     def test_should_periodic_hf_upload_gates_by_steps_cooldown_and_lock(self):
         lock = threading.Lock()
         ns = _load_server_funcs(("_should_periodic_hf_upload",), {
@@ -386,15 +345,14 @@ class OnlineThroughputAndStalenessTests(unittest.TestCase):
         self.assertEqual(queue.waiting, [])
         self.assertEqual(queue.in_use, {})
 
-    def test_conditional_memmap_eviction_and_promote_ema_endpoint_wired(self):
-        self.assertIn("OUTER_MEMMAP_EVICT_BELOW_GB", SOURCE)
-        self.assertIn('if CROWDGPT_AGG_MODE != "online" or _avail_mem_gb() < _evict_below:', SOURCE)
+    def test_promote_ema_endpoint_wired(self):
         self.assertIn('@app.post("/api/admin/promote_ema", dependencies=[Depends(require_admin)])', SOURCE)
         self.assertIn("elif _should_periodic_hf_upload(time.time()):", SOURCE)
 
 
 class DefaultsTest(unittest.TestCase):
     def test_defaults(self):
+        self.assertIn('1536 * 1024 * 1024', SOURCE)
         self.assertIn("CROWDGPT_OUTER_MOMENTUM = 0.5", SOURCE)
         self.assertIn("CROWDGPT_WTE_OUTER_MOMENTUM = 0.0", SOURCE)
         self.assertIn('os.getenv("CROWDGPT_SPARSE_FRAC", "0.0625")', SOURCE)

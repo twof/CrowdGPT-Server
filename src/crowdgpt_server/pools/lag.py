@@ -7,7 +7,7 @@ WINDOW = 200    # pools summarized
 
 class PoolLag:
     """Pool lag: how many updates the model has taken since a pool's members downloaded their base
-    weights, counted when that pool's delta is applied.  It is the number _stale_pool_scale damps
+    weights, counted when that pool's delta is applied.  It is the number stale_pool_scale damps
     by, and asynchronous Local-SGD is sensitive to it (arXiv:2401.09135;
     research/V2_STALENESS_CORRECTIONS.md in the client repo), so this measures it.  "outer" is the
     same lag in DiLoCo outer steps: the sum of the dt of the updates in between.  Memory only, so

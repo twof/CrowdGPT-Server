@@ -22,6 +22,7 @@ import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -127,8 +128,9 @@ def _submit(blob):
 
 
 def _aggregate(dpath, tokens=1):
-    server._mem_guard = lambda *a, **k: True        # a number comparison, measured separately
-    server.apply_round_aggregation([{
+    # Built on the small model above; memory is measured separately.
+    replace(server.AGGREGATION, model_size=server.MODEL_SIZE, engram_buckets=server.ENG_NUM_BUCKETS, momentum=server.MOMENTUM,
+            checkpoints=server.CHECKPOINTS, average=server.AVERAGE, mem_guard=lambda *a, **k: True).run([{
         "pool_id": "p1", "chunk_idx": 0, "deltas": [(dpath, 1.0)],
         "target_steps": None, "tokens": tokens, "optimizerSteps": None}])
 

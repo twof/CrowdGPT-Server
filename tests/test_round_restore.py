@@ -18,13 +18,14 @@ import pytest
 
 from crowdgpt_server.orchestrator import Orchestrator  # noqa: E402
 
+from crowdgpt_server.aggregation.weighting import stale_pool_scale
 from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.pools.store import PoolStore
 from pool_services import lifecycle, rescue_seats
 from server_source import SERVER_PY
 TREE = ast.parse(SERVER_PY.read_text(encoding="utf-8"))
 FUNCS = ("_persist_round_state", "_persist_submission",
-         "_restore_orchestrator_state", "_build_task_payload", "_stale_pool_scale")
+         "_restore_orchestrator_state", "_build_task_payload")
 A, B, C = "user:a:dev:1", "user:b:dev:1", "user:c:dev:1"
 
 
@@ -53,7 +54,7 @@ class Server:
                             "RESCUE_ENABLED": True, "RESCUE_MIN_LEFT_S": 900},
             "CROWDGPT_MAX_STALE_STEPS": 64, "ROUND_END_MARGIN_S": 300, "SIZER": SimpleNamespace(round_time_left_s=lambda: 7200.0),
             "PUB": type("Pub", (), {"event": lambda *a, **k: None})(),
-            "FL_CONFIG": {"IP_TIMEOUT_S": 900}, "STALE_DAMP_HALF_STEPS": 32.0,
+            "FL_CONFIG": {"IP_TIMEOUT_S": 900},
             "complete": self.completed.append,
         }
         self.ns["POOL_STORE"] = PoolStore(self.orch.scheduling, self.ns["round_state"])
@@ -215,7 +216,7 @@ def test_delta_trained_before_the_restart_is_still_damped_by_its_age(tmp_path):
     restored = new.pools["p1"]
     assert (restored["base_step"], restored["weight_step"]) == (100, 84)
     assert new.db["tasks"]["task_p1"]["baseStep"] == 100
-    assert new._stale_pool_scale(restored["weight_step"], 116) == pytest.approx(0.5)
+    assert stale_pool_scale(restored["weight_step"], 116, 32.0) == pytest.approx(0.5)
 
 
 def test_weight_step_is_written_only_when_it_changes(tmp_path):
@@ -246,4 +247,4 @@ def test_database_written_by_the_previous_version_is_still_restored(tmp_path):
 
     assert new.restored is True
     assert new.pools["p1"].get("weight_step") is None
-    assert new._stale_pool_scale(None, 103) == 1.0
+    assert stale_pool_scale(None, 103, 32.0) == 1.0

@@ -9,7 +9,7 @@ from pool_services import aggregation_queue, completion
 
 
 def _apply(lag, step, dt, pools=()):
-    """What apply_round_aggregation does for one successful update starting at `step`."""
+    """What AggregationStep.run does for one successful update starting at `step`."""
     applied = {p["pool_id"] for p in pools}
     return lag.note(list(pools), applied, step, dt, now=1000.0)
 

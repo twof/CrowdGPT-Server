@@ -50,7 +50,7 @@ def _vector_path(theta0, rounds, *, lr, momentum, nesterov=True):
 
 
 def _streaming_path(theta0, rounds, *, lr, momentum, nesterov=True):
-    """Exactly what ``apply_round_aggregation`` does once momentum is enabled."""
+    """Exactly what ``AggregationStep.run`` does once momentum is enabled."""
     w = theta0.clone()
     carried = torch.zeros_like(w)
     for deltas in rounds:
