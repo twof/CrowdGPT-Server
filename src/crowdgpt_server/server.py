@@ -233,6 +233,7 @@ from crowdgpt_server.rounds import router as round_router
 from crowdgpt_server.rounds.records import RoundLog
 from crowdgpt_server.rounds.status import RoundStatus
 from crowdgpt_server.rounds.store import RoundStore
+from crowdgpt_server.rounds.watchdog import RoundWatchdog
 from crowdgpt_server.status import router as status_router
 from crowdgpt_server.status.files import StatusFiles
 from crowdgpt_server.status.dependencies import ServerInfo
@@ -1894,156 +1895,14 @@ CLEANUP = Cleanup(
     db=db, tickets=TICKETS.by_client, tickets_by_task=TICKETS.by_task, round_state=round_state,
     last_seen=[client_last_submit, CODEC_GATE.dense.seen], per_round=[submit_counts_client, submit_counts_subnet],
     config=FL_CONFIG, trim_heap=_trim_heap)
-
-def _bg_hf_upload_and_status():
-    if not _mem_guard(2.0, "HF weights upload"):
-        log.warning("⚠️ Skipping HF weights upload — memory pressure.")
-        return
-    try:
-        if UPLOADER.upload(retries=3): log.info("✅ HF weights synced (bg)")
-        else: log.warning("❌ HF sync failed (bg)")
-    except Exception as e: log.error(f"❌ BG HF upload error: {e}")
-    try: STATUS_FILES.write(push_hf=True)
-    except Exception as e: log.error(f"❌ BG status update error: {e}")
-
-def round_watchdog():
-    while True:
-        try:
-            time.sleep(30)
-            should_end_round = False
-            current_round_ending = round_state["current_round"]
-            with shard_lock:
-                round_elapsed_hours = (time.time() - round_state["round_start_time"]) / 3600
-                force_end_at = round_state.get("force_end_at")
-                force_due = force_end_at is not None and time.time() >= force_end_at
-                if round_elapsed_hours >= round_state["round_duration_hours"] * ROUND_CONFIG["ULTIMATUM_THRESHOLD"]:
-                    for client_key, client_data in list(round_state["participating_clients"].items()):
-                        if not client_data["submitted"] and not client_data.get("ultimatum_sent"):
-                            last_seen = active_clients.get(client_key, 0)
-                            if time.time() - last_seen < FL_CONFIG["IP_TIMEOUT_S"]: continue
-                            client_data["ultimatum_sent"] = True
-                            client_data["ultimatum_time"] = time.time()
-                for client_key in list(round_state["participating_clients"].keys()):
-                    client_data = round_state["participating_clients"][client_key]
-                    if client_data["submitted"] and client_data.get("ultimatum_sent"):
-                        client_data["ultimatum_sent"] = False; continue
-                    if client_data.get("ultimatum_sent"):
-                        if (time.time() - client_data.get("ultimatum_time", 0)) / 60 > ROUND_CONFIG["ULTIMATUM_TIMEOUT_MIN"]:
-                            del round_state["participating_clients"][client_key]
-                if not round_state["is_aggregating"]:
-                    if (round_elapsed_hours >= round_state["round_duration_hours"] or force_due):
-                        should_end_round = True
-                        round_state["is_aggregating"] = True
-                        if force_due:
-                            round_state["force_end_at"] = None
-                            log.warning(f"⏱️ Admin-forced end of round {current_round_ending}")
-                        log.info(f"⏰ Round {current_round_ending} ended ({round_elapsed_hours:.2f}h)")
-            if should_end_round:
-                try:
-                    to_force = []
-                    with pool_lock:
-                        for pool in pools.values():
-                            if pool["status"] == "training" and len(pool["deltas"]) >= 1:
-                                pool["status"] = "completing"; to_force.append(pool)
-                        for pid in list(pools.keys()):
-                            pool = pools[pid]
-                            should_drop = (pool["status"] == "forming" or (pool["status"] == "training" and len(pool["deltas"]) == 0))
-                            if should_drop:
-                                if pool["status"] == "training": POOL_TIMES.ended(pool, "dropped", missing="roundEnded")
-                                for p in pool.get("deltas", {}).values():
-                                    try: os.remove(p)
-                                    except Exception: pass
-                                for c in pool["clients"]:
-                                    if client_pool_map.get(c) == pid: client_pool_map.pop(c, None)
-                                pools.pop(pid, None)
-                    for p in to_force:
-                        log.info(f"⏱️ Force-completing pool {p['pool_id']} ({len(p['deltas'])}/{len(p['clients'])} deltas)")
-                        COMPLETION.complete(p)
-                        POOL_TIMES.ended(p, p.get("outcome") or "failed", missing="roundEnded")
-                    with pool_lock:
-                        ready = list(ready_pools); ready_pools.clear()
-                        if ready:
-                            AGG_QUEUE.protect(ready)
-                    success = False; loss_rejected = False
-                    if ready:
-                        step_before = MODEL.step
-                        if HARDEN["LOSS_CHECK_MODE"] == "enforce": CHECKPOINTS.ensure_rollback_point()
-                        try:
-                            with AGG_QUEUE.lock:
-                                AGGREGATION.run(ready)
-                        finally:
-                            with pool_lock:
-                                AGG_QUEUE.release(ready)
-                        success = MODEL.step > step_before
-                        if not success: log.warning("⚠️ Aggregation was a no-op; chunk will NOT advance")
-                        elif HARDEN["LOSS_CHECK_MODE"] != "off":
-                            if not RATCHET.finish(step_before):
-                                loss_rejected = True; success = False
-                    elif CROWDGPT_AGG_MODE == "online":
-                        # Every pool already applied itself when it completed; this round still
-                        # did work, so the chunk is consumed and must not be replayed on restart.
-                        success = BUDGET.seen > 0
-                        if not success: log.warning("⚠️ Round ended with no completed pools")
-                    else: log.warning("⚠️ Round ended with no completed pools")
-                    ended_round_started_at = round_state["round_start_time"]
-                    with shard_lock:
-                        _spent, _seen_tokens = BUDGET.close_round()
-                        if ONLINE_STEP_TOKENS > 0:
-                            log.info(f"🔢 Round outer steps: {_spent:.2f} DiLoCo step(s) applied "
-                                     f"(unit={ONLINE_STEP_TOKENS:,} tokens, round={_seen_tokens:,} tokens)")
-                        else:
-                            log.info(f"🔢 Round budget: {_spent:.3f} weight applied of "
-                                     f"{BUDGET.limit:.2f}; next round est="
-                                     f"{BUDGET.estimate:,.0f} tokens")
-                        if success or loss_rejected:
-                            DATASET.current_shard["consumed"] = True
-                            if DATASET.position.get("permutation"):
-                                DATASET.position["consumed_through_pos"] = DATASET.position["permutationPos"] - 1
-                                log.info(f"✅ Pools consumed through pos {DATASET.position['consumed_through_pos']}")
-                        round_state["current_round"] += 1
-                        round_state["round_start_time"] = time.time()
-                        round_state["participating_clients"] = {}
-                        round_state["aggregations_this_round"] = 0
-                        round_state["last_aggregation_time"] = time.time()
-                        round_state["is_aggregating"] = False
-                        round_state["force_end_at"] = None
-                    if ORCH is not None:
-                        try: ORCH.scheduling.save_round(current_round_ending, state="closed",
-                                                        started_at=ended_round_started_at,
-                                                        duration_hours=round_state["round_duration_hours"],
-                                                        last_aggregation_at=round_state["last_aggregation_time"],
-                                                        force_end_at=None, global_step=MODEL.step,
-                                                        participating=dict(round_state["participating_clients"]))
-                        except Exception as e: log.warning(f"⚠️ close-round persist failed: {e}")
-                    ROUNDS.save()
-                    if success or loss_rejected: CHUNKS.save()
-                    ROUND_LOG.close(current_round_ending, success, loss_rejected, len(ready))
-                    log.info(f"🚀 Round {round_state['current_round']} started (step {MODEL.step})")
-                    try: STATUS_FILES.write(push_hf=False)
-                    except Exception as e: log.error(f"❌ Status write error: {e}")
-                    if HF_ENABLED and not loss_rejected:
-                        threading.Thread(target=_bg_hf_upload_and_status, daemon=True).start()
-                except Exception as agg_err:
-                    log.error(f"❌ Aggregation Failed: {agg_err}")
-                    import traceback; traceback.print_exc()
-                    with shard_lock:
-                        round_state["is_aggregating"] = False
-                        round_state["force_end_at"] = None
-                        round_state["current_round"] += 1
-                        round_state["round_start_time"] = time.time()
-                        round_state["participating_clients"] = {}
-                        ROUNDS.save()
-            elif UPLOADER.due(time.time()):
-                UPLOADER.last_attempt = time.time()
-                log.info(f"🤗 Triggering periodic HF bf16 sync (step={MODEL.step}, hfStep={PUBLISHED.step}, lag={MODEL.step - PUBLISHED.step})")
-                threading.Thread(target=_bg_hf_upload_and_status, daemon=True).start()
-        except Exception as e:
-            log.error(f"❌ round_watchdog error: {e}")
-            import traceback; traceback.print_exc()
-            time.sleep(10)
+WATCHDOG = RoundWatchdog(
+    live=LIVE_CLIENTS, pools=POOLS, times=POOL_TIMES, completion=COMPLETION, queue=AGG_QUEUE, aggregation=AGGREGATION, ratchet=RATCHET,
+    checkpoints=CHECKPOINTS, model=MODEL, budget=BUDGET, dataset=DATASET, chunks=CHUNKS, rounds=ROUNDS, round_log=ROUND_LOG,
+    status_files=STATUS_FILES, uploader=UPLOADER, published=PUBLISHED, config=HARDEN, round_config=ROUND_CONFIG, lock=shard_lock,
+    mem_guard=_mem_guard, online=CROWDGPT_AGG_MODE == "online", step_tokens=ONLINE_STEP_TOKENS, hf_enabled=HF_ENABLED)
 
 threading.Thread(target=CLEANUP.run_forever, daemon=True).start()
-threading.Thread(target=round_watchdog, daemon=True).start()
+threading.Thread(target=WATCHDOG.run_forever, daemon=True).start()
 threading.Thread(target=STATUS_FILES.push_forever, daemon=True).start()
 threading.Thread(target=STATUS_FILES.write_forever, daemon=True).start()
 if MODEL_VERSION == "v1.7" and DATASET_REFRESH_INTERVAL_S > 0:
