@@ -122,7 +122,7 @@ _dg_log("=" * 72)
 # ==================================================================
 
 import os, sys, io, json, zlib, gzip, time, struct, secrets, threading
-import math, hashlib, uuid, shutil, tempfile, gc, re
+import math, uuid, shutil, tempfile, gc, re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Dict, List
@@ -175,7 +175,6 @@ from crowdgpt_server.public_log import PUB, PublicLog   # public event log + los
 from crowdgpt_server import bans
 from crowdgpt_server.bans import byzantine_flag_counts
 from crowdgpt_server.client_version import ClientVersionGate
-from crowdgpt_server.client_ip import get_subnet
 from crowdgpt_server.admin import accounts as account_admin_router, geo as geo_admin_router, moderation as moderation_router, pools as pool_admin_router, rounds as round_admin_router
 from crowdgpt_server.admin import disk as disk_admin_router, model as model_admin_router
 from crowdgpt_server.admin.weights import WeightAdmin
@@ -251,6 +250,7 @@ from crowdgpt_server.uploads.dependencies import ObjectUploads
 from crowdgpt_server.uploads.finalize import UploadFinalizer
 from crowdgpt_server.uploads.intake import UploadIntake, UploadLimits
 from crowdgpt_server.uploads.lane import UploadLane
+from crowdgpt_server.uploads.ledger import SubmissionLedger
 from crowdgpt_server.uploads.sessions import UploadSessions
 from crowdgpt_server.proposals import router as proposals_router
 from crowdgpt_server.evaluation import router as evaluation_router
@@ -1283,29 +1283,6 @@ round_state = {"current_round": 1, "round_start_time": time.time(), "round_durat
 
 POOL_STORE = PoolStore(ORCH.scheduling if ORCH is not None else None, round_state)
 
-def _persist_submission(pool: dict, client_key: str, delta_path: str, meta: dict,
-                        user_uuid: Optional[str] = None):
-    if ORCH is None: return
-    try:
-        content = meta.get("checksum")
-        if content:
-            key = hashlib.sha256(f"{meta.get('ticketId') or 'no-ticket'}:{content}".encode()).hexdigest()
-        else:
-            key = hashlib.sha256(f"path:{pool['pool_id']}:{client_key}:{delta_path}".encode()).hexdigest()
-        ticket = ORCH.admission.get(client_key)
-        loss = meta.get("loss")
-        ORCH.submission.record_submission(
-            client_key=client_key, round_no=round_state["current_round"],
-            content_sha256=key, ticket_id=(ticket.ticket_id if ticket else None),
-            pool_id=pool["pool_id"], delta_path=delta_path,
-            tokens=int(meta.get("tokensProcessed", 0) or 0),
-            steps=int(meta.get("localSteps", 0) or 0),
-            loss_reported=None if loss is None else f"{float(loss):.6f}",
-            user_uuid=user_uuid,
-        )
-    except Exception as e:
-        log.warning(f"⚠️ submission persist failed: {e}")
-
 FL_CONFIG = {
     "CONSENSUS_REQUIRED": 1, "CHECKPOINT_INTERVAL": 1,
     "MAX_CHECKPOINTS": int(os.getenv("CROWDGPT_MAX_CHECKPOINTS", "1")),
@@ -1546,9 +1523,6 @@ WAITING = WaitingClients()
 POOL_TIMES = PoolTimes(quiet_s=FL_CONFIG["IP_TIMEOUT_S"])
 
 
-submit_counts_client: Dict[tuple, int] = {}
-submit_counts_subnet: Dict[tuple, int] = {}
-client_last_submit: Dict[str, float] = {}
 upload_slots = threading.BoundedSemaphore(max(1, HARDEN["MAX_CONCURRENT_UPLOADS"]))
 _commit_lock = threading.Lock()
 
@@ -1769,6 +1743,7 @@ COMPLETION = PoolCompletion(POOLS, cross_checks=CROSS_CHECKS, verdicts=VERDICTS,
 # ============ PUBLIC LOG HELPERS ============
 REFUSALS = Refusals(PUB)
 TRAFFIC = ControlPlaneTraffic(round_state)
+LEDGER = SubmissionLedger(ORCH, model=MODEL, round_state=round_state, pools=POOLS, tasks=db["tasks"], tickets=TICKETS, refusals=REFUSALS, limits=HARDEN)
 
 LIFECYCLE = PoolLifecycle(POOLS, LIVE_CLIENTS, rescue=RESCUE, activate=ACTIVATOR.activate, store=POOL_STORE, times=POOL_TIMES,
                           publog=PUB, tasks=db["tasks"], matchmaking=MATCHMAKING, cross_check=CROSS_CHECK,
@@ -1875,7 +1850,7 @@ CLEANUP = Cleanup(
     deltas=DELTA_TEMP_DIR, work=WORK_TMP, usage=DISK_USAGE, free_disk=lambda: _free_disk_bytes(), pools=POOLS, queue=AGG_QUEUE, live=LIVE_CLIENTS,
     waiting=WAITING, uploads=UPLOADS, snapshots=SNAPSHOTS, streams=STREAMS, lifecycle=LIFECYCLE, auth_limits=AUTH_LIMITS,
     db=db, tickets=TICKETS.by_client, tickets_by_task=TICKETS.by_task, round_state=round_state,
-    last_seen=[client_last_submit, CODEC_GATE.dense.seen], per_round=[submit_counts_client, submit_counts_subnet],
+    last_seen=[LEDGER.last_submit, CODEC_GATE.dense.seen], per_round=[LEDGER.per_client, LEDGER.per_subnet],
     config=FL_CONFIG, trim_heap=_trim_heap)
 WATCHDOG = RoundWatchdog(
     live=LIVE_CLIENTS, pools=POOLS, times=POOL_TIMES, completion=COMPLETION, queue=AGG_QUEUE, aggregation=AGGREGATION, ratchet=RATCHET,
@@ -1921,10 +1896,10 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
         _fb_tid = (init_meta or {}).get("taskId") or _read_submit_header_task_id(dec_path)
         # base_weights_changed is checked before `consumed` in TaskTickets.rejection, so a
         # landed delta retried late (online mode advances MODEL.step per pool) must
-        # still replay when _already_submitted proves the delta landed.
-        if _ticket_reason in ("ticket_consumed", "ticket_expired", "base_weights_changed") and _already_submitted(client_key, _fb_tid):
+        # still replay when already_submitted proves the delta landed.
+        if _ticket_reason in ("ticket_consumed", "ticket_expired", "base_weights_changed") and LEDGER.already_submitted(client_key, _fb_tid):
             log.info(f"♻️ {client_key}: retry after a lost response; delta already stored, replaying success")
-            return _duplicate_response("already_submitted", client_key)
+            return LEDGER.duplicate("already_submitted", client_key)
         log.warning(f"🚫 {client_key}: ticket rejected ({_ticket_reason})")
         raise HTTPException(status_code=403, detail={"reason": _ticket_reason})
     _receipt_reason = TICKETS.receipt_rejection(client_key, init_meta)
@@ -1951,10 +1926,10 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                     _body_ec = str(body.get("engramCodec") or "bf16").strip().lower()
                     if _body_ec != _init_ec:
                         raise HTTPException(status_code=400, detail="Init mismatch: engramCodec")
-            _q = _check_submission_quota(client_key, client_ip)
+            _q = LEDGER.over_quota(client_key, client_ip)
             if _q:
                 log.warning(f"🚫 {client_key} over quota ({_q}); delta discarded")
-                return _duplicate_response(_q, client_key)
+                return LEDGER.duplicate(_q, client_key)
             fmt = body.get("weightFormat", "bf16")
             if fmt not in ("bf16", "fp16", "fp8", "fp32"):
                 raise HTTPException(status_code=400, detail=f"Unsupported format: {fmt}")
@@ -2156,7 +2131,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
             if task_meta is None: raise HTTPException(status_code=404, detail="Task expired")
             if task_meta.get("round") != round_state["current_round"]:
                 log.info(f"🚫 {client_key}: stale submission — task round {task_meta.get('round')}, current round {round_state['current_round']}")
-                return _duplicate_response("stale_round", client_key)
+                return LEDGER.duplicate("stale_round", client_key)
             delta_schema = str(body.get("deltaSchema") or "").strip()
             if _projection_required() and delta_schema != "embproj1":
                 log.warning(f"🚫 {client_key}: delta schema '{delta_schema or 'missing'}' after the "
@@ -2227,7 +2202,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                         raise HTTPException(status_code=429, detail=f"Minimum training time not met: {elapsed:.0f}s",
                             headers={"Retry-After": str(retry_after), "X-Status": "wait"})
             if HARDEN["MIN_SUBMIT_INTERVAL_S"] > 0 and not cc_matches_ticket:
-                last = client_last_submit.get(client_key, 0)
+                last = LEDGER.last_submit.get(client_key, 0)
                 if last > 0:
                     since = time.time() - last
                     if since < HARDEN["MIN_SUBMIT_INTERVAL_S"]:
@@ -2364,16 +2339,16 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
             with pool_lock:
                 if round_state.get("is_aggregating", False):
                     log.warning(f"🚫 {client_key}: round ended during upload; discarding")
-                    return _duplicate_response("round_ended_during_upload", client_key)
-                _q = _check_submission_quota(client_key, client_ip)
+                    return LEDGER.duplicate("round_ended_during_upload", client_key)
+                _q = LEDGER.over_quota(client_key, client_ip)
                 if _q:
                     log.warning(f"🚫 {client_key} over quota ({_q}); discarded")
-                    return _duplicate_response(_q, client_key)
+                    return LEDGER.duplicate(_q, client_key)
                 pool_id = task_meta.get("poolId")
                 pool = pools.get(pool_id) if pool_id else None
                 if not pool or pool["status"] != "training":
                     log.warning(f"🚫 {client_key}: pool {pool_id} missing/not training")
-                    return _duplicate_response("pool_gone", client_key)
+                    return LEDGER.duplicate("pool_gone", client_key)
 
                 # NEW: the submitter must be one of the clients the server
                 # itself placed in this pool. Closes the "fill remaining
@@ -2381,16 +2356,16 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                 # past submit_init via a stale uploadId or direct /fl/submit.
                 if client_key not in pool["clients"]:
                     log.warning(f"🚫 {client_key}: not a member of pool {pool_id} — rejecting submission")
-                    return _duplicate_response("not_pool_member", client_key)
+                    return LEDGER.duplicate("not_pool_member", client_key)
 
                 if client_key in pool["deltas"]:
                     log.warning(f"🚫 {client_key}: already submitted to {pool_id}")
-                    return _duplicate_response("already_submitted", client_key)
-                _count_submission(client_key, client_ip, task_id)
+                    return LEDGER.duplicate("already_submitted", client_key)
+                LEDGER.count(client_key, client_ip, task_id)
                 pool["deltas"][client_key] = final_delta_path
                 pool.setdefault("submitted_at", {})[client_key] = time.time()
-                _persist_submission(pool, client_key, final_delta_path, delta_metadata,
-                                    user_uuid=((get_current_user(request, USERS) or {}).get("uuid")))
+                LEDGER.record(pool, client_key, final_delta_path, delta_metadata,
+                              user_uuid=((get_current_user(request, USERS) or {}).get("uuid")))
                 submitted_path = final_delta_path
                 final_delta_path = None
                 client_pool_map.pop(client_key, None)
@@ -2407,7 +2382,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                          f"tokens={delta_metadata['tokensProcessed']:,})")
                 PUB.event("submission", user=PUB.who(client_key), tokens=delta_metadata["tokensProcessed"], pool=pool_id, filled=f"{n_sub}/{n_need}", cross_check=bool(cc_used))
                 if LIFECYCLE.maybe_complete(pool): pool_for_completion = pool
-                client_last_submit[client_key] = time.time()
+                LEDGER.last_submit[client_key] = time.time()
             if pool_for_completion is not None: COMPLETION.spawn(pool_for_completion)
             with stats_lock:
                 RUN_STATS.totals["totalTokens"] += delta_metadata["tokensProcessed"]
@@ -2446,62 +2421,6 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
 def _free_disk_bytes() -> int:
     try: return shutil.disk_usage(str(CHECKPOINT_DIR)).free
     except Exception: return 1 << 60
-def _pending_cap_reached() -> bool:
-    cap = HARDEN["MAX_PENDING_DELTAS"]
-    return cap > 0 and len(round_state["pending_deltas"]) >= cap
-def _check_submission_quota(client_key: str, client_ip: str) -> Optional[str]:
-    rnd = round_state["current_round"]
-    lc, ls = HARDEN["MAX_SUBMISSIONS_PER_CLIENT_ROUND"], HARDEN["MAX_SUBMISSIONS_PER_SUBNET_ROUND"]
-    if lc > 0 and submit_counts_client.get((rnd, client_key), 0) >= lc: return "client_round_limit"
-    if ls > 0 and submit_counts_subnet.get((rnd, get_subnet(client_ip)), 0) >= ls: return "subnet_round_limit"
-    return None
-def _count_submission(client_key: str, client_ip: str, task_id: Optional[str]):
-    rnd = round_state["current_round"]
-    submit_counts_client[(rnd, client_key)] = submit_counts_client.get((rnd, client_key), 0) + 1
-    sn = (rnd, get_subnet(client_ip)); submit_counts_subnet[sn] = submit_counts_subnet.get(sn, 0) + 1
-    if len(submit_counts_client) > 5000:
-        for d in (submit_counts_client, submit_counts_subnet):
-            for k in [k for k in d if k[0] < rnd]: del d[k]
-    TICKETS.submitted(client_key, task_id)
-def _duplicate_response(reason: str, client_key: str = "") -> dict:
-    """A refusal that answers HTTP 200 {"status": "success"} — the peer believes it worked.
-
-    That is deliberate (the client must not retry a delta the coordinator will never take),
-    but it made these drops invisible: `not_pool_member`, `pool_gone`, `stale_round` and the
-    quota limits left no trace anywhere.  They are counted in the same ledger as the HTTP
-    refusals, so /fl/round_status shows work that was silently thrown away.
-    """
-    if client_key: REFUSALS.duplicate(reason, client_key)
-    return {"status": "success", "duplicate": True, "reason": reason, "globalStep": MODEL.step,
-            "normalized": False, "round": round_state["current_round"], "loss": None, "savedPath": None}
-def _already_submitted(client_key: str, task_id: Optional[str]) -> bool:
-    """True when this client's delta for the task is already stored in its pool.
-
-    A submit whose response was lost (proxy 524/502 after the coordinator had
-    accepted the delta) is retried with the same, now-consumed ticket. Answering
-    from the pool turns that retry into a replay of the landed outcome instead
-    of a ticket_consumed 403 the client reports as a lost round.
-    """
-    if not client_key or not task_id: return False
-    _tm = db["tasks"].get(task_id) if isinstance(db, dict) else None
-    _pool_id = _tm.get("poolId") if _tm else None
-    _pool = pools.get(_pool_id) if _pool_id else None
-    if _pool and client_key in _pool.get("deltas", {}): return True
-    # The pool row is popped as soon as the pool completes — often before a
-    # lost-response retry arrives (and the retrying client is usually the last
-    # member, whose submit completed the pool). The participating-clients
-    # record and the ORCH submission log survive the pop within the round.
-    _pc = round_state.get("participating_clients") if isinstance(round_state, dict) else None
-    _entry = _pc.get(client_key) if isinstance(_pc, dict) else None
-    if _entry and _entry.get("submitted") and (not _pool_id or _entry.get("poolId") == _pool_id): return True
-    if ORCH is not None and _pool_id:
-        try:
-            return any(s.client_key == client_key
-                       for s in ORCH.submission.load_submissions(pool_id=_pool_id))
-        except Exception:
-            return False
-    return False
-
 def _bounded_tokens(body: dict, client_key: str, local_steps: int) -> int:
     try: claimed = max(0, int(body.get("tokensProcessed", 0) or 0))
     except Exception: claimed = 0
@@ -2539,7 +2458,7 @@ INTAKE = UploadIntake(
                        require_q4_engram=CLIENT_ENGRAM_CODEC == "q4" and ENGRAM_CODEC_POLICY == "reject"))
 FINALIZER = UploadFinalizer(
     UPLOADS, users=USERS, submissions=ORCH.submission if ORCH is not None else None, objects=OBJECT_STORE,
-    process=_guarded_process, already_submitted=_already_submitted, duplicate_response=_duplicate_response, limits=HARDEN)
+    process=_guarded_process, already_submitted=LEDGER.already_submitted, duplicate_response=LEDGER.duplicate, limits=HARDEN)
 def process_compressed_payload(compressed_path: str, client_ip: str, client_key: str, request: Request, init_meta: Optional[dict] = None):
     temp_decompressed = None
     try:

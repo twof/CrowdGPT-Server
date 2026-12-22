@@ -32,8 +32,10 @@ from crowdgpt_server.aggregation.budget import RoundBudget  # noqa: E402
 from crowdgpt_server.deltas.files import pool_delta_stats, stored_norm  # noqa: E402
 from crowdgpt_server.krum_stream import open_delta  # noqa: E402
 from crowdgpt_server.model.state import ModelState  # noqa: E402
+from crowdgpt_server.pools.state import PoolState  # noqa: E402
 from crowdgpt_server.tasks.tickets import TaskTickets  # noqa: E402
 from crowdgpt_server.uploads import finalize, owners  # noqa: E402
+from crowdgpt_server.uploads.ledger import SubmissionLedger  # noqa: E402
 
 MODEL_SIZE = 8
 ENG_DIM = 2
@@ -90,7 +92,7 @@ class UploadToAggregationTest(unittest.TestCase):
             "client_hardware", "ready_pools", "ORCH", "CLIENT_CODEC", "CLIENT_SPARSE_FRAC",
             "DENSE_DELTA_POLICY", "CROWDGPT_AGG_MODE", "MOMENTUM",
             "BUDGET", "ONLINE_STEP_TOKENS",
-            "DELTA_TEMP_DIR", "active_clients")}
+            "DELTA_TEMP_DIR", "active_clients", "LEDGER")}
         self._cfg = dict(server.MODEL_CONFIG)
         self._cc = dict(server.CROSS_CHECK)
         self._fl = dict(server.FL_CONFIG)
@@ -116,7 +118,7 @@ class UploadToAggregationTest(unittest.TestCase):
         server.AVERAGE = mock.Mock(updates=0, step=0, pending=0.0, decay=lambda: 0.0, min_dt=lambda: 0.0)
         server.CHECKPOINTS = mock.Mock(saved_step=None, load_model=lambda: False)
         server.ORCH = None
-        self._submissions, server.FINALIZER.submissions = server.FINALIZER.submissions, None
+        self._finalizer = {k: getattr(server.FINALIZER, k) for k in ("submissions", "already_submitted", "duplicate_response")}
         server.FL_CONFIG["WEIGHT_DECAY"] = 0.0
         server.FL_CONFIG["SERVER_LR"] = 1.0
         server.FL_CONFIG["MIN_LR_MULT"] = 1.0
@@ -147,6 +149,10 @@ class UploadToAggregationTest(unittest.TestCase):
         server.active_clients = {CLIENT_KEY: time.time(), "ck-other": time.time()}
         server.TICKETS = TaskTickets(None, model=server.MODEL, round_state=server.round_state, pools=server.POOLS, lock=server.shard_lock,
                                      limits=server.HARDEN, cross_check=server.CROSS_CHECK, matchmaking=server.MATCHMAKING, max_stale_steps=64)
+        server.LEDGER = SubmissionLedger(None, model=server.MODEL, round_state=server.round_state, pools=PoolState(by_id=server.pools),
+                                         tasks=server.db["tasks"], tickets=server.TICKETS, refusals=server.REFUSALS, limits=server.HARDEN)
+        server.FINALIZER.submissions = None
+        server.FINALIZER.already_submitted, server.FINALIZER.duplicate_response = server.LEDGER.already_submitted, server.LEDGER.duplicate
         server.client_hardware = {CLIENT_KEY: {"autocast": "bf16", "optim": "adamw32"}}
 
     def _ask_as(self, client_key):
@@ -156,7 +162,7 @@ class UploadToAggregationTest(unittest.TestCase):
             p.start(); self.addCleanup(p.stop)
 
     def tearDown(self):
-        server.FINALIZER.submissions = self._submissions
+        for k, v in self._finalizer.items(): setattr(server.FINALIZER, k, v)
         for k, v in self._saved.items():
             setattr(server, k, v)
         # In place: other services hold these same dicts.

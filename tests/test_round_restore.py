@@ -1,12 +1,9 @@
 """A restart in the middle of a round keeps the round and the pools that are training in it."""
 from __future__ import annotations
 
-import ast
-import hashlib
 import logging
 import os
 import sqlite3
-import sys
 import threading
 import time
 from pathlib import Path
@@ -25,15 +22,13 @@ from crowdgpt_server.pools.state import PoolState
 from crowdgpt_server.pools.store import PoolStore
 from crowdgpt_server.rounds.store import RoundStore
 from crowdgpt_server.tasks.tickets import TaskTickets
+from crowdgpt_server.uploads.ledger import SubmissionLedger
 from pool_services import lifecycle, rescue_seats, task_payload
-from server_source import SERVER_PY
-TREE = ast.parse(SERVER_PY.read_text(encoding="utf-8"))
-FUNCS = ("_persist_submission",)
 A, B, C = "user:a:dev:1", "user:b:dev:1", "user:c:dev:1"
 
 
 class Server:
-    """The round and pool functions of server.py on a real SQLite store.
+    """The round and pool services on a real SQLite store.
 
     Opening a second Server on the same directory is a restart: everything in memory is new.
     """
@@ -43,7 +38,7 @@ class Server:
         self.orch = Orchestrator.open(base / "state.sqlite3", identity_path=base / "node.pem")
         self.completed: list = []
         self.ns = {
-            "os": os, "time": time, "hashlib": hashlib, "Optional": Optional,
+            "os": os, "time": time, "Optional": Optional,
             "log": logging.getLogger("test_round_restore"), "ORCH": self.orch, "MODEL": ModelState(step=step),
             "pools": {}, "client_pool_map": {}, "ready_pools": [], "active_clients": {},
             "db": {"tasks": {}}, "LEGACY_CLIENT_LR": 1e-4,
@@ -67,10 +62,8 @@ class Server:
         self.rounds = RoundStore(self.orch, live=live, model=self.MODEL, pools=pools, tasks=self.db["tasks"], tickets=tickets, cross_check=self.CROSS_CHECK, lock=lock)
         self.ns["RESCUE"] = rescue_seats(self.ns)
         self.lifecycle = lifecycle(self.ns)
-        found = {n.name for n in TREE.body if isinstance(n, ast.FunctionDef)}
-        assert not set(FUNCS) - found, f"server.py does not define {set(FUNCS) - found}"
-        body = [n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name in FUNCS]
-        exec(compile(ast.Module(body, []), "server.py", "exec"), self.ns)
+        self.ledger = SubmissionLedger(self.orch, model=self.MODEL, round_state=self.round_state, pools=pools, tasks=self.db["tasks"],
+                                       tickets=tickets, refusals=None, limits={})
 
     def __getattr__(self, name):
         try: return self.__dict__["ns"][name]
@@ -96,7 +89,7 @@ class Server:
         path = self.base / f"delta_{pool['pool_id']}_{client.replace(':', '_')}.bin"
         path.write_bytes(client.encode())
         pool["deltas"][client] = str(path)
-        self._persist_submission(pool, client, str(path), {"checksum": pool["pool_id"] + client})
+        self.ledger.record(pool, client, str(path), {"checksum": pool["pool_id"] + client})
 
 
 def restart(old: Server, *, step: int) -> Server:

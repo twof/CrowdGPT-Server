@@ -246,7 +246,7 @@ class StreamingEngramSubmitTests(unittest.TestCase):
                 event=lambda *a, **kw: pub_events.append((a, kw)),
             ),
             "TICKETS": mock.Mock(rejection=lambda *a, **kw: None, receipt_rejection=lambda *a, **kw: None, issued_at=lambda *a: None),
-            "_check_submission_quota": lambda *a, **kw: None,
+            "LEDGER": SimpleNamespace(over_quota=lambda *a: None),
             "_bytes_per_param": lambda fmt: 2,
             "_decode_delta_chunk": lambda buf, fmt: torch.frombuffer(buf, dtype=torch.uint16).view(torch.bfloat16).float(),
             "_encode_float32_to_bf16_bytes": lambda t: t.to(torch.bfloat16).contiguous().view(torch.uint16).numpy().tobytes(),
