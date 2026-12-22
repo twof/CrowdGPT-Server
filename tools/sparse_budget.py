@@ -83,6 +83,8 @@ def _patch_server():
     server.MODEL.step = 0
     server.get_current_user = lambda req: None
     server.CHECKPOINTS = Mock(saved_step=None)
+    server.AVERAGE = Mock()
+    server.MOMENTUM = Mock(wte_end=0, beta=lambda: 0.0)
     server.ORCH = None
     server.FL_CONFIG["WEIGHT_DECAY"] = 0.0
     server.FL_CONFIG["SERVER_LR"] = 1.0
