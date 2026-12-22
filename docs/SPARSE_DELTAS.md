@@ -35,7 +35,7 @@ old arithmetic exactly.
 
 ## What the coordinator does now
 
-1. **Stores the block verbatim** (`process_decompressed_payload`). One write, no temp
+1. **Stores the block verbatim** (`uploads/delta.py`). One write, no temp
    expansion, no second copy. `delta_norm` comes from the entry list, not from a dense scan.
 2. **Canonicalises once, on write** — sort by index, sum repeats. Ascending is what the
    cross-check's `searchsorted` needs, and summing repeats means the stored vector equals what

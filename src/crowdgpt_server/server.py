@@ -135,13 +135,12 @@ log = logging.getLogger(__name__)
 # (tests/test_server_version.py checks that the two agree).
 SERVER_VERSION = "3.4"
 
-import numpy as np
 import torch
 try:
     torch.set_num_threads(max(1, int(_CAP_N)))
     torch.set_num_interop_threads(1)
 except Exception: pass
-from fastapi import FastAPI, Request, HTTPException
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
@@ -207,7 +206,7 @@ from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.model.streaming import WeightStreams
 from crowdgpt_server.model.stats import RunStats
 from crowdgpt_server.pools.activation import PoolActivator
-from crowdgpt_server.pools.compat import Compatibility, norm_opt
+from crowdgpt_server.pools.compat import Compatibility
 from crowdgpt_server.pools.completion import PoolCompletion
 from crowdgpt_server.pools.lag import PoolLag
 from crowdgpt_server.pools.lifecycle import PoolLifecycle
@@ -236,12 +235,13 @@ from crowdgpt_server.tasks.tickets import TaskTickets
 from crowdgpt_server.traffic import ControlPlaneTraffic, Refusals
 from crowdgpt_server.uploads import objects as object_router
 from crowdgpt_server.uploads import router as upload_router
-from crowdgpt_server.uploads.delta import DeltaReader, UploadedDelta
+from crowdgpt_server.uploads.delta import DeltaReader
 from crowdgpt_server.uploads.dependencies import ObjectUploads
 from crowdgpt_server.uploads.finalize import UploadFinalizer
 from crowdgpt_server.uploads.intake import UploadIntake, UploadLimits
 from crowdgpt_server.uploads.lane import UploadLane
 from crowdgpt_server.uploads.ledger import SubmissionLedger
+from crowdgpt_server.uploads.processing import SubmissionProcessor
 from crowdgpt_server.uploads.sessions import UploadSessions
 from crowdgpt_server.proposals import router as proposals_router
 from crowdgpt_server.evaluation import router as evaluation_router
@@ -250,7 +250,6 @@ from crowdgpt_server.evaluation.ratchet import MODES as LOSS_CHECK_MODES, LossRa
 from crowdgpt_server.publishing.downloads import WeightDownloads
 from crowdgpt_server.publishing.repository import HubRepository
 from crowdgpt_server.publishing.uploader import WeightUploader
-from crowdgpt_server.auth.dependencies import get_current_user
 from crowdgpt_server.auth.service import AuthLimits, ResetMail
 from crowdgpt_server.auth.store import UserStore
 from crowdgpt_server.password_recovery import ResetMailer
@@ -1352,8 +1351,6 @@ WAITING = WaitingClients()
 POOL_TIMES = PoolTimes(quiet_s=FL_CONFIG["IP_TIMEOUT_S"])
 
 
-upload_slots = threading.BoundedSemaphore(max(1, HARDEN["MAX_CONCURRENT_UPLOADS"]))
-_commit_lock = threading.Lock()
 
 # ---- execution lanes ---------------------------------------------------------------
 # Two very different requests share this process and must not share a thread pool.  A
@@ -1411,19 +1408,6 @@ except ValueError:
     RESET_MAIL = None
     log.warning("Password recovery disabled: check CROWDGPT_PUBLIC_URL and CROWDGPT_SMTP_* settings")
 
-DAILY_KEEP_DAYS = 35
-
-def _utc_day(ts: Optional[float] = None) -> str:
-    return datetime.fromtimestamp(ts if ts is not None else time.time(), tz=timezone.utc).strftime("%Y-%m-%d")
-
-def _credit_daily(stats: dict, tokens: int, steps: int):
-    """Per-user per-UTC-day counters kept in users.json (stats["daily"]); call with USERS.lock held."""
-    d = stats.setdefault("daily", {})
-    row = d.setdefault(_utc_day(), {"tokens": 0, "steps": 0, "submissions": 0})
-    row["tokens"] = row.get("tokens", 0) + int(tokens); row["steps"] = row.get("steps", 0) + int(steps)
-    row["submissions"] = row.get("submissions", 0) + 1
-    if len(d) > DAILY_KEEP_DAYS:
-        for k in sorted(d)[:len(d) - DAILY_KEEP_DAYS]: d.pop(k, None)
 
 # ============ CLIENT IDENTITY ============
 COUNTRY_LOOKUP = CountryLookup(BASE_DIR / "GeoLite2-Country.mmdb")
@@ -1433,18 +1417,7 @@ COUNTRIES = CountryStore(DATA_DIR / "user_countries.json")
 CLIENT_VERSIONS = ClientVersionGate(CHECKPOINT_DIR / "min_client_version.json",
                                     os.getenv("CROWDGPT_MIN_CLIENT_VERSION", "") or "",
                                     block_unversioned=os.getenv("CROWDGPT_BLOCK_UNVERSIONED", "1") == "1")
-# Deltas must carry the 4.13 projection once the anchor has passed. The version header alone
-# is not enough: a build that omits it, or a task whose createdAt the client ignored, still
-# uploads a `plain` delta and the pool silently pairs it with an `embproj1` one. The server
-# never read deltaSchema at all, so that pair only showed up as norm_ratio ~3 and cos ~0.07.
-_EMB_SHARED_AT = os.getenv("CROWDGPT_EMB_SHARED_AT", "2026-12-05T18:00:00Z")
-
-def _projection_required() -> bool:
-    try:
-        anchor = datetime.fromisoformat(_EMB_SHARED_AT.replace("Z", "+00:00"))
-        return datetime.now(timezone.utc) >= anchor
-    except Exception:
-        return False
+EMB_SHARED_AT = os.getenv("CROWDGPT_EMB_SHARED_AT", "2026-12-05T18:00:00Z")
 
 CODEC_GATE = CodecGate(DeltaCodecs(base=CLIENT_CODEC, sparse_frac=CLIENT_SPARSE_FRAC, dense_policy=DENSE_DELTA_POLICY,
                                    engram=CLIENT_ENGRAM_CODEC, engram_policy=ENGRAM_CODEC_POLICY))
@@ -1640,12 +1613,6 @@ def _fetch_published(filename: str, revision: str) -> str:
     cache.mkdir(parents=True, exist_ok=True)
     return hf_hub_download(repo_id=HF_REPO_ID, filename=filename, revision=revision, token=HF_TOKEN, cache_dir=str(cache))
 
-def compute_max_allowed_norm(local_steps, rank=None):
-    steps = max(1, int(local_steps or 1))
-    base = FL_CONFIG["DELTA_NORM_BASE"] * math.sqrt(steps / 100.0)
-    rank_factor = np.sqrt(rank / LORA_CONFIG["FULL_RANK"]) if rank and rank < LORA_CONFIG["FULL_RANK"] else 1.0
-    return base * rank_factor
-
 RATCHET = LossRatchet(CHECKPOINTS.files, model=MODEL, checkpoints=CHECKPOINTS, config=HARDEN, round_state=round_state, publog=PUB,
                       shard_lock=shard_lock, stats_lock=stats_lock)
 ROUND_LOG = RoundLog(ORCH, node_id=NODE_ID, publog=PUB, model=MODEL, ratchet=RATCHET, traffic=TRAFFIC, run_stats=RUN_STATS, published=PUBLISHED,
@@ -1694,343 +1661,20 @@ threading.Thread(target=STATUS_FILES.write_forever, daemon=True).start()
 if MODEL_VERSION == "v1.7" and DATASET_REFRESH_INTERVAL_S > 0:
     threading.Thread(target=CHUNKS.refresh_forever, args=(DATASET_REFRESH_INTERVAL_S,), daemon=True).start()
 
-# ============ SUBMISSION PROCESSING ============
-def _read_submit_header_task_id(dec_path: str) -> Optional[str]:
-    """taskId from a payload header, or None when it cannot be read safely.
-
-    The 4-byte length is client-controlled: a forged one would make the server read a whole
-    delta into memory just to look for a taskId, so anything above MAX_SUBMIT_HEADER_BYTES is
-    refused without reading.
-    """
-    try:
-        with open(dec_path, 'rb') as f:
-            raw = f.read(4)
-            if len(raw) < 4: return None
-            n = int.from_bytes(raw, "little")
-            if n == 0 or n > MAX_SUBMIT_HEADER_BYTES:
-                log.warning(f"⚠️ submit header length {n:,} refused (cap {MAX_SUBMIT_HEADER_BYTES:,} B)")
-                return None
-            body = json.loads(f.read(n).decode("utf-8"))
-        tid = body.get("taskId") if isinstance(body, dict) else None
-        return str(tid) if tid else None
-    except Exception:
-        return None
-
-DELTA_READER = DeltaReader(CODEC_GATE, model_size=MODEL_SIZE, engram_dim=ENG_DIM, engram_buckets=ENG_NUM_BUCKETS, limits=HARDEN, publog=PUB, work=WORK_TMP,
-                           mem_guard=_mem_guard)
-
-def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str, request: Request, init_meta: Optional[dict] = None):
-    _ticket_reason = TICKETS.rejection(client_key,
-        task_id=((init_meta or {}).get("taskId")),
-        ticket_id=((init_meta or {}).get("ticketId")))
-    if _ticket_reason in ("ticket_expired", "ticket_mismatch", "ticket_task_mismatch",
-                          "ticket_consumed", "base_weights_changed"):
-        _fb_tid = (init_meta or {}).get("taskId") or _read_submit_header_task_id(dec_path)
-        # base_weights_changed is checked before `consumed` in TaskTickets.rejection, so a
-        # landed delta retried late (online mode advances MODEL.step per pool) must
-        # still replay when already_submitted proves the delta landed.
-        if _ticket_reason in ("ticket_consumed", "ticket_expired", "base_weights_changed") and LEDGER.already_submitted(client_key, _fb_tid):
-            log.info(f"♻️ {client_key}: retry after a lost response; delta already stored, replaying success")
-            return LEDGER.duplicate("already_submitted", client_key)
-        log.warning(f"🚫 {client_key}: ticket rejected ({_ticket_reason})")
-        raise HTTPException(status_code=403, detail={"reason": _ticket_reason})
-    _receipt_reason = TICKETS.receipt_rejection(client_key, init_meta)
-    if _receipt_reason:
-        log.warning(f"🚫 {client_key}: receipt rejected ({_receipt_reason})")
-        raise HTTPException(status_code=403, detail={"reason": _receipt_reason})
-    delta = UploadedDelta(); final_delta_path = None
-    try:
-        with open(dec_path, 'rb') as dec_f:
-            payload_len_bytes = dec_f.read(4)
-            if len(payload_len_bytes) < 4: raise HTTPException(status_code=400, detail="Invalid payload")
-            payload_len = struct.unpack('<I', payload_len_bytes)[0]
-            if payload_len > MAX_SUBMIT_HEADER_BYTES:
-                raise HTTPException(status_code=400, detail="Header too large")
-            payload_bytes = dec_f.read(payload_len)
-            if len(payload_bytes) < payload_len: raise HTTPException(status_code=400, detail="Incomplete JSON")
-            body = json.loads(payload_bytes.decode('utf-8'))
-            if init_meta:
-                for k in ("taskId", "weightFormat", "hasEngram", "engramSparseCount"):
-                    if k in init_meta and body.get(k) != init_meta.get(k):
-                        raise HTTPException(status_code=400, detail=f"Init mismatch: {k}")
-                if "engramCodec" in init_meta:
-                    _init_ec = str(init_meta.get("engramCodec") or "bf16").strip().lower()
-                    _body_ec = str(body.get("engramCodec") or "bf16").strip().lower()
-                    if _body_ec != _init_ec:
-                        raise HTTPException(status_code=400, detail="Init mismatch: engramCodec")
-            _q = LEDGER.over_quota(client_key, client_ip)
-            if _q:
-                log.warning(f"🚫 {client_key} over quota ({_q}); delta discarded")
-                return LEDGER.duplicate(_q, client_key)
-            DELTA_READER.read(dec_f, body, delta, client_key, client_ip)
-            task_id = body.get("taskId")
-            task_meta = db["tasks"].get(task_id)
-            if task_meta is None: raise HTTPException(status_code=404, detail="Task expired")
-            if task_meta.get("round") != round_state["current_round"]:
-                log.info(f"🚫 {client_key}: stale submission — task round {task_meta.get('round')}, current round {round_state['current_round']}")
-                return LEDGER.duplicate("stale_round", client_key)
-            delta_schema = str(body.get("deltaSchema") or "").strip()
-            if _projection_required() and delta_schema != "embproj1":
-                log.warning(f"🚫 {client_key}: delta schema '{delta_schema or 'missing'}' after the "
-                            f"projection anchor {_EMB_SHARED_AT} — refusing; the client must run 4.13+")
-                raise HTTPException(status_code=426, detail={
-                    "status": "update_required", "minVersion": "4.13",
-                    "reason": "projection_required",
-                    "message": "This delta has no embedding projection; update the client to 4.13+."})
-            cc_used = bool(body.get("crossCheckUsed", False))
-            cc_actual_seed = body.get("actualSeed")
-            cc_actual_steps = body.get("actualSteps")
-            cc_actual_bs = body.get("actualBatchSize")
-            cc_actual_opt = (body.get("actualOptimizer") or "").lower()
-            cc_solo_module = body.get("soloModule")
-            cc_solo_modules = body.get("soloModules")
-            cc_solo_split = body.get("soloSplit")
-            # Which training rule produced this delta, and how many local steps
-            # it took between synchronisations. Both are advisory: a delta is one
-            # flat vector, so the server cannot prove them, only check the round
-            # agrees (see solo_check.check_round_paradigms).
-            cc_paradigm = (body.get("paradigm") or "backprop")
-            try: cc_diloco_inner = int(body.get("dilocoInner") or 0)
-            except (TypeError, ValueError): cc_diloco_inner = 0
-            CROSS_CHECKS.paradigms[client_key] = {"submissionId": client_key,
-                                                  "paradigm": cc_paradigm,
-                                                  "dilocoInner": cc_diloco_inner}
-            if str(cc_paradigm).strip().lower() != "backprop":
-                log.info("🧠 %s: submitted a %s update (inner=%d); the merge path is "
-                         "still the whole-model layout, so this is recorded not verified",
-                         client_key, cc_paradigm, cc_diloco_inner)
-            if cc_solo_module is not None:
-                CROSS_CHECKS.solo_modules[client_key] = {"submissionId": client_key,
-                                                         "soloModule": cc_solo_module,
-                                                         "soloModules": cc_solo_modules,
-                                                         "soloSplit": cc_solo_split}
-            tgt_autocast = task_meta.get("targetAutocast")
-            if tgt_autocast and tgt_autocast != "any" and cc_used:
-                hw = client_hardware.get(client_key) or {}
-                native_ac = (hw.get("autocast") or "any").lower()
-                if native_ac in ("bf16", "fp32") and native_ac != tgt_autocast:
-                    log.info(f"ℹ️ {client_key}: pool forced {tgt_autocast}, client native {native_ac}")
-            # Pre-v2.7 clients don't report actualOptimizer, so an arriving
-            # delta implies the client either honored targetOptimizer or the
-            # v2.0+ client logic would have aborted the round. Record the
-            # expected optimizer in the delta metadata for post-hoc analysis.
-            tgt_opt_n = norm_opt(task_meta.get("targetOptimizer"))
-            if cc_actual_opt and tgt_opt_n not in ("any", "") and norm_opt(cc_actual_opt) != tgt_opt_n:
-                log.warning(f"⚠️ {client_key}: optimizer mismatch actual={norm_opt(cc_actual_opt)} target={tgt_opt_n}")
-            cc_matches_ticket = False
-            if cc_used and CROSS_CHECK["ENABLED"]:
-                tgt_steps = task_meta.get("targetLocalSteps")
-                tgt_bs = task_meta.get("targetBatchSize")
-                tgt_seed = task_meta.get("targetSeed")
-                try:
-                    cc_matches_ticket = (
-                        tgt_steps is not None and cc_actual_steps is not None and int(cc_actual_steps) == int(tgt_steps)
-                        and tgt_bs is not None and cc_actual_bs is not None and int(cc_actual_bs) == int(tgt_bs)
-                        and tgt_seed is not None and cc_actual_seed is not None and int(cc_actual_seed) == int(tgt_seed)
-                    )
-                except (TypeError, ValueError): cc_matches_ticket = False
-            if HARDEN["MIN_TRAIN_TIME_S"] > 0 and not cc_matches_ticket:
-                issued_at = TICKETS.issued_at(client_key, task_id)
-                if issued_at is not None:
-                    elapsed = time.time() - issued_at
-                    if elapsed < HARDEN["MIN_TRAIN_TIME_S"]:
-                        retry_after = int(HARDEN["MIN_TRAIN_TIME_S"] - elapsed) + 1
-                        log.warning(f"🚫 {client_key}: submit after {elapsed:.0f}s < {HARDEN['MIN_TRAIN_TIME_S']}s")
-                        raise HTTPException(status_code=429, detail=f"Minimum training time not met: {elapsed:.0f}s",
-                            headers={"Retry-After": str(retry_after), "X-Status": "wait"})
-            if HARDEN["MIN_SUBMIT_INTERVAL_S"] > 0 and not cc_matches_ticket:
-                last = LEDGER.last_submit.get(client_key, 0)
-                if last > 0:
-                    since = time.time() - last
-                    if since < HARDEN["MIN_SUBMIT_INTERVAL_S"]:
-                        retry_after = int(HARDEN["MIN_SUBMIT_INTERVAL_S"] - since) + 1
-                        raise HTTPException(status_code=429, detail=f"Minimum submit interval not met: {since:.0f}s",
-                            headers={"Retry-After": str(retry_after), "X-Status": "wait"})
-            shard_id_for_meta = task_meta.get("shardId")
-            try: rank = int(body.get("loraRank", LORA_CONFIG["FULL_RANK"]) or LORA_CONFIG["FULL_RANK"])
-            except Exception: rank = LORA_CONFIG["FULL_RANK"]
-            if rank <= 0: rank = LORA_CONFIG["FULL_RANK"]
-            try: local_steps = int(body.get("localSteps", 1) or 1)
-            except Exception: local_steps = 1
-            if local_steps <= 0: local_steps = 1
-            local_steps = min(local_steps, HARDEN["MAX_LOCAL_STEPS"])
-            # The token cap, merge weight and norm limit all grow with localSteps,
-            # so never credit more steps than the task assigned.
-            try: assigned_steps = int(task_meta.get("targetLocalSteps") or 0)
-            except (TypeError, ValueError): assigned_steps = 0
-            if 0 < assigned_steps < local_steps:
-                log.warning(f"⚠️ {client_key}: localSteps {local_steps} clamped to assigned {assigned_steps}")
-                local_steps = assigned_steps
-            # A3: the client reports the optimizer steps it actually took (and its accum), so the
-            # aggregate can be normalised by steps instead of by an assumed trajectory length.
-            # Absent fields mean a legacy client; they are stored as absent, never guessed.
-            try: opt_steps = int(body.get("optimizerSteps") or 0)
-            except Exception: opt_steps = 0
-            if opt_steps < 0: opt_steps = 0
-            if opt_steps > local_steps: opt_steps = local_steps
-            try: accum_steps = int(body.get("accum") or 0)
-            except Exception: accum_steps = 0
-            if accum_steps < 0: accum_steps = 0
-            if accum_steps > HARDEN["MAX_LOCAL_STEPS"]: accum_steps = HARDEN["MAX_LOCAL_STEPS"]
-            loss_raw = body.get("loss", (init_meta or {}).get("loss")); loss_float = None
-            try:
-                if loss_raw is not None:
-                    loss_float = float(loss_raw)
-                    if math.isnan(loss_float) or math.isinf(loss_float): loss_float = None
-            except Exception: loss_float = None
-            if loss_float is not None and not plausible_loss(loss_float):
-                log.warning(f"🚫 {client_key}: implausible reported loss {loss_float}")
-                PUB.event("implausible_loss", client=PUB.who(client_key), loss=loss_float)
-                raise HTTPException(status_code=400, detail={"reason": "implausible_loss"})
-            max_allowed = compute_max_allowed_norm(local_steps, rank)
-            abs_max = max(FL_CONFIG["DELTA_NORM_ABSOLUTE_MAX"], max_allowed * 3)
-            if delta.submitted_norm > abs_max:
-                ban_subnet(client_ip, f"delta norm {delta.submitted_norm:.0f} > {abs_max:.0f}")
-                raise HTTPException(status_code=400, detail=f"Delta too large ({delta.submitted_norm:.2f})")
-            ts = int(time.time() * 1000)
-            safe_key = client_key.replace(":", "_").replace(".", "_")
-            final_delta_path = str(DELTA_TEMP_DIR / f"delta_{safe_key}_{ts}.bin")
-            delta_metadata = {"nodeKey": client_key, "nodeIp": client_ip,
-                "ticketId": ((init_meta or {}).get("ticketId") or body.get("ticketId")),
-                "checksum": ((init_meta or {}).get("checksum") or body.get("checksum")),
-                "deltaSchema": delta_schema,
-                "delta_norm": delta.norm, "rank": rank, "loss": loss_float,
-                "localSteps": local_steps, "tokensProcessed": _bounded_tokens(body, client_key, local_steps),
-                **({"optimizerSteps": opt_steps, "accum": accum_steps} if opt_steps > 0 else {}),
-                "normalized": False, "submittedAt": int(time.time() * 1000), "weightFormat": "bf16",
-                "shardId": shard_id_for_meta, "taskId": task_id, "crossCheckUsed": cc_used,
-                "actualSeed": cc_actual_seed, "actualSteps": cc_actual_steps,
-                "actualBatchSize": cc_actual_bs, "actualOptimizer": cc_actual_opt,
-                **({"soloModule": cc_solo_module, "soloModules": cc_solo_modules,
-                    "soloSplit": cc_solo_split} if cc_solo_module is not None else {}),
-                "paradigm": cc_paradigm, "dilocoInner": cc_diloco_inner,
-                "expected_optimizer": norm_opt(task_meta.get("targetOptimizer")),   # ← add this
-                # A dense delta is aggregated like any other; this only records that it came in
-                # on the deprecated transport, and how much of it survived the strip, so the log
-                # and the round record can show it without re-reading the whole file.
-                # `baseCodec` is set by UploadedDelta.write when the strip succeeded.
-                **({"deprecated": "dense", "submittedNorm": round(delta.submitted_norm, 4)}
-                   if delta.deprecated else {}),
-                **({"engramCodec": delta.engram_codec} if delta.engram_indices is not None else {}),
-            }
-            delta.write(final_delta_path, delta_metadata, max_allowed, client_key)
-            delta.discard()
-            submitted_path = None
-            pool_for_completion = None
-            with pool_lock:
-                if round_state.get("is_aggregating", False):
-                    log.warning(f"🚫 {client_key}: round ended during upload; discarding")
-                    return LEDGER.duplicate("round_ended_during_upload", client_key)
-                _q = LEDGER.over_quota(client_key, client_ip)
-                if _q:
-                    log.warning(f"🚫 {client_key} over quota ({_q}); discarded")
-                    return LEDGER.duplicate(_q, client_key)
-                pool_id = task_meta.get("poolId")
-                pool = pools.get(pool_id) if pool_id else None
-                if not pool or pool["status"] != "training":
-                    log.warning(f"🚫 {client_key}: pool {pool_id} missing/not training")
-                    return LEDGER.duplicate("pool_gone", client_key)
-
-                # NEW: the submitter must be one of the clients the server
-                # itself placed in this pool. Closes the "fill remaining
-                # delta slots from outside" attack even if an attacker gets
-                # past submit_init via a stale uploadId or direct /fl/submit.
-                if client_key not in pool["clients"]:
-                    log.warning(f"🚫 {client_key}: not a member of pool {pool_id} — rejecting submission")
-                    return LEDGER.duplicate("not_pool_member", client_key)
-
-                if client_key in pool["deltas"]:
-                    log.warning(f"🚫 {client_key}: already submitted to {pool_id}")
-                    return LEDGER.duplicate("already_submitted", client_key)
-                LEDGER.count(client_key, client_ip, task_id)
-                pool["deltas"][client_key] = final_delta_path
-                pool.setdefault("submitted_at", {})[client_key] = time.time()
-                LEDGER.record(pool, client_key, final_delta_path, delta_metadata,
-                              user_uuid=((get_current_user(request, USERS) or {}).get("uuid")))
-                submitted_path = final_delta_path
-                final_delta_path = None
-                client_pool_map.pop(client_key, None)
-                entry = round_state["participating_clients"].get(client_key)
-                if entry is None:
-                    round_state["participating_clients"][client_key] = {
-                        "joined": time.time(), "submitted": True, "ultimatum_sent": False, "poolId": pool_id}
-                else:
-                    entry["submitted"] = True; entry["ultimatum_sent"] = False; entry["poolId"] = pool_id
-                n_sub = len(pool["deltas"]); n_need = len(pool["clients"])
-                log.info(f"📥 {client_key} → pool {pool_id} ({n_sub}/{n_need}, chunk={pool['chunk_idx']}, "
-                         f"norm={delta.norm:.2f}, cc={cc_used}, "
-                         f"tgt_opt={norm_opt(task_meta.get('targetOptimizer'))}, "
-                         f"tokens={delta_metadata['tokensProcessed']:,})")
-                PUB.event("submission", user=PUB.who(client_key), tokens=delta_metadata["tokensProcessed"], pool=pool_id, filled=f"{n_sub}/{n_need}", cross_check=bool(cc_used))
-                if LIFECYCLE.maybe_complete(pool): pool_for_completion = pool
-                LEDGER.last_submit[client_key] = time.time()
-            if pool_for_completion is not None: COMPLETION.spawn(pool_for_completion)
-            with stats_lock:
-                RUN_STATS.totals["totalTokens"] += delta_metadata["tokensProcessed"]
-                RUN_STATS.totals["totalSteps"] += local_steps
-                if loss_float is not None and loss_float > 0:
-                    RUN_STATS.totals["lastLoss"] = loss_float
-                    RUN_STATS.totals["lossHistory"].append(loss_float)
-                    RUN_STATS.totals["lossHistory"] = RUN_STATS.totals["lossHistory"][-100:]
-                RUN_STATS.lora["total_submissions"] += 1
-                RUN_STATS.lora["rank_distribution"][str(rank)] = RUN_STATS.lora["rank_distribution"].get(str(rank), 0) + 1
-                RUN_STATS.lora["last_update"] = datetime.now(timezone.utc).isoformat()
-            auth_user = get_current_user(request, USERS)
-            if auth_user:
-                with USERS.lock:
-                    ur = USERS.db["users"].get(auth_user["uuid"])
-                    if ur:
-                        ur["stats"]["totalTokens"] = ur["stats"].get("totalTokens", 0) + delta_metadata["tokensProcessed"]
-                        ur["stats"]["totalSteps"] = ur["stats"].get("totalSteps", 0) + local_steps
-                        _credit_daily(ur["stats"], delta_metadata["tokensProcessed"], local_steps)
-                        USERS.save()
-            with _commit_lock:
-                # The crash-recovery record only; the display files (status.json,
-                # leaderboard.json, public log) are debounced by the status writer, so a
-                # submission's latency no longer scales with the size of users.json.
-                CHECKPOINTS.save_state()
-            STATUS_FILES.mark_dirty()
-            return {"status": "success", "globalStep": MODEL.step, "normalized": delta_metadata["normalized"],
-                "round": round_state["current_round"], "loss": loss_float, "savedPath": submitted_path}
-    finally:
-        delta.discard()
-        if final_delta_path and os.path.exists(final_delta_path):
-            try: os.unlink(final_delta_path)
-            except Exception: pass
-
 # ============ HARDENING HELPERS ============
 def _free_disk_bytes() -> int:
     try: return shutil.disk_usage(str(CHECKPOINT_DIR)).free
     except Exception: return 1 << 60
-def _bounded_tokens(body: dict, client_key: str, local_steps: int) -> int:
-    try: claimed = max(0, int(body.get("tokensProcessed", 0) or 0))
-    except Exception: claimed = 0
-    issued_at = TICKETS.issued_at(client_key, body.get("taskId"))
-    if issued_at is not None:
-        age = max(1.0, time.time() - issued_at)
-    else:
-        if HARDEN["REQUIRE_TASK_TICKET"]: raise HTTPException(status_code=403, detail="No task issued to this client")
-        age = ROUND_CONFIG["MAX_ROUND_HOURS"] * 3600.0
-    cap = int(min(local_steps * HARDEN["MAX_TOKENS_PER_STEP"], age * HARDEN["MAX_TOKENS_PER_SEC"]))
-    if claimed > cap:
-        log.warning(f"⚠️ {client_key}: tokens {claimed:,} clamped to {cap:,}")
-        claimed = cap
-    return claimed
-def _guarded_process(path: str, client_ip: str, client_key: str, request: Request, init_meta: Optional[dict],
-                     slot_wait_s: Optional[float] = None):
-    # Fail fast when no slot is free instead of queueing inside the request: a
-    # proxied submit is cut by the proxy timeout (~100s, HTTP 524) long before
-    # the old 800s wait expired, while the queued work then ran anyway and
-    # consumed the ticket the client had written off. A 503 + Retry-After lets
-    # the client wait outside the request (chunked finalize is resumable).
-    wait_s = HARDEN["UPLOAD_SLOT_WAIT_S"] if slot_wait_s is None else slot_wait_s
-    try: wait_s = max(1.0, float(wait_s))
-    except Exception: wait_s = float(HARDEN["UPLOAD_SLOT_WAIT_S"])
-    if not upload_slots.acquire(timeout=wait_s):
-        raise HTTPException(status_code=503, detail="Server busy", headers={"Retry-After": "120"})
-    try: return process_compressed_payload(path, client_ip, client_key, request, init_meta)
-    finally: upload_slots.release()
 
+# ============ SUBMISSION PROCESSING ============
+DELTA_READER = DeltaReader(CODEC_GATE, model_size=MODEL_SIZE, engram_dim=ENG_DIM, engram_buckets=ENG_NUM_BUCKETS, limits=HARDEN, publog=PUB, work=WORK_TMP,
+                           mem_guard=_mem_guard)
+PROCESSOR = SubmissionProcessor(
+    ledger=LEDGER, reader=DELTA_READER, tickets=TICKETS, tasks=db["tasks"], pools=POOLS, round_state=round_state, model=MODEL, hardware=client_hardware,
+    cross_checks=CROSS_CHECKS, lifecycle=LIFECYCLE, completion=COMPLETION, users=USERS, stats=RUN_STATS, stats_lock=stats_lock, checkpoints=CHECKPOINTS,
+    status_files=STATUS_FILES, publog=PUB, deltas=DELTA_TEMP_DIR, work=WORK_TMP, limits=HARDEN, norms=FL_CONFIG, full_rank=LORA_CONFIG["FULL_RANK"],
+    cross_check=CROSS_CHECK, round_config=ROUND_CONFIG, max_header_bytes=MAX_SUBMIT_HEADER_BYTES, max_unpacked_bytes=MAX_DECOMPRESSED_BYTES,
+    projected_since=EMB_SHARED_AT, plausible_loss=plausible_loss)
 INTAKE = UploadIntake(
     UPLOADS, tasks=db["tasks"], pools=POOLS, users=USERS, round_state=round_state,
     submissions=ORCH.submission if ORCH is not None else None, objects=OBJECT_STORE,
@@ -2039,38 +1683,7 @@ INTAKE = UploadIntake(
                        require_q4_engram=CLIENT_ENGRAM_CODEC == "q4" and ENGRAM_CODEC_POLICY == "reject"))
 FINALIZER = UploadFinalizer(
     UPLOADS, users=USERS, submissions=ORCH.submission if ORCH is not None else None, objects=OBJECT_STORE,
-    process=_guarded_process, already_submitted=LEDGER.already_submitted, duplicate_response=LEDGER.duplicate, limits=HARDEN)
-def process_compressed_payload(compressed_path: str, client_ip: str, client_key: str, request: Request, init_meta: Optional[dict] = None):
-    temp_decompressed = None
-    try:
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".dec") as dec_file:
-            temp_decompressed = dec_file.name
-        dec_size = 0
-        with open(compressed_path, 'rb') as f:
-            magic = f.read(2); f.seek(0)
-            with open(temp_decompressed, 'wb') as dec:
-                if len(magic) >= 2 and magic[0] == 0x1f and magic[1] == 0x8b:
-                    with gzip.open(f, 'rb') as gz:
-                        while True:
-                            chunk = gz.read(1024 * 1024)
-                            if not chunk: break
-                            dec_size += len(chunk)
-                            if dec_size > MAX_DECOMPRESSED_BYTES:
-                                raise HTTPException(status_code=413, detail="Decompressed payload too large")
-                            dec.write(chunk)
-                else:
-                    while True:
-                        chunk = f.read(1024 * 1024)
-                        if not chunk: break
-                        dec_size += len(chunk)
-                        if dec_size > MAX_DECOMPRESSED_BYTES:
-                            raise HTTPException(status_code=413, detail="Payload too large")
-                        dec.write(chunk)
-        return process_decompressed_payload(temp_decompressed, client_ip, client_key, request, init_meta)
-    finally:
-        if temp_decompressed and os.path.exists(temp_decompressed):
-            try: os.unlink(temp_decompressed)
-            except Exception: pass
+    process=PROCESSOR.submit, already_submitted=LEDGER.already_submitted, duplicate_response=LEDGER.duplicate, limits=HARDEN)
 
 # ============ FASTAPI + /fl/* ENDPOINTS ============
 LIFESPAN = ServerLifespan(
