@@ -121,11 +121,11 @@ if _DG_CKPT.exists():
 _dg_log("=" * 72)
 # ==================================================================
 
-import os, sys, io, json, zlib, gzip, time, struct, secrets, threading
-import math, uuid, shutil, tempfile, gc, re
+import os, time, secrets, threading
+import math, shutil, tempfile, re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional, Dict, List
+from typing import Dict, List
 
 import logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(message)s', datefmt='%H:%M:%S')
@@ -145,12 +145,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
-
-try:
-    import psutil
-    _HAS_PSUTIL = True
-except ImportError:
-    _HAS_PSUTIL = False
 
 try:
     from huggingface_hub import HfApi, login, hf_hub_download, CommitOperationAdd
@@ -189,6 +183,7 @@ from crowdgpt_server.deltas.merge import DeltaMerger
 from crowdgpt_server.dependencies import Settings
 from crowdgpt_server.boot_log import BootLog
 from crowdgpt_server.lifespan import ServerLifespan
+from crowdgpt_server.memory import MemoryMonitor, available_gb, drop_page_cache, mem_guard
 from crowdgpt_server.geo import router as geo_router
 from crowdgpt_server.geo.dependencies import LiveClients
 from crowdgpt_server.geo.lookup import CountryLookup
@@ -615,206 +610,6 @@ if INIT_MODE not in ("ln_identity", "flat"): INIT_MODE = "ln_identity"
 
 WEIGHT_NORM = WeightNorm()
 
-# ============ MEMORY GUARDS ============
-def _rss_mb() -> float:
-    """Resident set size in MB — the number an OOM actually measures."""
-    try:
-        with open("/proc/self/status") as f:
-            for line in f:
-                if line.startswith("VmRSS:"):
-                    return int(line.split()[1]) / 1024.0
-    except OSError:
-        pass  # no /proc outside Linux (macOS dev machines); psutil covers it below
-    if _HAS_PSUTIL:
-        return psutil.Process().memory_info().rss / (1024.0 * 1024.0)
-    return 0.0
-
-
-def _trim_heap() -> float:
-    """Return freed arenas to the OS instead of keeping them in the heap.
-
-    A round boundary allocates and drops several full-model buffers: a delta read
-    is ~1.3 GB raw plus ~1.3 GB converted plus a 2.5 GB fp32 view, and a
-    checkpoint save is another 2.5 GB fp32. CPython frees them and glibc keeps the
-    arena, so VmRSS ratchets a few GB per round while the live heap stays flat —
-    which is how a 2.5 GB model walks into OOM after three rounds. malloc_trim(0)
-    releases the free tops back to the kernel. Returns the RSS afterwards, in MB.
-    """
-    try:
-        import ctypes
-        ctypes.CDLL("libc.so.6").malloc_trim(0)
-    except Exception:
-        pass
-    return _memory_report("trim")
-
-
-_RSS_MARK = 0.0
-
-
-def _gc_trim() -> float:
-    """Collect Python cycles and return freed glibc arenas to the OS."""
-    gc.collect(); return _trim_heap()
-
-
-def _drop_page_cache(path_or_fd, sync: bool = False) -> None:
-    """Advise the Linux kernel to drop file pages from the page cache.
-
-    In Docker/cgroup containers, file pages from multi-GB checkpoints, bf16
-    snapshots, safetensors uploads, EMA files, and the outer-momentum memmap
-    count toward cgroup `memory.current`. On Linux, `POSIX_FADV_DONTNEED`
-    silently ignores dirty pages, so write paths pass ``sync=True`` to
-    `fdatasync` before advising eviction.
-    """
-    fadvise = getattr(os, "posix_fadvise", None)
-    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
-    fdatasync = getattr(os, "fdatasync", None) or getattr(os, "fsync", None)
-    if fadvise is None or dontneed is None:
-        return
-    try:
-        if isinstance(path_or_fd, int):
-            if sync and fdatasync is not None:
-                fdatasync(path_or_fd)
-            fadvise(path_or_fd, 0, 0, dontneed)
-            return
-        mode = "r+b" if sync else "rb"
-        try:
-            _f = open(path_or_fd, mode)
-        except OSError:
-            _f = open(path_or_fd, "rb")
-        with _f:
-            fd = _f.fileno()
-            if sync and fdatasync is not None:
-                fdatasync(fd)
-            fadvise(fd, 0, 0, dontneed)
-    except Exception:
-        pass
-
-
-def _memory_report(stage: str) -> float:
-    """One line per round boundary: RSS, its delta, container headroom, and retainers."""
-    global _RSS_MARK
-    rss = _rss_mb()
-    delta = rss - _RSS_MARK
-    _RSS_MARK = rss
-    uploads = UPLOADS.by_id
-    avail = _avail_mem_gb()
-    log.info("📈 memory %s: RSS %.0f MB (delta %+.0f MB), avail=%.1f GB, uploads=%d buffered=%.0f MB, pools=%d, snaps=%d, serving=%d",
-             stage, rss, delta, avail, len(uploads),
-             UPLOADS.buffered_bytes() / (1024.0 * 1024.0),
-             len(globals().get("pools") or {}), len(SNAPSHOTS.by_step), STREAMS.serving)
-    return rss
-
-
-def _cgroup_avail_mem_gb() -> Optional[float]:
-    """Return available RAM in GiB inside a Linux cgroup v2 or v1 container, or None."""
-    cands = []
-    # cgroup v2: walk from process cgroup path up to /sys/fs/cgroup
-    try:
-        v2_dirs = []
-        if os.path.exists("/proc/self/cgroup"):
-            with open("/proc/self/cgroup", "r", encoding="utf-8") as f:
-                for line in f:
-                    parts = line.strip().split(":", 2)
-                    if len(parts) == 3 and parts[0] == "0" and parts[1] == "":
-                        rel = parts[2].lstrip("/")
-                        cur = os.path.join("/sys/fs/cgroup", rel) if rel else "/sys/fs/cgroup"
-                        while True:
-                            v2_dirs.append(cur)
-                            if os.path.normpath(cur) == "/sys/fs/cgroup":
-                                break
-                            parent = os.path.dirname(cur)
-                            if parent == cur:
-                                break
-                            cur = parent
-                        break
-        if "/sys/fs/cgroup" not in v2_dirs and os.path.exists("/sys/fs/cgroup/memory.max"):
-            v2_dirs.append("/sys/fs/cgroup")
-        for d in v2_dirs:
-            max_p = os.path.join(d, "memory.max")
-            cur_p = os.path.join(d, "memory.current")
-            if not (os.path.exists(max_p) and os.path.exists(cur_p)):
-                continue
-            raw_max = open(max_p, "r", encoding="utf-8").read().strip()
-            if not raw_max or raw_max == "max":
-                continue
-            limit = int(raw_max)
-            if limit <= 0 or limit >= (1 << 60):
-                continue
-            current = int(open(cur_p, "r", encoding="utf-8").read().strip())
-            reclaimable = 0
-            stat_p = os.path.join(d, "memory.stat")
-            if os.path.exists(stat_p):
-                with open(stat_p, "r", encoding="utf-8") as sf:
-                    for sline in sf:
-                        sp = sline.split()
-                        if len(sp) == 2 and sp[0] == "inactive_file":
-                            reclaimable = int(sp[1])
-                            break
-            used = max(0, current - reclaimable)
-            cands.append(max(0.0, (limit - used) / (1024.0 ** 3)))
-    except Exception:
-        pass
-    # cgroup v1 fallback
-    try:
-        lim_p = "/sys/fs/cgroup/memory/memory.limit_in_bytes"
-        use_p = "/sys/fs/cgroup/memory/memory.usage_in_bytes"
-        if os.path.exists(lim_p) and os.path.exists(use_p):
-            limit = int(open(lim_p, "r", encoding="utf-8").read().strip())
-            if 0 < limit < (1 << 60):
-                usage = int(open(use_p, "r", encoding="utf-8").read().strip())
-                reclaimable = 0
-                stat_p = "/sys/fs/cgroup/memory/memory.stat"
-                if os.path.exists(stat_p):
-                    with open(stat_p, "r", encoding="utf-8") as sf:
-                        stats = {}
-                        for sline in sf:
-                            sp = sline.split()
-                            if len(sp) == 2:
-                                stats[sp[0]] = int(sp[1])
-                        reclaimable = stats.get("total_inactive_file", stats.get("inactive_file", 0))
-                used = max(0, usage - reclaimable)
-                cands.append(max(0.0, (limit - used) / (1024.0 ** 3)))
-    except Exception:
-        pass
-    return min(cands) if cands else None
-
-
-def _avail_mem_gb() -> float:
-    """Available RAM in GiB, respecting host, Linux cgroup v1/v2, and CROWDGPT_MEM_LIMIT_GB."""
-    cands = []
-    if _HAS_PSUTIL:
-        try:
-            cands.append(psutil.virtual_memory().available / (1024.0 ** 3))
-        except Exception:
-            pass
-    if not cands:
-        try:
-            with open('/proc/meminfo') as f:
-                for line in f:
-                    if line.startswith('MemAvailable:'):
-                        cands.append(int(line.split()[1]) / (1024.0 * 1024.0))
-                        break
-        except Exception:
-            pass
-    cg = _cgroup_avail_mem_gb()
-    if cg is not None:
-        cands.append(cg)
-    try:
-        env_lim = float(os.getenv("CROWDGPT_MEM_LIMIT_GB", "0") or 0)
-        if env_lim > 0:
-            cands.append(max(0.0, env_lim - _rss_mb() / 1024.0))
-    except Exception:
-        pass
-    return min(cands) if cands else 999.0
-
-def _mem_guard(min_gb: float, context: str) -> bool:
-    avail = _avail_mem_gb()
-    if avail < min_gb:
-        log.warning(f"⚠️ Memory guard: '{context}' needs ~{min_gb:.1f} GB, only {avail:.1f} GB free — SKIPPING")
-        return False
-    log.info(f"✅ Memory guard: '{context}' has {avail:.1f} GB free (need {min_gb:.1f} GB)")
-    return True
-
 # ============ GLOBAL STATE ============
 db = {"tasks": {}, "pendingSubmissions": {}, "shardMeta": {}}
 active_clients: Dict[str, float] = {}
@@ -1112,6 +907,7 @@ client_pool_map: Dict[str, str] = {}
 ready_pools: List[dict] = []
 pool_lock = threading.RLock()
 POOLS = PoolState(by_id=pools, by_client=client_pool_map, ready=ready_pools, lock=pool_lock)
+MEMORY = MemoryMonitor(POOLS)
 TICKETS = TaskTickets(ORCH, model=MODEL, round_state=round_state, pools=POOLS, lock=shard_lock, limits=HARDEN, cross_check=CROSS_CHECK,
                       matchmaking=MATCHMAKING, max_stale_steps=CROWDGPT_MAX_STALE_STEPS)
 
@@ -1226,13 +1022,13 @@ POWER = {
 CHECKPOINTS = Checkpoints(ModelFiles(directory=CHECKPOINT_DIR, latest=LATEST_CHECKPOINT_FILE, engram_latest=ENGRAM_CHECKPOINT_FILE,
                                      size=MODEL_SIZE, engram_size=ENG_PARAMS),
                           model=MODEL, stats=RUN_STATS, config=MODEL_CONFIG, keep=FL_CONFIG["MAX_CHECKPOINTS"],
-                          drop_cache=_drop_page_cache, trim_heap=_trim_heap)
+                          drop_cache=drop_page_cache, trim_heap=MEMORY.trim_heap)
 # /fl/task used to serialise 8 MB chunks of the live fp32 tensor while aggregation mutated it
 # in place with add_: a download spanning an update stitched two checkpoints into one client's
 # base, so two members of a pool trained from different mosaics and their deltas were unrelated.
 SNAPSHOTS = WeightSnapshots(CHECKPOINT_DIR / "snapshots", model=MODEL, lock=shard_lock, ring_max=SNAPSHOT_RING_MAX,
-                            free_disk=lambda: _free_disk_bytes(), drop_cache=_drop_page_cache, trim_heap=_trim_heap)
-STREAMS = WeightStreams(SNAPSHOTS, model=MODEL, model_size=MODEL_SIZE, engram_size=ENG_PARAMS, weights_lock=weights_lock, drop_cache=_drop_page_cache)
+                            free_disk=lambda: _free_disk_bytes(), drop_cache=drop_page_cache, trim_heap=MEMORY.trim_heap)
+STREAMS = WeightStreams(SNAPSHOTS, model=MODEL, model_size=MODEL_SIZE, engram_size=ENG_PARAMS, weights_lock=weights_lock, drop_cache=drop_page_cache)
 
 ACTIVATOR = PoolActivator(
     client_hardware, round_state=round_state, tasks=db["tasks"], dataset=DATASET, chunks=CHUNKS, compat=COMPAT, sizer=SIZER,
@@ -1242,18 +1038,18 @@ MATCHMAKER = Matchmaker(POOLS, LIVE_CLIENTS, waiting=WAITING, rescue=RESCUE, com
                         activate=ACTIVATOR.activate, tasks=db["tasks"], matchmaking=MATCHMAKING, power=POWER)
 
 AVERAGE = WeightAverage(CHECKPOINT_DIR, model=MODEL, model_size=MODEL_SIZE, decay=CROWDGPT_WEIGHT_EMA_DECAY, min_dt=CROWDGPT_WEIGHT_EMA_MIN_DT,
-                        online=CROWDGPT_AGG_MODE == "online", mem_guard=_mem_guard, free_disk=lambda: _free_disk_bytes(),
-                        disk_reserve=HARDEN["MIN_FREE_DISK_UPLOAD_BYTES"], drop_cache=_drop_page_cache)
+                        online=CROWDGPT_AGG_MODE == "online", mem_guard=mem_guard, free_disk=lambda: _free_disk_bytes(),
+                        disk_reserve=HARDEN["MIN_FREE_DISK_UPLOAD_BYTES"], drop_cache=drop_page_cache)
 MOMENTUM = OuterMomentum(CHECKPOINT_DIR / "outer_momentum.f32", model_size=MODEL_SIZE, config=MODEL_CONFIG, default=CROWDGPT_OUTER_MOMENTUM,
-                         wte_default=CROWDGPT_WTE_OUTER_MOMENTUM, cross_check=CROSS_CHECK, step_tokens=ONLINE_STEP_TOKENS, mem_guard=_mem_guard,
-                         free_disk=lambda: _free_disk_bytes(), disk_reserve=HARDEN["MIN_FREE_DISK_UPLOAD_BYTES"], drop_cache=_drop_page_cache)
-MERGER = DeltaMerger(DELTA_TEMP_DIR, model_size=MODEL_SIZE, engram_dim=ENG_DIM, engram_buckets=ENG_NUM_BUCKETS, drop_cache=_drop_page_cache)
+                         wte_default=CROWDGPT_WTE_OUTER_MOMENTUM, cross_check=CROSS_CHECK, step_tokens=ONLINE_STEP_TOKENS, mem_guard=mem_guard,
+                         free_disk=lambda: _free_disk_bytes(), disk_reserve=HARDEN["MIN_FREE_DISK_UPLOAD_BYTES"], drop_cache=drop_page_cache)
+MERGER = DeltaMerger(DELTA_TEMP_DIR, model_size=MODEL_SIZE, engram_dim=ENG_DIM, engram_buckets=ENG_NUM_BUCKETS, drop_cache=drop_page_cache)
 GATE = CrossCheckGate(
     GeometricCheck(tasks=db["tasks"], hardware=client_hardware, stream_steps=STREAMS.steps, limits=HARDEN, cross_check=CROSS_CHECK,
                    max_norm_ratio=N2_MAX_NORM_RATIO, min_cos=N2_MIN_COS),
     publog=PUB, fallback=CROWDGPT_GATE_FALLBACK)
 CROSS_CHECKS = PoolCrossCheck(GATE, flags=ByzantineFlags(USERS, publog=PUB, ban_threshold=CROSS_CHECK["BAN_THRESHOLD"]), users=USERS,
-                              model_size=MODEL_SIZE, mem_guard=_mem_guard)
+                              model_size=MODEL_SIZE, mem_guard=mem_guard)
 VERDICTS = PoolVerdicts(ORCH, publog=PUB, round_state=round_state, model=MODEL)
 ANCHOR = Anchor()
 AGGREGATION = AggregationStep(
@@ -1263,7 +1059,7 @@ AGGREGATION = AggregationStep(
     shard_lock=shard_lock, weights_lock=weights_lock, stats_lock=stats_lock,
     online=CROWDGPT_AGG_MODE == "online", step_tokens=ONLINE_STEP_TOKENS, stale_half_steps=STALE_DAMP_HALF_STEPS,
     checkpoint_every=AGG_CHECKPOINT_EVERY, evict_below_gb=OUTER_MEMMAP_EVICT_BELOW_GB,
-    mem_guard=_mem_guard, available_gb=_avail_mem_gb, trim_heap=_trim_heap)
+    mem_guard=mem_guard, available_gb=available_gb, trim_heap=MEMORY.trim_heap)
 AGG_QUEUE = AggregationQueue(POOLS, scheduling=ORCH.scheduling if ORCH is not None else None, model=MODEL,
                              apply=AGGREGATION.run, wait_idle=STREAMS.wait_idle, max_batch=ONLINE_AGG_MAX_BATCH)
 COMPLETION = PoolCompletion(POOLS, cross_checks=CROSS_CHECKS, verdicts=VERDICTS, merger=MERGER, queue=AGG_QUEUE, store=POOL_STORE,
@@ -1305,7 +1101,7 @@ UPLOADER = WeightUploader(
     round_state=round_state, queue_lock=AGG_QUEUE.lock, publog=PUB,
     fp32_hours=HF_FP32_UPLOAD_HOURS, average_hours=WEIGHT_EMA_UPLOAD_HOURS,
     max_steps=HF_UPLOAD_MAX_STEPS, min_interval_s=HF_UPLOAD_MIN_INTERVAL_S, interval_hours=HF_UPLOAD_INTERVAL_HOURS,
-    available_gb=_avail_mem_gb, free_disk=lambda: _free_disk_bytes(), drop_cache=_drop_page_cache, trim_heap=_trim_heap)
+    available_gb=available_gb, free_disk=lambda: _free_disk_bytes(), drop_cache=drop_page_cache, trim_heap=MEMORY.trim_heap)
 
 
 # ============ STATUS ============
@@ -1328,6 +1124,7 @@ ROUND_LOG = RoundLog(ORCH, node_id=NODE_ID, publog=PUB, model=MODEL, ratchet=RAT
 
 # ============ CHUNKED UPLOAD STATE ============
 UPLOADS = UploadSessions(UPLOAD_DIR, ttl_s=UPLOAD_TTL_SECONDS, limits=HARDEN, free_bytes=lambda: _free_disk_bytes())
+MEMORY.watch(uploads=UPLOADS, snapshots=SNAPSHOTS, streams=STREAMS)
 
 DISK_USAGE = DiskUsage(BASE_DIR, checkpoints=CHECKPOINT_DIR, deltas=DELTA_TEMP_DIR, upload_dir=UPLOAD_DIR, work=WORK_TMP, uploads=UPLOADS, pools=POOLS,
                        limits=HARDEN, max_checkpoints=FL_CONFIG["MAX_CHECKPOINTS"])
@@ -1354,12 +1151,12 @@ CLEANUP = Cleanup(
     waiting=WAITING, uploads=UPLOADS, snapshots=SNAPSHOTS, streams=STREAMS, lifecycle=LIFECYCLE, auth_limits=AUTH_LIMITS,
     db=db, tickets=TICKETS.by_client, tickets_by_task=TICKETS.by_task, round_state=round_state,
     last_seen=[LEDGER.last_submit, CODEC_GATE.dense.seen], per_round=[LEDGER.per_client, LEDGER.per_subnet],
-    config=FL_CONFIG, trim_heap=_trim_heap)
+    config=FL_CONFIG, trim_heap=MEMORY.trim_heap)
 WATCHDOG = RoundWatchdog(
     live=LIVE_CLIENTS, pools=POOLS, times=POOL_TIMES, completion=COMPLETION, queue=AGG_QUEUE, aggregation=AGGREGATION, ratchet=RATCHET,
     checkpoints=CHECKPOINTS, model=MODEL, budget=BUDGET, dataset=DATASET, chunks=CHUNKS, rounds=ROUNDS, round_log=ROUND_LOG,
     status_files=STATUS_FILES, uploader=UPLOADER, published=PUBLISHED, config=HARDEN, round_config=ROUND_CONFIG, lock=shard_lock,
-    mem_guard=_mem_guard, online=CROWDGPT_AGG_MODE == "online", step_tokens=ONLINE_STEP_TOKENS, hf_enabled=HF_ENABLED)
+    mem_guard=mem_guard, online=CROWDGPT_AGG_MODE == "online", step_tokens=ONLINE_STEP_TOKENS, hf_enabled=HF_ENABLED)
 
 threading.Thread(target=CLEANUP.run_forever, daemon=True).start()
 threading.Thread(target=WATCHDOG.run_forever, daemon=True).start()
@@ -1375,7 +1172,7 @@ def _free_disk_bytes() -> int:
 
 # ============ SUBMISSION PROCESSING ============
 DELTA_READER = DeltaReader(CODEC_GATE, model_size=MODEL_SIZE, engram_dim=ENG_DIM, engram_buckets=ENG_NUM_BUCKETS, limits=HARDEN, publog=PUB, work=WORK_TMP,
-                           mem_guard=_mem_guard)
+                           mem_guard=mem_guard)
 PROCESSOR = SubmissionProcessor(
     ledger=LEDGER, reader=DELTA_READER, tickets=TICKETS, tasks=db["tasks"], pools=POOLS, round_state=round_state, model=MODEL, hardware=client_hardware,
     cross_checks=CROSS_CHECKS, lifecycle=LIFECYCLE, completion=COMPLETION, users=USERS, stats=RUN_STATS, stats_lock=stats_lock, checkpoints=CHECKPOINTS,
@@ -1444,7 +1241,7 @@ app.state.weight_admin = WeightAdmin(
     weight_norm=WEIGHT_NORM, stats=RUN_STATS, round_state=round_state, dataset=DATASET, chunks=CHUNKS, pools=POOLS, tickets=TICKETS.by_client,
     init_weights=FRESH_WEIGHTS.base_weights, fetch=_fetch_published, persist_round=ROUNDS.save,
     queue_lock=AGG_QUEUE.lock, shard_lock=shard_lock, weights_lock=weights_lock, stats_lock=stats_lock,
-    drop_cache=_drop_page_cache, trim_heap=_trim_heap)
+    drop_cache=drop_page_cache, trim_heap=MEMORY.trim_heap)
 app.include_router(model_admin_router.router)
 app.state.disk_usage = DISK_USAGE
 app.include_router(disk_admin_router.router)
