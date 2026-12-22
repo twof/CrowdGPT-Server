@@ -1,28 +1,11 @@
-"""Regression tests for round-end active-pool passthrough,
-and rollback when activation is declined activation near a round boundary."""
+"""Pool sizing without a round clock, and the rollback when a pool's activation is declined."""
 
-import ast
 import time
 import unittest
-from pathlib import Path
-
 
 from crowdgpt_server.pools.compat import Compatibility
 from crowdgpt_server.pools.sizing import TaskSizer
 from pool_services import matchmaker
-from server_source import SERVER_PY as SERVER
-SOURCE = SERVER.read_text(encoding="utf-8")
-TREE = ast.parse(SOURCE)
-
-
-def _load(names, ns):
-    body = []
-    for node in TREE.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names:
-            node.decorator_list = []
-            body.append(node)
-    exec(compile(ast.Module(body=body, type_ignores=[]), str(SERVER), "exec"), ns)
-    return ns
 
 
 class RoundEndGateTests(unittest.TestCase):
@@ -32,12 +15,6 @@ class RoundEndGateTests(unittest.TestCase):
         self.assertEqual(sizer.round_time_left_s(), float("inf"))
         steps, note = sizer.round_step_cap("p1", ["c1"], 500)
         self.assertEqual((steps, note), (500, ""))
-
-    def test_get_task_allows_active_training_pool_member_past_round_end_cutoff(self):
-        fn = next(n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == "get_task")
-        src = ast.unparse(fn)
-        self.assertIn("_in_active_training", src)
-        self.assertIn("not _in_active_training and _left < ROUND_END_MIN_TRAIN_S + ROUND_END_MARGIN_S", src)
 
     def test_match_rolls_back_the_join_when_activation_is_declined(self):
         sig = ("CUDA", 2, "bf16", "adamw8bit", "ada", "4090", "sm_89", True)

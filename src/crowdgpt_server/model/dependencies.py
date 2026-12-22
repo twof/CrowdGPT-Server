@@ -8,6 +8,7 @@ from crowdgpt_server.model.checkpoints import ModelFiles
 from crowdgpt_server.model.norm import WeightNorm
 from crowdgpt_server.model.publication import PublicationState
 from crowdgpt_server.model.state import ModelState
+from crowdgpt_server.model.streaming import WeightStreams
 from crowdgpt_server.model.stats import RunStats
 
 
@@ -58,6 +59,10 @@ async def get_run_stats(request: Request) -> RunStats:
     return request.app.state.run_stats
 
 
+async def get_weight_streams(request: Request) -> WeightStreams:
+    return request.app.state.weight_streams
+
+
 Model = Annotated[ModelState, Depends(get_model)]
 Files = Annotated[ModelFiles, Depends(get_model_files)]
 Spec = Annotated[ModelSpec, Depends(get_model_spec)]
@@ -65,3 +70,4 @@ Norm = Annotated[WeightNorm, Depends(get_weight_norm)]
 Published = Annotated[PublicationState, Depends(get_published)]
 HubInfo = Annotated[Hub, Depends(get_hub)]
 Totals = Annotated[RunStats, Depends(get_run_stats)]
+Streams = Annotated[WeightStreams, Depends(get_weight_streams)]

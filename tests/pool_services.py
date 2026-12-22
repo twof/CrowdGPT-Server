@@ -7,6 +7,7 @@ from unittest import mock
 from crowdgpt_server.aggregation.queue import AggregationQueue
 from crowdgpt_server.dataset.state import DatasetState
 from crowdgpt_server.geo.dependencies import LiveClients
+from crowdgpt_server.model.dependencies import ModelSpec
 from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.pools.activation import PoolActivator
 from crowdgpt_server.pools.completion import PoolCompletion
@@ -15,6 +16,8 @@ from crowdgpt_server.pools.matchmaker import Matchmaker
 from crowdgpt_server.pools.rescue import RescueSeats
 from crowdgpt_server.pools.state import PoolState
 from crowdgpt_server.pools.waiting import WaitingClients
+from crowdgpt_server.tasks.payload import TaskPayload
+from crowdgpt_server.tasks.requirements import DeltaCodecs
 
 
 def _pools(ns: dict) -> PoolState:
@@ -67,6 +70,18 @@ def lifecycle(ns: dict, activate=None) -> PoolLifecycle:
 
 def aggregation_queue(pools: PoolState, apply, *, scheduling=None, model=None, wait_idle=lambda: None, max_batch=8) -> AggregationQueue:
     return AggregationQueue(pools, scheduling=scheduling, model=model or ModelState(), apply=apply, wait_idle=wait_idle, max_batch=max_batch)
+
+
+def task_payload(ns: dict, *, hf=None) -> TaskPayload:
+    """`hf` is what Hugging Face can serve; without it the client gets the live weights."""
+    return TaskPayload(
+        spec=ModelSpec(version="v1.6", config={"maxSeqLen": 2048}, size=1, engram_size=1, engram_dim=1),
+        codecs=DeltaCodecs(base="sparse", sparse_frac=0.01, dense_policy="deprecated", engram="q4", engram_policy="prefer"),
+        dataset=DatasetState(info={"totalChunks": 1}, position={"epoch": 0}),
+        dataset_config={"repoId": "r", "subChunkMB": 1, "tokensPerSample": 2049, "tokenBytes": 4},
+        round_state={"current_round": 7, "round_duration_hours": 3}, tasks=ns.get("db", {"tasks": {}})["tasks"], model=ns["MODEL"],
+        cross_check=ns["CROSS_CHECK"], sizer=ns["SIZER"], compat=ns.get("COMPAT"), store=ns.get("POOL_STORE") or mock.Mock(),
+        snapshots=mock.Mock(holds=lambda step: False), downloads=mock.Mock(metadata=lambda step=None: hf), tickets=mock.Mock(info=lambda key, task: None))
 
 
 def completion(pools: PoolState, queue: AggregationQueue, survivors, *, online=True, times=None, merger=None) -> PoolCompletion:

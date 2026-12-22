@@ -1,7 +1,6 @@
 """A pool of two that loses a member reopens the empty seat instead of discarding the delta
 that was delivered (rescue seat)."""
 
-import ast
 import json
 import logging
 import math
@@ -15,29 +14,12 @@ from unittest import mock
 from crowdgpt_server.crosschecks.verdicts import PoolVerdicts
 from crowdgpt_server.auth.dependencies import user_id_from_key
 from crowdgpt_server.model.state import ModelState
-from crowdgpt_server.dataset.state import DatasetState
 from crowdgpt_server.pools.compat import Compatibility
 from crowdgpt_server.pools.sizing import TaskSizer
-from pool_services import lifecycle, matchmaker, rescue_seats
-from server_source import SERVER_PY as SERVER
-SOURCE = SERVER.read_text(encoding="utf-8")
-TREE = ast.parse(SOURCE)
+from pool_services import lifecycle, matchmaker, rescue_seats, task_payload
 
 LOG = logging.getLogger("test_pool_rescue")
 LOG.addHandler(logging.NullHandler())
-
-
-def _load(names, ns):
-    body = []
-    for node in TREE.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names:
-            node.decorator_list = []
-            body.append(node)
-    exec(compile(ast.Module(body=body, type_ignores=[]), str(SERVER), "exec"), ns)
-    missing = [n for n in names if n not in ns]
-    if missing:
-        raise KeyError(f"not defined in server.py: {missing}")
-    return ns
 
 
 class _Pub:
@@ -619,26 +601,14 @@ class PoolDeadlineTests(unittest.TestCase):
         self.assertEqual(sizer.pool_deadline(pool, now), now + 123.0)
 
     def test_payload_carries_deadline(self):
-        ns = _ns(db={"tasks": {}}, SNAPSHOTS=SimpleNamespace(holds=lambda step: False),
-                 round_state={"current_round": 7, "round_duration_hours": 3},
-                 DOWNLOADS=SimpleNamespace(metadata=lambda target_step=None: None),
-                 MODEL_SIZE=1, ENG_PARAMS=1, MODEL_CONFIG={"maxSeqLen": 2048},
-                 DATASET_CONFIG={"repoId": "r", "subChunkMB": 1, "tokensPerSample": 2049,
-                                 "tokenBytes": 4},
-                 DATASET=DatasetState(info={"totalChunks": 1}, position={"epoch": 0}),
-                 CROSS_CHECK={"TARGET_LOCAL_STEPS": 10, "TARGET_BATCH_SIZE": 2,
-                              "TARGET_ACCUM_STEPS": 1, "TARGET_AUTOCAST": "fp32",
-                              "TARGET_OPTIMIZER": "adamw8bit"},
-                 LEGACY_CLIENT_LR=1e-4, CLIENT_CODEC="sparse", CLIENT_SPARSE_FRAC=0.01,
-                 CLIENT_ENGRAM_CODEC="q4",
-                 TICKETS=SimpleNamespace(info=lambda c, t: None))
-        _load(("_build_task_payload",), ns)
+        payload = task_payload(_ns(CROSS_CHECK={"TARGET_LOCAL_STEPS": 10, "TARGET_BATCH_SIZE": 2, "TARGET_ACCUM_STEPS": 1,
+                                                "TARGET_AUTOCAST": "fp32", "TARGET_OPTIMIZER": "adamw8bit"}))
         pool = _pool(clients=["a", "b"], task_id="t1", chunk_idx=0, target_seed=1,
                      activated_at=time.time() - 600)
-        md = ns["_build_task_payload"](pool, "a")
+        md = payload.build(pool, "a")
         self.assertAlmostEqual(md["crossCheck"]["deadlineInS"], 4500 - 600, delta=2)
         pool["rescue"] = {"deadline": time.time() - 50}
-        md = ns["_build_task_payload"](pool, "a")
+        md = payload.build(pool, "a")
         self.assertEqual(md["crossCheck"]["deadlineInS"], 0)
 
 

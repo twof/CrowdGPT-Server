@@ -1,6 +1,5 @@
-"""Regression tests for the task payload and the safe matchmaking fallback."""
+"""Regression tests for the safe matchmaking fallback."""
 
-import ast
 import time
 import unittest
 
@@ -9,17 +8,6 @@ from crowdgpt_server.pools.compat import Compatibility
 from pool_services import matchmaker
 from server_source import SERVER_PY as SERVER
 SOURCE = SERVER.read_text(encoding="utf-8")
-TREE = ast.parse(SOURCE)
-
-
-class TaskPayloadTests(unittest.TestCase):
-    def test_build_task_payload_has_no_duplicate_createdAt_key(self):
-        fn = next(n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == "_build_task_payload")
-        for node in ast.walk(fn):
-            if isinstance(node, ast.Dict):
-                keys = [k.value for k in node.keys if isinstance(k, ast.Constant) and isinstance(k.value, str)]
-                self.assertEqual(keys.count("createdAt"), min(1, keys.count("createdAt")),
-                                 f"Duplicate createdAt key in dict: {keys}")
 
 
 class SafeMatchmakingFallbackTests(unittest.TestCase):

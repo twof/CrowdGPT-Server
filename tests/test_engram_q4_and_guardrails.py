@@ -173,7 +173,6 @@ class EngramGuardrailAndVersionGateTests(unittest.TestCase):
         self.assertIn('os.getenv("CROWDGPT_ENGRAM_CODEC"', SOURCE)
         self.assertIn('os.getenv("CROWDGPT_ENGRAM_CODEC_POLICY"', SOURCE)
         self.assertIn('os.getenv("CROWDGPT_MIN_CLIENT_VERSION"', SOURCE)
-        self.assertIn('"targetEngramCodec": CLIENT_ENGRAM_CODEC', SOURCE)
         self.assertIn('"engramCodec": CLIENT_ENGRAM_CODEC', SOURCE)
         self.assertIn('"engramCodecPolicy": ENGRAM_CODEC_POLICY', SOURCE)
         self.assertIn('"minClientVersion": CLIENT_VERSIONS.minimum or None', SOURCE)

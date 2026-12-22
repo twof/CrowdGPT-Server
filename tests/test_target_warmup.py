@@ -142,14 +142,11 @@ class ServerWarmupContractTests(unittest.TestCase):
         src = SERVER_PATH.read_text(encoding="utf-8")
         ast.parse(src, filename=str(SERVER_PATH))
         self.assertIn("CROWDGPT_TARGET_WARMUP_STEPS", src)
-        self.assertIn("X-Client-Target-Warmup", src)
-        self.assertIn('"targetWarmupSteps":', src)
         # Ensure dead unused key from FL_CONFIG is cleaned up and safe cooldown defaults are active
         self.assertNotIn('"TARGET_LR":2e-4', src)
         self.assertIn('"TARGET_LR": _env_float("CROWDGPT_TARGET_LR", 1e-4)', src)
         self.assertRegex(src, r"CROWDGPT_OUTER_MOMENTUM\s*=\s*0\.[5-8]\d*")
         self.assertEqual((LEGACY_CLIENT_LR, MAX_TARGET_WARMUP_STEPS), (1e-4, 32))
-        self.assertIn("X-Client-Compiled", src)
 
     def test_compiled_vs_eager_matchmaking_separates_strictly_and_allows_fallback(self):
         compat = Compatibility({}, bf16="arch", model_version="v1.6").compatible

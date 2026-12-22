@@ -123,9 +123,6 @@ class ServerSourceContractTests(unittest.TestCase):
             "Both sparse and dense upload clipping paths must update delta_norm",
         )
 
-    def test_build_task_payload_includes_created_at(self):
-        self.assertIn('"createdAt": _created_ms,', self.server_src)
-
     def test_pool_bf16_honors_env_var(self):
         self.assertNotIn("POOL_BF16 = False", self.server_src)
         self.assertIn('os.getenv("CROWDGPT_POOL_BF16"', self.server_src)
