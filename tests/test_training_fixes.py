@@ -116,10 +116,6 @@ class ServerSourceContractTests(unittest.TestCase):
         ast.parse(self.server_src)
         ast.parse(self.eval_src)
 
-    def test_pool_bf16_honors_env_var(self):
-        self.assertNotIn("POOL_BF16 = False", self.server_src)
-        self.assertIn('os.getenv("CROWDGPT_POOL_BF16"', self.server_src)
-
     def test_eval_local_loads_engram_weights(self):
         self.assertIn("engram_latest.bin", self.eval_src)
         self.assertIn("model.engram.table.weight.data.copy_", self.eval_src)

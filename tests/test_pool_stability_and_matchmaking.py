@@ -156,7 +156,7 @@ class SafeMatchmakingFallbackTests(unittest.TestCase):
         self.assertFalse(ok(cuda_noeng, cuda_engram, allow_fallback=True))
 
     def test_upload_concurrency_default_raised(self):
-        self.assertIn('_env_int("CROWDGPT_MAX_CONCURRENT_UPLOADS", 6)', SOURCE)
+        self.assertIn('env_int("CROWDGPT_MAX_CONCURRENT_UPLOADS", 6)', SOURCE)
 
 
 if __name__ == "__main__":

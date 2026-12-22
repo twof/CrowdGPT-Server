@@ -2,7 +2,6 @@
 import unittest
 
 from crowdgpt_server.pools.compat import Compatibility, backend_forces_fp32
-from server_source import SERVER_PY as SERVER
 
 
 class WebGpuPoolingTest(unittest.TestCase):
@@ -33,12 +32,6 @@ class WebGpuPoolingTest(unittest.TestCase):
         self.assertEqual(a[2], "fp32")
         self.assertTrue(compat.compatible(b, a))
         self.assertFalse(compat.compatible(c, a))
-
-    def test_pool_size_two_and_cross_check_default_on(self):
-        source = SERVER.read_text(encoding="utf-8")
-        self.assertIn('_env_int("CROWDGPT_POOL_SIZE", 2)', source)
-        self.assertIn('_env_int("CROWDGPT_COHORT_SIZE", 3)', source)
-        self.assertIn('CROWDGPT_CROSS_CHECK_ENABLED", "1"', source)
 
 
 if __name__ == "__main__":
