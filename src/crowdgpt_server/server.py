@@ -208,6 +208,7 @@ from crowdgpt_server.geo.service import stamp_client_country
 from crowdgpt_server.geo.store import CountryStore
 from crowdgpt_server.leaderboards import router as leaderboards_router
 from crowdgpt_server.model import router as model_router
+from crowdgpt_server.model.average import WeightAverage
 from crowdgpt_server.model.checkpoints import Checkpoints, ModelFiles
 from crowdgpt_server.model.dependencies import Hub, ModelSpec
 from crowdgpt_server.model.norm import WeightNorm, flat_norm
@@ -2206,6 +2207,9 @@ ACTIVATOR = PoolActivator(
 MATCHMAKER = Matchmaker(POOLS, LIVE_CLIENTS, waiting=WAITING, rescue=RESCUE, compat=COMPAT, store=POOL_STORE,
                         activate=ACTIVATOR.activate, tasks=db["tasks"], matchmaking=MATCHMAKING, power=POWER)
 
+AVERAGE = WeightAverage(CHECKPOINT_DIR, model=MODEL, model_size=MODEL_SIZE, decay=CROWDGPT_WEIGHT_EMA_DECAY, min_dt=CROWDGPT_WEIGHT_EMA_MIN_DT,
+                        online=CROWDGPT_AGG_MODE == "online", mem_guard=_mem_guard, free_disk=lambda: _free_disk_bytes(),
+                        disk_reserve=HARDEN["MIN_FREE_DISK_UPLOAD_BYTES"], drop_cache=_drop_page_cache)
 MOMENTUM = OuterMomentum(CHECKPOINT_DIR / "outer_momentum.f32", model_size=MODEL_SIZE, config=MODEL_CONFIG, default=CROWDGPT_OUTER_MOMENTUM,
                          wte_default=CROWDGPT_WTE_OUTER_MOMENTUM, cross_check=CROSS_CHECK, step_tokens=ONLINE_STEP_TOKENS, mem_guard=_mem_guard,
                          free_disk=lambda: _free_disk_bytes(), disk_reserve=HARDEN["MIN_FREE_DISK_UPLOAD_BYTES"], drop_cache=_drop_page_cache)
@@ -2737,9 +2741,9 @@ def upload_to_huggingface(retries: int = 3) -> bool:
                 )
                 _save_fp32 = _want_fp32 and _avail_mem_gb() > 4.5 and _free_disk_bytes() > 25 * 1024**3
                 _want_ema = (
-                    weight_ema_decay() > 0.0
-                    and _EMA.get("updates", 0) > 0
-                    and EMA_WEIGHTS_FILE.exists()
+                    AVERAGE.decay() > 0.0
+                    and AVERAGE.updates > 0
+                    and AVERAGE.path.exists()
                     and WEIGHT_EMA_UPLOAD_HOURS >= 0.0
                     and (
                         WEIGHT_EMA_UPLOAD_HOURS == 0.0
@@ -2757,7 +2761,7 @@ def upload_to_huggingface(retries: int = 3) -> bool:
                     log.info("⚠️ Skipping FP32 HF uploads to preserve RAM/disk")
                 if _want_ema:
                     formats.append(("model_ema_bf16.safetensors", torch.bfloat16, "ema_model"))
-                    if EMA_ENGRAM_FILE.exists() and MODEL.engram_weights is not None:
+                    if AVERAGE.engram_path.exists() and MODEL.engram_weights is not None:
                         formats.append(("engram_ema_bf16.safetensors", torch.bfloat16, "ema_engram"))
                 # Snapshot under AGG_QUEUE.lock so online updates cannot tear the checkpoint
                 # mid-serialization or desync model_bf16, engram_bf16, and globalStep.
@@ -2771,10 +2775,10 @@ def upload_to_huggingface(retries: int = 3) -> bool:
                             if MODEL.engram_weights is None: continue
                             _save_flat_safetensors_torch(temp_dir / fn, MODEL.engram_weights.cpu(), dtype)
                         elif kind == "ema_model":
-                            _save_flat_safetensors_from_f32_file(temp_dir / fn, EMA_WEIGHTS_FILE, MODEL_SIZE, dtype)
+                            _save_flat_safetensors_from_f32_file(temp_dir / fn, AVERAGE.path, MODEL_SIZE, dtype)
                         else:
                             if MODEL.engram_weights is None: continue
-                            _save_flat_safetensors_from_f32_file(temp_dir / fn, EMA_ENGRAM_FILE, int(MODEL.engram_weights.numel()), dtype)
+                            _save_flat_safetensors_from_f32_file(temp_dir / fn, AVERAGE.engram_path, int(MODEL.engram_weights.numel()), dtype)
                         _drop_page_cache(temp_dir / fn, sync=True)
                         gc.collect(); _trim_heap()
                 config_data = {"modelVersion": MODEL_VERSION,
@@ -2795,7 +2799,7 @@ def upload_to_huggingface(retries: int = 3) -> bool:
                         "zLossWeight": MODEL_CONFIG["zLossWeight"],
                         "embShared": MODEL_CONFIG["embShared"]} if _is_v17_config(MODEL_CONFIG) else {}),
                     "globalStep": step_snap, "modelSize": MODEL_SIZE, "engramParams": ENG_PARAMS,
-                    "weightEmaUpdates": int(_EMA.get("updates", 0)),
+                    "weightEmaUpdates": AVERAGE.updates,
                     "uploadedAt": datetime.now(timezone.utc).isoformat()}
                 with open(temp_dir / "training_state.json", 'w', encoding='utf-8') as f: json.dump(config_data, f, indent=2)
                 _audit_jsonl = DATA_DIR / "public_rounds.jsonl"
@@ -4160,252 +4164,6 @@ def anchor_state_now() -> dict:
 
 
 
-EMA_WEIGHTS_FILE = CHECKPOINT_DIR / "ema_weights.f32"
-EMA_ENGRAM_FILE = CHECKPOINT_DIR / "ema_engram.f32"
-_EMA = {"ready": False, "has_engram": False, "updates": 0, "step": 0, "pending_dt": 0.0}
-
-
-def weight_ema_decay() -> float:
-    """Configured per-outer-step weight EMA decay in ``[0.0, 0.9999]`` (0 disables EMA)."""
-    raw = os.getenv("CROWDGPT_WEIGHT_EMA_DECAY")
-    src = raw if (raw is not None and raw != "") else CROWDGPT_WEIGHT_EMA_DECAY
-    try:
-        val = float(src)
-    except (TypeError, ValueError):
-        return 0.0
-    if not math.isfinite(val) or val <= 0.0:
-        return 0.0
-    return min(0.9999, val)
-
-
-def weight_ema_min_dt() -> float:
-    """Minimum accumulated effective step fraction before streaming an EMA disk pass (0 = every step)."""
-    raw = os.getenv("CROWDGPT_WEIGHT_EMA_MIN_DT")
-    src = raw if (raw is not None and raw != "") else globals().get("CROWDGPT_WEIGHT_EMA_MIN_DT", 0.5)
-    try:
-        val = float(src)
-    except (TypeError, ValueError):
-        return 0.5
-    if not math.isfinite(val) or val <= 0.0:
-        return 0.0
-    return min(4.0, val)
-
-
-def _load_weight_ema_meta() -> bool:
-    """Restore persisted EMA counters from disk at boot without touching/seeding weight files."""
-    if not EMA_WEIGHTS_FILE.exists():
-        return False
-    try:
-        if EMA_WEIGHTS_FILE.stat().st_size != MODEL_SIZE * 4:
-            return False
-        meta_path = EMA_WEIGHTS_FILE.with_suffix(".meta.json")
-        if meta_path.exists():
-            m = json.loads(meta_path.read_text(encoding="utf-8"))
-            _EMA["updates"] = int(m.get("updates") or 0)
-            _EMA["step"] = int(m.get("step") or 0)
-            _EMA["pending_dt"] = float(m.get("pending_dt") or 0.0)
-        eng_n = int(MODEL.engram_weights.numel()) if MODEL.engram_weights is not None else 0
-        _EMA["has_engram"] = bool(eng_n > 0 and EMA_ENGRAM_FILE.exists() and EMA_ENGRAM_FILE.stat().st_size == eng_n * 4)
-        _EMA["ready"] = True
-        return True
-    except Exception as e:
-        log.warning(f"⚠️ Could not read EMA metadata on startup: {e}")
-        return False
-
-
-def _load_f32_file_into_tensor(path: Path, dst: torch.Tensor, chunk: int = 4_000_000) -> bool:
-    """Stream a flat little-endian float32 file into ``dst`` in bounded ~16 MB chunks."""
-    flat = dst.detach().reshape(-1)
-    n = int(flat.numel())
-    if not path.exists() or path.stat().st_size != n * 4:
-        return False
-    fadvise = getattr(os, "posix_fadvise", None)
-    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
-    with open(path, "rb") as f:
-        fd = f.fileno()
-        for i in range(0, n, chunk):
-            j = min(n, i + chunk)
-            nbytes = (j - i) * 4
-            raw = f.read(nbytes)
-            if len(raw) < nbytes:
-                return False
-            arr = torch.from_numpy(np.frombuffer(raw, dtype="<f4").copy())
-            flat[i:j].copy_(arr.to(dtype=flat.dtype))
-            del arr, raw
-            if fadvise is not None and dontneed is not None:
-                try: fadvise(fd, i * 4, nbytes, dontneed)
-                except Exception: pass
-        _drop_page_cache(fd)
-    return True
-
-
-def _reset_weight_ema() -> None:
-    """Reset EMA metadata and unlink disk files (used on checkpoint reload/reset)."""
-    _EMA["ready"] = False
-    _EMA["has_engram"] = False
-    _EMA["updates"] = 0
-    _EMA["step"] = 0
-    _EMA["pending_dt"] = 0.0
-    for p in (EMA_WEIGHTS_FILE, EMA_ENGRAM_FILE, EMA_WEIGHTS_FILE.with_suffix(".meta.json")):
-        try:
-            if p.exists():
-                p.unlink()
-        except Exception as e:
-            log.warning(f"could not remove {p.name}: {e}")
-
-
-def _seed_f32_file_from_tensor(path: Path, src: torch.Tensor, chunk: int = 4_000_000) -> None:
-    """Write ``src`` as flat little-endian fp32 to ``path`` via chunked I/O (no mmap, ~16 MB peak RAM)."""
-    n = int(src.numel())
-    flat = src.detach().reshape(-1)
-    tmp = path.with_suffix(".f32.tmp")
-    fdatasync = getattr(os, "fdatasync", None) or getattr(os, "fsync", None)
-    fadvise = getattr(os, "posix_fadvise", None)
-    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
-    dirty = 0
-    with open(tmp, "wb") as f:
-        fd = f.fileno()
-        for i in range(0, n, chunk):
-            j = min(n, i + chunk)
-            raw = flat[i:j].to(device="cpu", dtype=torch.float32).numpy().astype("<f4", copy=False).tobytes()
-            f.write(raw)
-            dirty += len(raw)
-            if dirty >= 256 * 1024 * 1024:
-                f.flush()
-                if fdatasync is not None:
-                    try: fdatasync(fd)
-                    except Exception: pass
-                if fadvise is not None and dontneed is not None:
-                    try: fadvise(fd, 0, j * 4, dontneed)
-                    except Exception: pass
-                dirty = 0
-        f.flush()
-        _drop_page_cache(fd, sync=True)
-    os.replace(tmp, path)
-
-
-def _stream_ema_file_update(path: Path, src: torch.Tensor, d_eff: float, alpha: float, chunk: int = 4_000_000) -> None:
-    """In-place chunked sequential EMA update on a disk fp32 file (zero mmap, <=256 MB page cache)."""
-    flat = src.detach().reshape(-1)
-    n = int(flat.numel())
-    fdatasync = getattr(os, "fdatasync", None) or getattr(os, "fsync", None)
-    fadvise = getattr(os, "posix_fadvise", None)
-    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
-    dirty = 0
-    with open(path, "r+b") as f:
-        fd = f.fileno()
-        for i in range(0, n, chunk):
-            j = min(n, i + chunk)
-            nbytes = (j - i) * 4
-            off = i * 4
-            f.seek(off)
-            raw = f.read(nbytes)
-            if len(raw) < nbytes:
-                raise RuntimeError(f"short read on {path.name} at {off}: got {len(raw)} of {nbytes}")
-            ema_c = torch.from_numpy(np.frombuffer(raw, dtype="<f4").copy())
-            ema_c.mul_(d_eff).add_(flat[i:j].to(device="cpu", dtype=torch.float32), alpha=alpha)
-            f.seek(off)
-            f.write(ema_c.numpy().astype("<f4", copy=False).tobytes())
-            del ema_c, raw
-            dirty += nbytes
-            if dirty >= 256 * 1024 * 1024:
-                f.flush()
-                if fdatasync is not None:
-                    try: fdatasync(fd)
-                    except Exception: pass
-                if fadvise is not None and dontneed is not None:
-                    try: fadvise(fd, 0, off + nbytes, dontneed)
-                    except Exception: pass
-                dirty = 0
-        f.flush()
-        _drop_page_cache(fd, sync=True)
-
-
-def _ensure_weight_ema_files() -> bool:
-    """Lazy-init disk EMA files (pure chunked file I/O, zero permanent mmap / 0 GB resident RAM)."""
-    eng_n = int(MODEL.engram_weights.numel()) if MODEL.engram_weights is not None else 0
-    need_create_m = (not EMA_WEIGHTS_FILE.exists()) or (EMA_WEIGHTS_FILE.stat().st_size != MODEL_SIZE * 4)
-    need_create_e = (eng_n > 0) and ((not EMA_ENGRAM_FILE.exists()) or (EMA_ENGRAM_FILE.stat().st_size != eng_n * 4))
-    if _EMA["ready"] and not need_create_m and not need_create_e:
-        return True
-    need_bytes = (MODEL_SIZE + eng_n) * 4
-    if not _mem_guard(0.3, "weight EMA buffer (disk-backed)"):
-        return False
-    if (need_create_m or need_create_e) and _free_disk_bytes() < need_bytes + HARDEN["MIN_FREE_DISK_UPLOAD_BYTES"]:
-        log.warning(f"⚠️ Weight EMA disabled: {need_bytes / 2**30:.2f} GB disk buffer would eat into reserve")
-        return False
-    meta_path = EMA_WEIGHTS_FILE.with_suffix(".meta.json")
-    try:
-        if need_create_m:
-            _seed_f32_file_from_tensor(EMA_WEIGHTS_FILE, MODEL.weights)
-            _EMA["updates"] = 0
-            _EMA["pending_dt"] = 0.0
-            log.info(f"💾 Weight EMA seeded from step {MODEL.step}: {EMA_WEIGHTS_FILE.name} ({MODEL_SIZE * 4 / 2**30:.2f} GiB on disk, streamed I/O)")
-        elif not _EMA["ready"] and meta_path.exists():
-            try:
-                m = json.loads(meta_path.read_text(encoding="utf-8"))
-                _EMA["updates"] = int(m.get("updates") or 0)
-                _EMA["step"] = int(m.get("step") or 0)
-                _EMA["pending_dt"] = float(m.get("pending_dt") or 0.0)
-            except Exception:
-                pass
-        if eng_n > 0:
-            if need_create_e:
-                _seed_f32_file_from_tensor(EMA_ENGRAM_FILE, MODEL.engram_weights)
-            _EMA["has_engram"] = True
-        else:
-            _EMA["has_engram"] = False
-        _EMA["ready"] = True
-        return True
-    except Exception as e:
-        log.warning(f"⚠️ Weight EMA unavailable: {e}")
-        _EMA["ready"] = False
-        _EMA["has_engram"] = False
-        return False
-
-
-def _update_weight_ema(step_fraction: float, step_now: int, chunk: int = 4_000_000, force: bool = False) -> Optional[float]:
-    """Stream-update disk EMA weights in bounded chunks (~16 MB working set, zero mmap RSS).
-
-    In online mode, accumulates small per-pool ``step_fraction`` increments and only runs the
-    full disk pass once ``pending_dt >= weight_ema_min_dt()`` (default 0.5 effective steps,
-    ~25M tokens / ~10 pools), cutting SSD wear & I/O by ~10x with exact ``decay ** pending_dt``.
-    Must be called OUTSIDE ``shard_lock`` / ``weights_lock`` (serialized by ``AGG_QUEUE.lock``).
-    """
-    decay = weight_ema_decay()
-    if decay <= 0.0:
-        return None
-    if not _ensure_weight_ema_files():
-        return None
-    dt = max(1e-6, min(1.0, float(step_fraction)))
-    pending_dt = float(_EMA.get("pending_dt", 0.0)) + dt
-    agg_mode = globals().get("CROWDGPT_AGG_MODE", "online")
-    min_dt = weight_ema_min_dt() if (agg_mode == "online" and not force) else 0.0
-    if min_dt > 0.0 and pending_dt + 1e-9 < min_dt:
-        _EMA["pending_dt"] = pending_dt
-        return None
-    d_eff = float(decay) ** pending_dt
-    alpha = 1.0 - d_eff
-    try:
-        _stream_ema_file_update(EMA_WEIGHTS_FILE, MODEL.weights, d_eff, alpha, chunk=chunk)
-        if _EMA.get("has_engram") and MODEL.engram_weights is not None:
-            _stream_ema_file_update(EMA_ENGRAM_FILE, MODEL.engram_weights, d_eff, alpha, chunk=chunk)
-        _EMA["updates"] = int(_EMA.get("updates", 0)) + 1
-        _EMA["step"] = int(step_now)
-        _EMA["pending_dt"] = 0.0
-        try:
-            EMA_WEIGHTS_FILE.with_suffix(".meta.json").write_text(
-                json.dumps({"decay": decay, "step": int(step_now), "updates": int(_EMA["updates"]), "pending_dt": 0.0}),
-                encoding="utf-8",
-            )
-        except Exception:
-            pass
-        return d_eff
-    except Exception as e:
-        log.warning(f"⚠️ Weight EMA update failed: {e}")
-        return None
-
-
 # ============ AGGREGATION (WITH ANTI-HALVING SAFEGUARDS) ============
 
 def _stale_pool_scale(weight_step: Optional[int], cur_step: int) -> float:
@@ -4676,7 +4434,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
         with shard_lock:
             SNAPSHOTS.release()      # stale by construction; rebuilt on demand
         CHECKPOINTS.save_state()
-        _update_weight_ema(step_fraction, MODEL.step)
+        AVERAGE.update(step_fraction, MODEL.step)
     finally:
         for _pid, path, _w, _df, _eff, _pw in validated:
             try: os.remove(path)
@@ -4936,9 +4694,9 @@ def get_round_status(request: Request):
         "requiredDeltaCodec": CLIENT_CODEC, "sparseFrac": CLIENT_SPARSE_FRAC,
         "engramCodec": CLIENT_ENGRAM_CODEC, "engramCodecPolicy": ENGRAM_CODEC_POLICY,
         "outerMomentum": MOMENTUM.beta(), "wteOuterMomentum": MOMENTUM.wte_beta(),
-        "weightEma": {"enabled": weight_ema_decay() > 0.0, "decay": weight_ema_decay(),
-                      "minDt": weight_ema_min_dt(), "pendingDt": round(float(_EMA.get("pending_dt", 0.0)), 4),
-                      "updates": int(_EMA.get("updates", 0)), "step": int(_EMA.get("step", 0))},
+        "weightEma": {"enabled": AVERAGE.decay() > 0.0, "decay": AVERAGE.decay(),
+                      "minDt": AVERAGE.min_dt(), "pendingDt": round(AVERAGE.pending, 4),
+                      "updates": AVERAGE.updates, "step": AVERAGE.step},
         "hfStaleSteps": HF_STALE_STEPS, "hfRevisionsCached": len(PUBLISHED.recent),
         "hfUploadSteps": HF_UPLOAD_MAX_STEPS, "staleDampHalfSteps": STALE_DAMP_HALF_STEPS,
         "onlineQueueDepth": len(AGG_QUEUE.waiting),
@@ -5158,8 +4916,7 @@ def reload_checkpoint(step: int = -1):
                     del buf_eng
                 MODEL.step = step
             MOMENTUM.reset("on reload")     # momentum from the replaced weights would push the reloaded ones
-            if "_reset_weight_ema" in globals():
-                _reset_weight_ema()
+            AVERAGE.reset()
             loss_ratchet_state.update({"lastAcceptedLoss": None, "lastAcceptedStep": None}); _save_loss_state()
             CHECKPOINTS.save()
         finally:
@@ -5177,7 +4934,7 @@ def force_hf_push():
 @app.post("/api/admin/promote_ema", dependencies=[Depends(require_admin)])
 def admin_promote_ema(push: int = 1):
     """Promote the smoothed disk EMA weights to live weights, reset outer momentum, and optionally push HF."""
-    if not EMA_WEIGHTS_FILE.exists() or EMA_WEIGHTS_FILE.stat().st_size != MODEL_SIZE * 4:
+    if not AVERAGE.available():
         raise HTTPException(404, "EMA weights file missing or size mismatch")
     if MODEL.weights is None:
         raise HTTPException(400, "Model weights not loaded")
@@ -5189,14 +4946,12 @@ def admin_promote_ema(push: int = 1):
             if _wl is not None: _wl.acquire()
             try:
                 norm_before = flat_norm(MODEL.weights)
-                if not _load_f32_file_into_tensor(EMA_WEIGHTS_FILE, MODEL.weights):
+                if not AVERAGE.copy_to_model():
                     raise HTTPException(500, "Failed to read EMA base weights")
-                engram_promoted = False
-                if MODEL.engram_weights is not None and EMA_ENGRAM_FILE.exists() and EMA_ENGRAM_FILE.stat().st_size == ENG_PARAMS * 4:
-                    engram_promoted = _load_f32_file_into_tensor(EMA_ENGRAM_FILE, MODEL.engram_weights)
+                engram_promoted = AVERAGE.copy_engram_to_model()
                 norm_after = flat_norm(MODEL.weights)
                 MOMENTUM.reset("on promote_ema")
-                _EMA["pending_dt"] = 0.0
+                AVERAGE.pending = 0.0
                 gc.collect(); _trim_heap()
             finally:
                 if _wl is not None: _wl.release()
@@ -5213,7 +4968,7 @@ def admin_promote_ema(push: int = 1):
     log.warning(f"✨ Promoted disk EMA → live weights at step {MODEL.step} (‖W‖ {norm_before:.2f} → {norm_after:.2f}, engram={engram_promoted}, pushed={pushed})")
     return {
         "status": "promoted_ema", "step": MODEL.step,
-        "emaUpdates": int(_EMA.get("updates", 0)), "emaStep": int(_EMA.get("step", 0)),
+        "emaUpdates": AVERAGE.updates, "emaStep": AVERAGE.step,
         "engramPromoted": engram_promoted,
         "normBefore": round(norm_before, 3), "normAfter": round(norm_after, 3),
         "pushedToHuggingFace": pushed,
@@ -5256,8 +5011,7 @@ def _reset_weights_to_init():
     # A reset must not resurrect the momentum from before the reset: the carried gradient
     # belongs to a weight trajectory that no longer exists.
     MOMENTUM.reset()
-    if "_reset_weight_ema" in globals():
-        _reset_weight_ema()
+    AVERAGE.reset()
 
 @app.post("/api/admin/reset", dependencies=[Depends(require_admin)])
 def admin_reset(push: int = 1):
@@ -5503,7 +5257,7 @@ async def startup():
                 if f.is_file(): f.unlink(missing_ok=True)
             log.info("🧹 Cleared old bf16 snapshot files")
     except Exception: pass
-    _load_weight_ema_meta()
+    AVERAGE.load_counters()
     sync_huggingface_state(); update_and_save_status(push_hf=True)
     log.info("=" * 60)
     log.info(f"🚀 CrowdGPT Coordinator on port {PORT} (v2.3 solo-rematch + optim-normalize)")

@@ -86,7 +86,7 @@ class UploadToAggregationTest(unittest.TestCase):
         deltas.mkdir()
         self._saved = {k: getattr(server, k) for k in (
             "MODEL_SIZE", "ENG_NUM_BUCKETS", "MODEL",
-            "get_current_user", "CHECKPOINTS", "round_state", "db", "pools", "task_tickets",
+            "get_current_user", "AVERAGE", "CHECKPOINTS", "round_state", "db", "pools", "task_tickets",
             "client_hardware", "ready_pools", "ORCH", "CLIENT_CODEC", "CLIENT_SPARSE_FRAC",
             "DENSE_DELTA_POLICY", "CROWDGPT_AGG_MODE", "MOMENTUM",
             "_ROUND_TOKENS", "_ROUND_WEIGHT", "ROUND_WEIGHT_BUDGET", "ONLINE_STEP_TOKENS",
@@ -115,6 +115,7 @@ class UploadToAggregationTest(unittest.TestCase):
         server.MODEL = ModelState(weights=torch.zeros(MODEL_SIZE, dtype=torch.float32),
                                   engram_weights=torch.zeros(ENG_BUCKETS * ENG_DIM, dtype=torch.float32))
         server.get_current_user = lambda req, users=None: None
+        server.AVERAGE = mock.Mock(updates=0, step=0, pending=0.0, decay=lambda: 0.0, min_dt=lambda: 0.0)
         server.CHECKPOINTS = mock.Mock(saved_step=None, load_model=lambda: False)
         server.ORCH = None
         self._submissions, server.FINALIZER.submissions = server.FINALIZER.submissions, None

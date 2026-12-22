@@ -79,6 +79,7 @@ class ReloadCheckpointTest(unittest.TestCase):
             "round_state": {"is_aggregating": False},
             "shard_lock": __import__("threading").RLock(),
             "MOMENTUM": SimpleNamespace(reset=lambda why: self.calls.append("momentum")),
+            "AVERAGE": SimpleNamespace(reset=lambda: self.calls.append("average")),
             # endpoint signature annotations are evaluated at def time (server.py has
             # no `from __future__ import annotations`), so the names must exist
             "Request": object, "Optional": __import__("typing").Optional,
@@ -237,7 +238,7 @@ class ReloadCheckpointTest(unittest.TestCase):
 
         self.assertEqual(self.ns["loss_ratchet_state"],
                          {"lastAcceptedLoss": None, "lastAcceptedStep": None})
-        self.assertEqual(self.calls, ["momentum", "_save_loss_state", "save_state",
+        self.assertEqual(self.calls, ["momentum", "average", "_save_loss_state", "save_state",
                                       "sync_huggingface_state", ("update_and_save_status", True)])
 
 

@@ -94,6 +94,7 @@ class AggregationV2Test(unittest.TestCase):
             _ROUND_TOKENS={"est": 1_000_000.0, "seen": 0},
             _ANCHOR={"step": None, "every": 0, "rounds": 0, "lastLoss": None},
             _mem_guard=lambda *_args: True,
+            AVERAGE=Mock(updates=0, step=0, pending=0.0, decay=lambda: 0.0, min_dt=lambda: 0.0),
             CHECKPOINTS=Mock(saved_step=None, load_model=lambda: False),
         )
         fixture.start()
