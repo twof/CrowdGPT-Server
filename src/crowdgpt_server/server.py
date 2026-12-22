@@ -143,7 +143,7 @@ try:
 except Exception: pass
 from fastapi import Depends, FastAPI, Request, Response, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse, JSONResponse, FileResponse
+from fastapi.responses import StreamingResponse, JSONResponse
 import anyio
 from starlette.concurrency import run_in_threadpool
 from slowapi import Limiter, _rate_limit_exceeded_handler
@@ -241,6 +241,8 @@ from crowdgpt_server.uploads.intake import UploadIntake, UploadLimits
 from crowdgpt_server.uploads.lane import UploadLane
 from crowdgpt_server.uploads.sessions import UploadSessions
 from crowdgpt_server.proposals import router as proposals_router
+from crowdgpt_server.evaluation import router as evaluation_router
+from crowdgpt_server.evaluation.ratchet import MODES as LOSS_CHECK_MODES, LossRatchet
 from crowdgpt_server.publishing.downloads import WeightDownloads
 from crowdgpt_server.publishing.repository import HubRepository
 from crowdgpt_server.publishing.uploader import WeightUploader
@@ -1621,7 +1623,7 @@ HARDEN = {
     "LOSS_TIMEOUT_S": _env_int("CROWDGPT_LOSS_TIMEOUT_S", 1800),
     "PUBLIC_URL": (CROWDGPT_PUBLIC_URL or "https://server.crowdgpt.net").rstrip("/"),
 }
-if HARDEN["LOSS_CHECK_MODE"] not in ("off", "log", "enforce"): HARDEN["LOSS_CHECK_MODE"] = "off"
+if HARDEN["LOSS_CHECK_MODE"] not in LOSS_CHECK_MODES: HARDEN["LOSS_CHECK_MODE"] = "off"
 # Deliberately NOT re-reading CROWDGPT_ADMIN_SECRET here: ADMIN_SECRET is resolved once,
 # next to its literal, and a literal that is filled in is never replaced by the environment.
 
@@ -2422,7 +2424,7 @@ def _publish_round_record(rnd: int, success: bool, loss_rejected: bool, n_pools:
 
 def _pub_round_end(rnd: int, success: bool, loss_rejected: bool, n_pools: int) -> None:
     try:
-        held = loss_ratchet_state.get("lastAcceptedLoss") if HARDEN["LOSS_CHECK_MODE"] != "off" else None
+        held = RATCHET.held_out_loss
         row = PUB.end_round(rnd, MODEL.step, bool(success), heldout=held)
         PUB.event("round_end", round=rnd, step=MODEL.step, pools=n_pools, applied=bool(success),
                   rolled_back=bool(loss_rejected), loss=row.get("loss"), heldout=held)
@@ -2512,95 +2514,8 @@ def compute_max_allowed_norm(local_steps, rank=None):
     rank_factor = np.sqrt(rank / LORA_CONFIG["FULL_RANK"]) if rank and rank < LORA_CONFIG["FULL_RANK"] else 1.0
     return base * rank_factor
 
-# ============ LOSS RATCHET ============
-LOSS_STATE_FILE = CHECKPOINT_DIR / "loss_ratchet.json"
-CANDIDATE_MODEL_FILE = CHECKPOINT_DIR / "candidate_model_bf16.bin"
-CANDIDATE_ENGRAM_FILE = CHECKPOINT_DIR / "candidate_engram_bf16.bin"
-loss_ratchet_state = {"lastAcceptedLoss": None, "lastAcceptedStep": None, "history": []}
-_candidate_token: Optional[str] = None
-
-def _load_loss_state():
-    try:
-        if LOSS_STATE_FILE.exists():
-            with open(LOSS_STATE_FILE, "r", encoding="utf-8") as f: loss_ratchet_state.update(json.load(f))
-    except Exception as e: log.error(f"❌ loss_ratchet.json unreadable: {e}")
-def _save_loss_state():
-    try:
-        loss_ratchet_state["history"] = loss_ratchet_state["history"][-200:]
-        tmp = LOSS_STATE_FILE.with_suffix(".tmp")
-        with open(tmp, "w", encoding="utf-8") as f: json.dump(loss_ratchet_state, f, indent=2)
-        os.replace(tmp, LOSS_STATE_FILE)
-    except Exception as e: log.error(f"❌ loss_ratchet save failed: {e}")
-def _write_bf16(path, src, n, piece=10_000_000) -> str:
-    h = hashlib.sha256()
-    with open(path, "wb") as f:
-        for i in range(0, n, piece):
-            b = src[i:i + piece].cpu().float().to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
-            f.write(b); h.update(b)
-    return h.hexdigest()
-def _stage_candidate() -> dict:
-    global _candidate_token
-    with shard_lock:
-        m_sha = _write_bf16(CANDIDATE_MODEL_FILE, MODEL.weights, MODEL_SIZE)
-        e_sha = _write_bf16(CANDIDATE_ENGRAM_FILE, MODEL.engram_weights, ENG_PARAMS)
-    _candidate_token = secrets.token_urlsafe(24)
-    base = HARDEN["PUBLIC_URL"]
-    return {"modelUrl": f"{base}/api/admin/candidate/model?token={_candidate_token}",
-            "engramUrl": f"{base}/api/admin/candidate/engram?token={_candidate_token}",
-            "format": "bf16", "modelSize": MODEL_SIZE, "engramParams": ENG_PARAMS,
-            "modelSha256": m_sha, "engramSha256": e_sha}
-def _clear_candidate():
-    global _candidate_token
-    _candidate_token = None
-    for p in (CANDIDATE_MODEL_FILE, CANDIDATE_ENGRAM_FILE):
-        try: p.unlink(missing_ok=True)
-        except Exception: pass
-def _query_evaluator(step: int, cand: dict) -> Optional[float]:
-    if not HARDEN["LOSS_CHECK_URL"]:
-        log.warning("⚠️ LOSS_CHECK_MODE on but URL empty"); return None
-    headers = {"Content-Type": "application/json"}
-    if HARDEN["LOSS_CHECK_TOKEN"]: headers["Authorization"] = f"Bearer {HARDEN['LOSS_CHECK_TOKEN']}"
-    payload = {"step": step, "round": round_state["current_round"],
-               "previousAcceptedLoss": loss_ratchet_state.get("lastAcceptedLoss"), "candidate": cand}
-    try:
-        r = requests.post(HARDEN["LOSS_CHECK_URL"], json=payload, headers=headers, timeout=HARDEN["LOSS_TIMEOUT_S"])
-        r.raise_for_status()
-        loss = float(r.json()["loss"])
-        return loss if math.isfinite(loss) else float("nan")
-    except Exception as e: log.error(f"❌ Evaluator failed: {e}"); return None
-def _finish_with_loss_check(step_before: int) -> bool:
-    mode = HARDEN["LOSS_CHECK_MODE"]; step = MODEL.step
-    verdict, reason, loss = "accept", "", None
-    try:
-        cand = _stage_candidate()
-        loss = _query_evaluator(step, cand)
-    except Exception as e: log.error(f"❌ Staging failed: {e}"); loss = None
-    finally: _clear_candidate()
-    last = loss_ratchet_state.get("lastAcceptedLoss")
-    if loss is None:
-        if HARDEN["LOSS_FAIL_OPEN"]: reason = "evaluator unavailable (fail-open)"
-        else: verdict, reason = "reject", "evaluator unavailable (fail-closed)"
-    elif not math.isfinite(loss): verdict, reason = "reject", "non-finite held-out loss"
-    elif last is None: reason = f"first measurement, loss={loss:.5f}"
-    else:
-        d = loss - float(last)
-        if d <= HARDEN["LOSS_TOLERANCE"]: reason = f"delta={d:+.5f} <= tol={HARDEN['LOSS_TOLERANCE']:.5f}"
-        else: verdict, reason = "reject", f"delta={d:+.5f} > tol={HARDEN['LOSS_TOLERANCE']:.5f}"
-    loss_ratchet_state["history"].append({"step": step, "loss": loss, "verdict": verdict, "mode": mode,
-                                          "reason": reason, "at": datetime.now(timezone.utc).isoformat()})
-    if verdict == "reject" and mode == "enforce":
-        PUB.event("loss_ratchet_reject", step=step, loss=loss, reason=reason)
-        log.warning(f"🛑 LOSS RATCHET: step {step} REJECTED; rolling back to {step_before}")
-        with shard_lock:
-            if not (CHECKPOINTS.load_model() and CHECKPOINTS.load_engram()):
-                log.error("🚨 LOSS RATCHET: rollback reload FAILED; in-memory weights still contain the rejected round")
-            with stats_lock: MODEL.step = step_before
-        _save_loss_state(); return False
-    if verdict == "reject": log.warning(f"🟡 LOSS RATCHET: would reject ({reason})")
-    else: log.info(f"🟢 LOSS RATCHET: accepted ({reason})")
-    if loss is not None and math.isfinite(loss) and verdict == "accept":
-        loss_ratchet_state["lastAcceptedLoss"] = loss; loss_ratchet_state["lastAcceptedStep"] = step
-    _save_loss_state(); CHECKPOINTS.save_step(); return True
+RATCHET = LossRatchet(CHECKPOINTS.files, model=MODEL, checkpoints=CHECKPOINTS, config=HARDEN, round_state=round_state, publog=PUB,
+                      shard_lock=shard_lock, stats_lock=stats_lock)
 
 # ============ CHUNKED UPLOAD STATE ============
 UPLOADS = UploadSessions(UPLOAD_DIR, ttl_s=UPLOAD_TTL_SECONDS, limits=HARDEN, free_bytes=lambda: _free_disk_bytes())
@@ -2841,7 +2756,7 @@ def round_watchdog():
                         success = MODEL.step > step_before
                         if not success: log.warning("⚠️ Aggregation was a no-op; chunk will NOT advance")
                         elif HARDEN["LOSS_CHECK_MODE"] != "off":
-                            if not _finish_with_loss_check(step_before):
+                            if not RATCHET.finish(step_before):
                                 loss_rejected = True; success = False
                     elif CROWDGPT_AGG_MODE == "online":
                         # Every pool already applied itself when it completed; this round still
@@ -3682,6 +3597,8 @@ app.state.pools = POOLS
 app.state.settings = Settings(cross_check=CROSS_CHECK, matchmaking=MATCHMAKING)
 app.include_router(pool_admin_router.router)
 app.state.model_files = CHECKPOINTS.files
+app.state.loss_ratchet = RATCHET
+app.include_router(evaluation_router.router)
 app.include_router(model_router.router)
 app.state.server_info = ServerInfo(version=SERVER_VERSION, started_at=time.time())
 app.state.model_spec = MODEL_SPEC
@@ -4082,7 +3999,7 @@ def reload_checkpoint(step: int = -1):
                 MODEL.step = step
             MOMENTUM.reset("on reload")     # momentum from the replaced weights would push the reloaded ones
             AVERAGE.reset()
-            loss_ratchet_state.update({"lastAcceptedLoss": None, "lastAcceptedStep": None}); _save_loss_state()
+            RATCHET.forget()
             CHECKPOINTS.save()
         finally:
             if _wl is not None: _wl.release()
@@ -4121,7 +4038,7 @@ def admin_promote_ema(push: int = 1):
             finally:
                 if _wl is not None: _wl.release()
             SNAPSHOTS.release()
-            loss_ratchet_state.update({"lastAcceptedLoss": None, "lastAcceptedStep": None}); _save_loss_state()
+            RATCHET.forget()
         CHECKPOINTS.save()
     pushed = False
     if push:
@@ -4139,26 +4056,6 @@ def admin_promote_ema(push: int = 1):
         "pushedToHuggingFace": pushed,
     }
 
-@app.get("/api/admin/candidate/{part}")
-def get_candidate(part: str, token: str = ""):
-    if not _candidate_token or not token or not secrets.compare_digest(token, _candidate_token):
-        raise HTTPException(403, "Invalid or expired token")
-    p = CANDIDATE_MODEL_FILE if part == "model" else CANDIDATE_ENGRAM_FILE if part == "engram" else None
-    if p is None or not p.exists(): raise HTTPException(404, "No candidate")
-    return FileResponse(str(p), media_type="application/octet-stream", headers={"X-Global-Step": str(MODEL.step)})
-
-@app.api_route("/api/admin/loss_ratchet", methods=["GET", "POST"], dependencies=[Depends(require_admin)])
-def admin_loss_ratchet(mode: str = ""):
-    if mode:
-        if mode not in ("off", "log", "enforce"): raise HTTPException(400, "mode must be off|log|enforce")
-        HARDEN["LOSS_CHECK_MODE"] = mode
-        log.warning(f"🔧 Loss ratchet mode → {mode}")
-    return {"mode": HARDEN["LOSS_CHECK_MODE"], "failOpen": HARDEN["LOSS_FAIL_OPEN"],
-            "tolerance": HARDEN["LOSS_TOLERANCE"], "evaluatorConfigured": bool(HARDEN["LOSS_CHECK_URL"]),
-            "lastAcceptedLoss": loss_ratchet_state.get("lastAcceptedLoss"),
-            "lastAcceptedStep": loss_ratchet_state.get("lastAcceptedStep"),
-            "recent": loss_ratchet_state["history"][-10:]}
-
 def _reset_weights_to_init():
     """Same initialisation as startup (initialize_model): mode-aware base init + N(0, 0.02) engram."""
     MODEL.weights = build_init_weights()
@@ -4166,7 +4063,7 @@ def _reset_weights_to_init():
     MODEL.engram_weights = (torch.randn(ENG_PARAMS) * 0.02).float()
     MODEL.step = 0
     BUDGET.reset()
-    loss_ratchet_state.update({"lastAcceptedLoss": None, "lastAcceptedStep": None, "history": []}); _save_loss_state()
+    RATCHET.forget(history=True)
     RUN_STATS.totals, RUN_STATS.lora = no_totals(), no_lora()
     WEIGHT_NORM.reset()
     # A reset must not resurrect the momentum from before the reset: the carried gradient
@@ -4316,7 +4213,7 @@ async def startup():
     # Set here because the limiter only exists inside the running event loop.
     anyio.to_thread.current_default_thread_limiter().total_tokens = int(os.environ.get("CROWDGPT_REQUEST_THREADS", "24"))
     log.info(f"🔧 Request thread pool: {anyio.to_thread.current_default_thread_limiter().total_tokens}")
-    CHUNKS.load(); USERS.load(); CHECKPOINTS.load_state(); _load_loss_state()
+    CHUNKS.load(); USERS.load(); CHECKPOINTS.load_state(); RATCHET.load()
     initialize_model()
     weights_ok = CHECKPOINTS.load_model()
     engram_ok = CHECKPOINTS.load_engram()

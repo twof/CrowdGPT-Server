@@ -74,7 +74,6 @@ class ReloadCheckpointTest(unittest.TestCase):
             "MODEL_SIZE": MODEL_SIZE, "ENG_PARAMS": ENG_PARAMS,
             # in-memory module state that is "already loaded" before the reload
             "MODEL": ModelState(weights=torch.from_numpy(self.old_model.copy()), engram_weights=torch.from_numpy(self.old_engram.copy()), step=500),
-            "loss_ratchet_state": {"lastAcceptedLoss": 1.0, "lastAcceptedStep": 500},
             "_trim_heap": lambda: 0.0,
             "round_state": {"is_aggregating": False},
             "shard_lock": __import__("threading").RLock(),
@@ -84,7 +83,7 @@ class ReloadCheckpointTest(unittest.TestCase):
             # no `from __future__ import annotations`), so the names must exist
             "Request": object, "Optional": __import__("typing").Optional,
             # side effects not under test: recorded, never touch network/disk
-            "_save_loss_state": lambda: self.calls.append("_save_loss_state"),
+            "RATCHET": SimpleNamespace(forget=lambda: self.calls.append("ratchet")),
             "UPLOADER": SimpleNamespace(sync=lambda: self.calls.append("hub sync")),
             "STATUS_FILES": SimpleNamespace(write=lambda push_hf=True: self.calls.append(("status files", push_hf))),
         }
@@ -236,9 +235,7 @@ class ReloadCheckpointTest(unittest.TestCase):
 
         self._reload(100)
 
-        self.assertEqual(self.ns["loss_ratchet_state"],
-                         {"lastAcceptedLoss": None, "lastAcceptedStep": None})
-        self.assertEqual(self.calls, ["momentum", "average", "_save_loss_state", "save_state",
+        self.assertEqual(self.calls, ["momentum", "average", "ratchet", "save_state",
                                       "hub sync", ("status files", True)])
 
 

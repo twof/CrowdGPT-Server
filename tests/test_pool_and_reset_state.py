@@ -93,7 +93,7 @@ class ResetClearsMomentumTest(unittest.TestCase):
             "MODEL": model, "RUN_STATS": stats, "no_totals": no_totals, "no_lora": no_lora,
             "build_init_weights": lambda: "init",
             "torch": SimpleNamespace(manual_seed=lambda seed: None, randn=lambda n: _Scalable()),
-            "ENG_PARAMS": 4, "loss_ratchet_state": {}, "_save_loss_state": lambda: None,
+            "ENG_PARAMS": 4, "RATCHET": mock.Mock(),
             "WEIGHT_NORM": WeightNorm(), "MOMENTUM": momentum, "AVERAGE": average,
             "BUDGET": budget,
         })
