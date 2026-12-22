@@ -1,9 +1,7 @@
 """Regression tests for the <12 GB RAM budget and memory-leak fixes.
 
 Covers:
-1. Disk-backed bf16 weight snapshots: zero pinned 2 GB RAM closures across
-   slow /fl/task downloads + overlapping online steps, refcounted file cleanup,
-   and chunked disk snapshot restore on norm-sanity revert.
+1. Disk-backed bf16 weight snapshots: see test_weight_snapshots.py.
 2. Container-aware `_avail_mem_gb()` (cgroup / CROWDGPT_MEM_LIMIT_GB) and 12 GB-safe
    HF upload guard thresholds.
 3. Streaming chunked engram tail write, pool merge, and round aggregation
@@ -16,25 +14,19 @@ Covers:
 """
 
 import ast
-import asyncio
-import gc
 import json
-import logging
 import os
-import secrets
 import struct
 import sys
 import tempfile
-import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Dict, Optional
+from typing import Optional
 from unittest import mock
 
 import numpy as np
 
-from crowdgpt_server.model.state import ModelState
 from server_source import SERVER_PY
 SOURCE = SERVER_PY.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE, filename=str(SERVER_PY))
@@ -61,114 +53,6 @@ def _load_server_funcs(names, ns):
         raise AssertionError(f"Missing functions in server.py: {sorted(missing)}")
     exec(compile(ast.Module(body=body, type_ignores=[]), str(SERVER_PY), "exec"), ns)
     return ns
-
-
-@unittest.skipUnless(HAS_TORCH, "needs torch")
-class DiskBackedWeightSnapshotTests(unittest.TestCase):
-    def _make_ns(self, tmpdir: Path, model_size=16, eng_params=8):
-        log = logging.getLogger("test_disk_snap")
-        log.addHandler(logging.NullHandler())
-
-        async def _run_bulk(fn, *args):
-            return fn(*args)
-
-        ns = {
-            "os": os, "gc": gc, "json": json, "struct": struct, "secrets": secrets,
-            "Path": Path, "Optional": Optional, "Dict": Dict,
-            "np": np, "torch": torch, "log": log,
-            "shard_lock": threading.Lock(),
-            "MODEL_SIZE": model_size, "ENG_PARAMS": eng_params,
-            "SNAPSHOT_DIR": tmpdir / "snapshots",
-            "SNAPSHOT_RING_MAX": 1,
-            "_WEIGHT_SNAPSHOT": {"model": None, "engram": None, "model_path": None,
-                                 "engram_path": None, "step": None, "refs": 0, "evicted": False},
-            "_WEIGHT_SNAPSHOTS": {},
-            "_STREAM_STEP": {},
-            "_SERVING": {"n": 0},
-            "MODEL": ModelState(step=100, weights=torch.arange(1, model_size + 1, dtype=torch.float32), engram_weights=torch.arange(101, 101 + eng_params, dtype=torch.float32)),
-            "_free_disk_bytes": lambda: 100 * 1024**3,
-            "_avail_mem_gb": lambda: 7.0,
-            "_drop_page_cache": lambda _x: None,
-            "_trim_heap": lambda: 0.0,
-            "_run_bulk": _run_bulk,
-        }
-        return _load_server_funcs((
-            "_snapshot_unlink", "_snapshot_acquire", "_snapshot_release",
-            "_write_bf16_tensor_to_file", "_write_disk_snapshot",
-            "_restore_tensor_from_bf16_file",
-            "_publish_weight_snapshot", "_release_weight_snapshot",
-            "_weight_snapshot_for", "_snapshot_bytes",
-            "_read_snapshot_file_chunk", "_stream_task_weights",
-        ), ns)
-
-    def test_slow_stream_survives_step_advance_without_pinning_ram_tensors(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            ns = self._make_ns(Path(tmp))
-            w100_bytes = ns["MODEL"].weights.to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
-            e100_bytes = ns["MODEL"].engram_weights.to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
-
-            async def _run():
-                gen1 = ns["_stream_task_weights"]({"taskId": "t1"}, fmt="bf16", client_key="c1")
-                snap100 = ns["_WEIGHT_SNAPSHOT"]
-                # Disk-backed: no giant RAM tensors retained in snapshot dict
-                self.assertIsNone(snap100["model"])
-                self.assertIsNone(snap100["engram"])
-                mp100 = snap100["model_path"]
-                ep100 = snap100["engram_path"]
-                self.assertTrue(mp100 and os.path.exists(mp100))
-                self.assertTrue(ep100 and os.path.exists(ep100))
-
-                # Slow client reads header + first weight chunk (holding snapshot ref)
-                hdr_chunk = await gen1.__anext__()
-                hdr_len = struct.unpack("<I", hdr_chunk[:4])[0]
-                meta = json.loads(hdr_chunk[4:4 + hdr_len].decode("utf-8"))
-                self.assertEqual(meta["globalStep"], 100)
-
-                first_body = await gen1.__anext__()
-                self.assertEqual(snap100["refs"], 1)
-
-                # Online aggregation fires while client c1 is still mid-download!
-                ns["MODEL"].weights.fill_(99.0)
-                ns["MODEL"].engram_weights.fill_(-42.0)
-                ns["MODEL"].step = 101
-                ns["_release_weight_snapshot"]()
-
-                # Evicted, but files stay alive while slow stream still holds ref
-                self.assertTrue(snap100["evicted"])
-                self.assertTrue(os.path.exists(mp100))
-
-                # New client c2 starts at step 101 and gets a brand-new disk snapshot
-                gen2 = ns["_stream_task_weights"]({"taskId": "t2"}, fmt="bf16", client_key="c2")
-                chunks2 = [c async for c in gen2]
-                hdr2_len = struct.unpack("<I", chunks2[0][:4])[0]
-                self.assertEqual(json.loads(chunks2[0][4:4 + hdr2_len])["globalStep"], 101)
-                body2 = b"".join(chunks2[1:])
-                w101_bytes = ns["MODEL"].weights.to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
-                e101_bytes = ns["MODEL"].engram_weights.to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
-                self.assertEqual(body2, w101_bytes + e101_bytes)
-
-                # Slow client c1 finishes downloading uncorrupted step-100 weights
-                rest1 = [c async for c in gen1]
-                body1 = first_body + b"".join(rest1)
-                self.assertEqual(body1, w100_bytes + e100_bytes)
-
-                # Once slow client exits, ref drops to 0 and step-100 files are unlinked
-                self.assertEqual(snap100["refs"], 0)
-                self.assertFalse(os.path.exists(mp100))
-                self.assertFalse(os.path.exists(ep100))
-                self.assertEqual(ns["_SERVING"]["n"], 0)
-
-            asyncio.run(_run())
-
-    def test_disk_snapshot_restores_weights_on_revert(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            ns = self._make_ns(Path(tmp))
-            orig = ns["MODEL"].weights.clone()
-            self.assertTrue(ns["_publish_weight_snapshot"]())
-            mp = ns["_WEIGHT_SNAPSHOT"]["model_path"]
-            ns["MODEL"].weights.mul_(100.0)
-            self.assertTrue(ns["_restore_tensor_from_bf16_file"](mp, ns["MODEL"].weights, chunk_elems=5))
-            self.assertTrue(torch.allclose(ns["MODEL"].weights, orig.to(torch.bfloat16).float()))
 
 
 @unittest.skipUnless(HAS_TORCH, "needs torch")

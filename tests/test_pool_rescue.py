@@ -619,7 +619,7 @@ class PoolDeadlineTests(unittest.TestCase):
         self.assertEqual(sizer.pool_deadline(pool, now), now + 123.0)
 
     def test_payload_carries_deadline(self):
-        ns = _ns(db={"tasks": {}}, _WEIGHT_SNAPSHOTS={},
+        ns = _ns(db={"tasks": {}}, SNAPSHOTS=SimpleNamespace(holds=lambda step: False),
                  round_state={"current_round": 7, "round_duration_hours": 3},
                  _build_hf_weights_metadata=lambda fmt, target_step=None: None,
                  MODEL_SIZE=1, ENG_PARAMS=1, MODEL_CONFIG={"maxSeqLen": 2048},

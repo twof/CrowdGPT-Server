@@ -122,6 +122,7 @@ class InflightDeltaCleanupProtectionTests(unittest.TestCase):
             "LIFECYCLE": SimpleNamespace(tick=lambda: None),
             "_free_disk_bytes": lambda: 10**12,
             "_disk_report": lambda: "ok",
+            "SNAPSHOTS": SimpleNamespace(sweep=lambda now: 0), "STREAMS": SimpleNamespace(forget_absent=lambda active: None),
             "_trim_heap": lambda: 0.0,
         }
         return _load_server_funcs(
@@ -541,7 +542,7 @@ class HfOutboundRingBufferTests(unittest.TestCase):
             "HF_STALE_STEPS": stale_steps,
             "HF_REVISION_RING_MAX": 4,
             "PUBLISHED": PublicationState(step=0),
-            "_WEIGHT_SNAPSHOTS": {},
+            "SNAPSHOTS": SimpleNamespace(holds=lambda step: False),
             "MODEL": ModelState(step=2670),
             "_hf_resolve_url": lambda rev, fn: f"https://hf.co/{rev}/{fn}",
             "_refresh_hf_file_info": lambda rev: {

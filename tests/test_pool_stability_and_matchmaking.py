@@ -1,14 +1,11 @@
-"""Regression tests for per-pool snapshot pinning, HF staleness window, and safe matchmaking fallback."""
+"""Regression tests for HF staleness window, and safe matchmaking fallback."""
 
 import ast
-import gc
-import logging
-import threading
 import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Dict, Optional
+from typing import Optional
 
 
 from crowdgpt_server.model.state import ModelState
@@ -29,83 +26,6 @@ def _load(names, ns):
             body.append(node)
     exec(compile(ast.Module(body=body, type_ignores=[]), str(SERVER), "exec"), ns)
     return ns
-
-
-class _FakeTensor:
-    def __init__(self, tag):
-        self.tag = tag
-
-    def to(self, dtype=None):
-        return _FakeTensor((self.tag, dtype))
-
-
-class SnapshotRingBufferTests(unittest.TestCase):
-    def _make_ns(self, ring_max=3, mem_gb=16.0):
-        log = logging.getLogger("test_snap")
-        log.addHandler(logging.NullHandler())
-        mem = {"gb": mem_gb}
-        ns = {
-            "Optional": Optional, "Dict": Dict, "gc": gc, "log": log,
-            "shard_lock": threading.Lock(),
-            "torch": SimpleNamespace(bfloat16="bf16"),
-            "MODEL": ModelState(weights=_FakeTensor("w0"), engram_weights=_FakeTensor("e0"), step=100),
-            "_WEIGHT_SNAPSHOT": {"model": None, "engram": None, "step": None},
-            "_WEIGHT_SNAPSHOTS": {},
-            "SNAPSHOT_RING_MAX": ring_max,
-            "_avail_mem_gb": lambda: mem["gb"],
-            "_mem": mem,
-        }
-        return _load(("_publish_weight_snapshot", "_weight_snapshot_for"), ns)
-
-    def test_pinned_pool_snapshot_survives_online_step_advances(self):
-        ns = self._make_ns(ring_max=3)
-        self.assertTrue(ns["_publish_weight_snapshot"]())
-        ns["MODEL"].weights = _FakeTensor("w1")
-        ns["MODEL"].step = 101
-        self.assertTrue(ns["_publish_weight_snapshot"]())
-        ns["MODEL"].weights = _FakeTensor("w2")
-        ns["MODEL"].step = 102
-        self.assertTrue(ns["_publish_weight_snapshot"]())
-
-        # Peer B downloading for a pool activated at step 100 still gets step 100!
-        s100 = ns["_weight_snapshot_for"]("bf16", target_step=100)
-        self.assertEqual(s100["step"], 100)
-        self.assertEqual(s100["model"].tag[0], "w0")
-
-        # Advancing to step 103 evicts step 100 and falls back to latest (103)
-        ns["MODEL"].weights = _FakeTensor("w3")
-        ns["MODEL"].step = 103
-        self.assertTrue(ns["_publish_weight_snapshot"]())
-        self.assertNotIn(100, ns["_WEIGHT_SNAPSHOTS"])
-        self.assertEqual(sorted(ns["_WEIGHT_SNAPSHOTS"].keys()), [101, 102, 103])
-        fallback = ns["_weight_snapshot_for"]("bf16", target_step=100)
-        self.assertEqual(fallback["step"], 103)
-
-    def test_reset_clears_stale_higher_step_snapshots(self):
-        ns = self._make_ns(ring_max=3)
-        ns["_publish_weight_snapshot"]()
-        ns["MODEL"].step = 101
-        ns["_publish_weight_snapshot"]()
-        ns["MODEL"].step = 0
-        ns["MODEL"].weights = _FakeTensor("w_reset")
-        ns["_publish_weight_snapshot"]()
-        self.assertEqual(list(ns["_WEIGHT_SNAPSHOTS"].keys()), [0])
-        self.assertEqual(ns["_weight_snapshot_for"]("bf16", target_step=0)["model"].tag[0], "w_reset")
-
-    def test_low_ram_evicts_old_snapshots_before_failing(self):
-        ns = self._make_ns(ring_max=3, mem_gb=16.0)
-        ns["_publish_weight_snapshot"]()
-        ns["MODEL"].step = 101
-        # Simulate tight RAM until old snapshot is evicted
-        calls = {"n": 0}
-
-        def avail():
-            calls["n"] += 1
-            return 1.5 if ns["_WEIGHT_SNAPSHOTS"] else 4.0
-
-        ns["_avail_mem_gb"] = avail
-        self.assertTrue(ns["_publish_weight_snapshot"]())
-        self.assertEqual(list(ns["_WEIGHT_SNAPSHOTS"].keys()), [101])
 
 
 class TaskPayloadAndHfStalenessTests(unittest.TestCase):
@@ -129,7 +49,7 @@ class TaskPayloadAndHfStalenessTests(unittest.TestCase):
             "MODEL": ModelState(step=103),
             "HF_STALE_STEPS": 0,
             "_hf_resolve_url": lambda rev, fn: f"https://hf/{rev}/{fn}",
-            "_WEIGHT_SNAPSHOTS": {},
+            "SNAPSHOTS": SimpleNamespace(holds=lambda step: False),
         }
         _load(("_hf_metadata_from_entry", "_build_hf_weights_metadata"), ns)
         # Default HF_STALE_STEPS=0 requires exact step match
