@@ -70,7 +70,7 @@ class RescueSeats:
         if client_key in pool.get("left", ()) or client_key in pool["clients"]: return False
         if now >= rescue["deadline"]: return False
         # The joiner gets the pool's own base, but the live weights move on while the seat waits and
-        # _stale_pool_scale damps the result for every step of that.
+        # stale_pool_scale damps the result for every step of that.
         base = pool.get("base_step")
         if base is None or self.model.step - int(base) > self.max_stale_steps // 2: return False
         # The task is already fixed: the joiner has to train it exactly as the members did.  An

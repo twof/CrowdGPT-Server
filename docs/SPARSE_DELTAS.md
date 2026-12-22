@@ -284,7 +284,7 @@ coordinator applies it as `avg * lr * trust * pw_total` with `pw_total ≈ 0.005
 does. 4-bit per row → ~17 MB, 2-bit → ~8.5 MB, at identical row selection.
 
 Where: client `_engram_sparse_delta` (encode), server `krum_stream.read_engram_tail` (decode),
-and the accumulator in `server.py::apply_round_aggregation` — which already consumes
+and the accumulator in `aggregation/step.py` — which already consumes
 `(indices, values)` and scales by `eff`, so it needs no arithmetic change. A per-row fp16 scale
 plus 2-bit values, same pattern as `SPK2`, keeps the wire self-describing. Verify: the logged
 mass coverage must be identical to the bf16 path while the tail bytes fall 4–8×.
@@ -293,7 +293,7 @@ mass coverage must be identical to the bf16 path while the tail bytes fall 4–8
 
 `tests/test_aggregation_v2.py` encodes the arithmetic of `CROWDGPT_AGG_MODE = "round"` while the
 repository ships `"online"`, so ~18 of its cases fail on `main` before any of this work; and
-`_round_ref_steps(500)` returns 63 (with `TARGET_ACCUM_STEPS = 8`) where the test expects 16.
+`round_ref_steps(500)` returns 63 (with `TARGET_ACCUM_STEPS = 8`) where the test expects 16.
 Anyone touching the aggregation should fix the tests or the defaults — their failure is not
 evidence that a change broke something.
 

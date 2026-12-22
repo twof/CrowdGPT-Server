@@ -172,8 +172,7 @@ def read_exact(file_obj, num_bytes):
         data.extend(chunk)
     return bytes(data)
 
-from crowdgpt_server.krum_stream import open_delta, _parse_sparse as _parse_sparse_block
-from crowdgpt_server.outer_step import streaming_scales as _outer_scales
+from crowdgpt_server.krum_stream import _parse_sparse as _parse_sparse_block
 from crowdgpt_server import pool_policy as POOL_POLICY
 from crowdgpt_server.public_log import PUB, PublicLog   # public event log + loss history
 from crowdgpt_server import bans
@@ -183,10 +182,11 @@ from crowdgpt_server.client_ip import TRUSTED_PROXY_NETS, get_client_ip, get_sub
 from crowdgpt_server.admin import accounts as account_admin_router, geo as geo_admin_router, moderation as moderation_router, pools as pool_admin_router, rounds as round_admin_router
 from crowdgpt_server.admin.dependencies import Coordinator, require_admin
 from crowdgpt_server.aggregation.anchor import Anchor
-from crowdgpt_server.aggregation.apply import apply_base_deltas
 from crowdgpt_server.aggregation.budget import RoundBudget
 from crowdgpt_server.aggregation.momentum import OuterMomentum
 from crowdgpt_server.aggregation.queue import AggregationQueue
+from crowdgpt_server.aggregation.step import AggregationStep
+from crowdgpt_server.aggregation.weighting import round_ref_steps
 from crowdgpt_server.auth import router as auth_router
 from crowdgpt_server.auth.dependencies import banned_reason, get_client_key, remember_signing_key, user_id_from_key
 from crowdgpt_server.public_records import router as records_router
@@ -197,8 +197,8 @@ from crowdgpt_server.crosschecks.pools import PoolCrossCheck
 from crowdgpt_server.crosschecks.verdicts import PoolVerdicts
 from crowdgpt_server.dataset.chunks import ChunkSchedule, find_hf_chunks, find_local_chunks
 from crowdgpt_server.dataset.state import DatasetState
-from crowdgpt_server.deltas.engram import (ENGRAM_IO_ROWS, apply_engram_tails, decode_engram_q4_rows, engram_q4_row_bytes, write_engram_tail_from_file)
-from crowdgpt_server.deltas.files import any_sparse, delta_opt_steps, pool_delta_stats, pool_token_count, read_metadata, stored_norm
+from crowdgpt_server.deltas.engram import (ENGRAM_IO_ROWS, decode_engram_q4_rows, engram_q4_row_bytes, write_engram_tail_from_file)
+from crowdgpt_server.deltas.files import read_metadata
 from crowdgpt_server.deltas.merge import DeltaMerger
 from crowdgpt_server.dependencies import Settings
 from crowdgpt_server.geo import router as geo_router
@@ -472,7 +472,7 @@ CROWDGPT_OUTER_MOMENTUM = 0.5
 # above this threshold. Evicting + synchronously flushing 1.56 GiB on every single online step
 # throttled VPS disk IOPS to ~15 MB/s (~199 s/step). Set higher (e.g. 99) to force eviction.
 
-# Max queued online pools coalesced into a single apply_round_aggregation() call when busy.
+# Max queued online pools coalesced into a single AGGREGATION.run() call when busy.
 
 
 # Decoupled outer momentum for the leading tied embedding table (`wte`, first vocabSize*dim
@@ -1813,7 +1813,7 @@ shard_lock = threading.RLock()
 # Lock hierarchy: pool_lock -> shard_lock -> weights_lock (never acquire shard_lock while
 # holding weights_lock).
 weights_lock = threading.RLock()
-# In online mode apply_round_aggregation is called from the per-pool completion threads, so
+# In online mode AGGREGATION.run is called from the per-pool completion threads, so
 # several can be in flight at once.  shard_lock only serialises individual writes: pre_norm and
 # norm are taken in separate locked blocks, so two interleaved aggregations would compare the
 # norm across each other's writes and trip the sanity gate at random.  One serialisation point.
@@ -2188,8 +2188,17 @@ GATE = CrossCheckGate(
 CROSS_CHECKS = PoolCrossCheck(GATE, flags=ByzantineFlags(USERS, publog=PUB, ban_threshold=CROSS_CHECK["BAN_THRESHOLD"]), users=USERS,
                               model_size=MODEL_SIZE, mem_guard=_mem_guard)
 VERDICTS = PoolVerdicts(ORCH, publog=PUB, round_state=round_state, model=MODEL)
+ANCHOR = Anchor()
+AGGREGATION = AggregationStep(
+    model=MODEL, model_size=MODEL_SIZE, config=MODEL_CONFIG, engram_buckets=ENG_NUM_BUCKETS,
+    fl_config=FL_CONFIG, cross_check=CROSS_CHECK, harden=HARDEN,
+    momentum=MOMENTUM, budget=BUDGET, anchor=ANCHOR, lag=POOL_LAG, snapshots=SNAPSHOTS, checkpoints=CHECKPOINTS, average=AVERAGE, publog=PUB,
+    shard_lock=shard_lock, weights_lock=weights_lock, stats_lock=stats_lock,
+    online=CROWDGPT_AGG_MODE == "online", step_tokens=ONLINE_STEP_TOKENS, stale_half_steps=STALE_DAMP_HALF_STEPS,
+    checkpoint_every=AGG_CHECKPOINT_EVERY, evict_below_gb=OUTER_MEMMAP_EVICT_BELOW_GB,
+    mem_guard=_mem_guard, available_gb=_avail_mem_gb, trim_heap=_trim_heap)
 AGG_QUEUE = AggregationQueue(POOLS, scheduling=ORCH.scheduling if ORCH is not None else None, model=MODEL,
-                             apply=lambda batch: apply_round_aggregation(batch), wait_idle=STREAMS.wait_idle, max_batch=ONLINE_AGG_MAX_BATCH)
+                             apply=AGGREGATION.run, wait_idle=STREAMS.wait_idle, max_batch=ONLINE_AGG_MAX_BATCH)
 COMPLETION = PoolCompletion(POOLS, cross_checks=CROSS_CHECKS, verdicts=VERDICTS, merger=MERGER, queue=AGG_QUEUE, store=POOL_STORE,
                             times=POOL_TIMES, publog=PUB, online=CROWDGPT_AGG_MODE == "online", model_size=MODEL_SIZE,
                             cross_check=CROSS_CHECK, power=POWER)
@@ -2932,15 +2941,6 @@ def emergency_save():
     try: update_and_save_status(push_hf=False)
     except Exception: pass
 
-def _server_lr(step: int) -> float:
-    base = FL_CONFIG["SERVER_LR"]
-    floor = FL_CONFIG.get("MIN_LR_MULT", 0.05)
-    total = FL_CONFIG.get("LR_DECAY_STEPS", 50_000)
-    if total <= 0: return base
-    progress = min(1.0, max(0.0, step / total))
-    mult = floor + (1.0 - floor) * 0.5 * (1.0 + math.cos(math.pi * progress))
-    return base * mult
-
 def compute_max_allowed_norm(local_steps, rank=None):
     steps = max(1, int(local_steps or 1))
     base = FL_CONFIG["DELTA_NORM_BASE"] * math.sqrt(steps / 100.0)
@@ -3269,7 +3269,7 @@ def round_watchdog():
                         if HARDEN["LOSS_CHECK_MODE"] == "enforce": CHECKPOINTS.ensure_rollback_point()
                         try:
                             with AGG_QUEUE.lock:
-                                apply_round_aggregation(ready)
+                                AGGREGATION.run(ready)
                         finally:
                             with pool_lock:
                                 AGG_QUEUE.release(ready)
@@ -4033,7 +4033,7 @@ def _log_cross_check_summary():
     if not CROSS_CHECK["ENABLED"]: log.info(f"🔍 Cross-check: DISABLED"); return
     log.info(f"🔍 Cross-check: ENABLED — pool={MATCHMAKING['POOL_SIZE']} (MANDATORY)")
     log.info(f"   → targetBatchSize={CROSS_CHECK['TARGET_BATCH_SIZE']} targetLocalSteps={CROSS_CHECK['TARGET_LOCAL_STEPS']}")
-    log.info(f"   → accum={CROSS_CHECK['TARGET_ACCUM_STEPS']} (mainline), derived steps={_round_ref_steps(CROSS_CHECK.get('TARGET_LOCAL_STEPS')) or 'legacy'}")
+    log.info(f"   → accum={CROSS_CHECK['TARGET_ACCUM_STEPS']} (mainline), derived steps={round_ref_steps(CROSS_CHECK.get('TARGET_LOCAL_STEPS'), CROSS_CHECK) or 'legacy'}")
     log.info(f"   → targetOptimizer={CROSS_CHECK['TARGET_OPTIMIZER']} targetLr={CROSS_CHECK['TARGET_LR']:g} targetWarmupSteps={CROSS_CHECK['TARGET_WARMUP_STEPS']}")
     log.info(f"   → distance threshold={CROSS_CHECK['DISTANCE_THRESHOLD_RATIO']}x (2% absolute floor)")
     log.info(f"   → ban at {CROSS_CHECK['BAN_THRESHOLD']} subnet strikes")
@@ -4076,308 +4076,6 @@ def process_compressed_payload(compressed_path: str, client_ip: str, client_key:
         if temp_decompressed and os.path.exists(temp_decompressed):
             try: os.unlink(temp_decompressed)
             except Exception: pass
-
-ANCHOR = Anchor()
-
-# ============ AGGREGATION (WITH ANTI-HALVING SAFEGUARDS) ============
-
-def _stale_pool_scale(weight_step: Optional[int], cur_step: int) -> float:
-    """Smoothly damp online deltas trained from stale base weights: 1 / (1 + lag / half_steps)."""
-    half = float(globals().get("STALE_DAMP_HALF_STEPS", 32.0))
-    if half <= 0.0 or weight_step is None:
-        return 1.0
-    try:
-        lag = max(0, int(cur_step) - int(weight_step))
-    except (TypeError, ValueError):
-        return 1.0
-    if lag <= 0:
-        return 1.0
-    return 1.0 / (1.0 + lag / half)
-
-
-def apply_round_aggregation(ready_pool_list: List[dict]):
-    if not ready_pool_list:
-        log.warning("⚠️ No pool results to aggregate"); return
-    lr = _server_lr(MODEL.step)
-    wd = FL_CONFIG["WEIGHT_DECAY"]
-    cap = FL_CONFIG["MAX_DELTA_APPLY_NORM"]
-    mxn = FL_CONFIG["MAX_WEIGHT_NORM"]
-    n_ref = _round_ref_steps(CROSS_CHECK.get("TARGET_LOCAL_STEPS"))
-    step_before = MODEL.step
-    n_pools = len(ready_pool_list)
-    # A3: weight pools by the tokens their merged delta represents instead of 1/n_pools.
-    # Unknown counts count as one average pool so a pool is never silently dropped.
-    raw_tokens = [pool_token_count(pr) for pr in ready_pool_list]
-    if CROWDGPT_AGG_MODE == "online":
-        if ONLINE_STEP_TOKENS > 0:
-            # Fixed DiLoCo token step unit (opt-in via CROWDGPT_ONLINE_STEP_TOKENS): bound
-            # each pool's tokens by its server-assigned work budget (target_steps * target_bs
-            # * maxSeqLen) so inflated client-reported tokensProcessed cannot inflate dt.
-            _denom = float(ONLINE_STEP_TOKENS)
-            verified_tokens = [_pool_verified_tokens(pr) for pr in ready_pool_list]
-            pool_w = [min(1.0, (t / _denom) if t > 0 else (1.0 / _denom)) for t in verified_tokens]
-        else:
-            # Default adaptive round-EMA denominator + ROUND_WEIGHT_BUDGET cap (preserves
-            # existing SERVER_LR scale while fractional-step momentum fixes noise/decay).
-            _denom = max(1.0, BUDGET.estimate)
-            pool_w = [(t / _denom) if t > 0 else (1.0 / _denom) for t in raw_tokens]
-    elif sum(raw_tokens) > 0:
-        known = [t for t in raw_tokens if t > 0]
-        fill = max(1, int(sum(known) / len(known)))
-        w = [t if t > 0 else fill for t in raw_tokens]
-        tot = float(sum(w))
-        pool_w = [x / tot for x in w]
-    else:
-        pool_w = [1.0 / n_pools] * n_pools if n_pools else []
-    if len(pool_w) != n_pools:            # never silently drop a pool
-        pool_w = [1.0 / n_pools] * n_pools if n_pools else []
-    stale_scales = []
-    if CROWDGPT_AGG_MODE == "online":
-        _sfn = globals().get("_stale_pool_scale")
-        if callable(_sfn):
-            for idx_p, pr in enumerate(ready_pool_list):
-                sc = float(_sfn(pr.get("weight_step"), step_before))
-                stale_scales.append(round(sc, 4))
-                if sc < 0.9999:
-                    pool_w[idx_p] *= sc
-    if CROWDGPT_AGG_MODE == "online" and ONLINE_STEP_TOKENS <= 0:
-        # Legacy adaptive mode: cap the round's total weight against ROUND_WEIGHT_BUDGET.
-        _want = float(sum(pool_w)) if pool_w else 0.0
-        _left = max(0.0, BUDGET.limit - BUDGET.spent)
-        if _want > _left and _want > 0:
-            _shrink = _left / _want
-            pool_w = [w * _shrink for w in pool_w]
-            log.warning(f"⚖️ Round weight budget: requested {_want:.4f}, "
-                        f"left {_left:.4f} → pools scaled by {_shrink:.4f}")
-    # The engram step below is written per *call*, not per delta, and `avg` is already
-    # normalised, so it does not carry the pool weight.  Without this factor an online round
-    # would move the engram once per pool instead of once per round — ~N times too fast.
-    # In round mode sum(pool_w) == 1.0 exactly, so this is a no-op there.
-    pw_total = float(sum(pool_w)) if pool_w else 0.0
-    if pw_total <= 0.0:
-        log.warning("⚖️ Round weight budget exhausted (pw_total=0); skipping update without mutating weights or step")
-        for pool_result in ready_pool_list:
-            for path, _weight in pool_result.get("deltas", []):
-                try: os.remove(path)
-                except Exception: pass
-        return
-    log.info(f"🧮 Merging {n_pools} pool result(s) "
-             f"(lr={lr:.4f}, pool_w={[round(x, 4) for x in pool_w]}, wd={wd}, "
-             f"delta_cap={cap}, max_norm={mxn}, targetOptSteps={n_ref or 'legacy'})")
-    # A sparse delta is scattered straight into the resident weights, so the aggregation needs
-    # a buffer for one 8 MB block, not for a 1.3 GB fp32 vector per peer.  Asking for 1.5 GB
-    # anyway turns a healthy small VPS into "Round advances WITHOUT model update" — the one
-    # failure this guard causes more often than it prevents.
-    _dense_present = any(pr.get("deltas") and not any_sparse(pr["deltas"], MODEL_SIZE) for pr in ready_pool_list)
-    if not _mem_guard(1.5 if _dense_present else 0.4, "pool aggregation"):
-        PUB.event("agg_skipped", reason="memory", needGB=(1.5 if _dense_present else 0.4),
-                  availGB=round(_avail_mem_gb(), 2))
-        log.error("❌ Skipping aggregation — memory pressure. Round advances WITHOUT model update.")
-        for pool_result in ready_pool_list:
-            for path, _weight in pool_result.get("deltas", []):
-                try: os.remove(path)
-                except Exception: pass
-        return
-    mom = MOMENTUM.beta()
-    wte_end = MOMENTUM.wte_end
-    wte_mom = MOMENTUM.wte_beta() if wte_end > 0 else mom
-    grad_buf = MOMENTUM.buffer() if (mom > 0 or wte_mom > 0) else None
-    if (mom > 0 or wte_mom > 0) and grad_buf is None:
-        mom = 0.0; wte_mom = 0.0
-    engram_specs = []
-    row_lim = HARDEN["ENGRAM_ROW_NORM_MAX"]
-    total_applied = 0; total_tokens = 0; clipped_count = 0; rejected_count = 0
-    step_scaled = 0; legacy_steps = 0; step_scales = []; pool_n_refs = []; lags = []
-    # Validate deltas before mutating MODEL.weights or outer momentum so an all-rejected
-    # batch never shifts weights, decays velocity, or advances MODEL.step.
-    t_agg0 = time.monotonic()
-    validated = []
-    for pool_result, pw in zip(ready_pool_list, pool_w):
-        pool_id = pool_result["pool_id"]
-        _ptarget = pool_result.get("target_steps")
-        if _ptarget:
-            pool_n_ref = _round_ref_steps(_ptarget) or n_ref
-        else:
-            _pstats = pool_delta_stats(pool_result.get("deltas", []))
-            pool_n_ref = int(_pstats.get("optimizerSteps") or 0) or n_ref
-        pool_n_refs.append(pool_n_ref)
-        for path, weight in pool_result["deltas"]:
-            md = read_metadata(path)
-            if md is None:
-                log.error(f"🚨 REJECTING {path}: metadata missing/corrupt")
-                rejected_count += 1
-                try: os.remove(path)
-                except Exception: pass
-                continue
-            dnorm = float(md.get("delta_norm", 0.0))
-            if not math.isfinite(dnorm) or dnorm <= 0:
-                log.error(f"🚨 REJECTING {path}: delta_norm={dnorm}")
-                rejected_count += 1
-                try: os.remove(path)
-                except Exception: pass
-                continue
-            try:
-                df = open_delta(path, MODEL_SIZE)
-                actual_norm = stored_norm(path, MODEL_SIZE)
-                if actual_norm <= 0:
-                    log.error(f"🚨 REJECTING {path}: actual norm=0 or NaN/Inf")
-                    rejected_count += 1
-                    try: os.remove(path)
-                    except Exception: pass
-                    continue
-                ratio_check = actual_norm / dnorm
-                if ratio_check < 0.8 or ratio_check > 1.25:
-                    log.error(f"🚨 REJECTING {path}: metadata={dnorm:.2f} vs actual={actual_norm:.2f}")
-                    rejected_count += 1
-                    try: os.remove(path)
-                    except Exception: pass
-                    continue
-            except Exception as e:
-                log.error(f"🚨 REJECTING {path}: open_delta failed: {e}")
-                rejected_count += 1
-                try: os.remove(path)
-                except Exception: pass
-                continue
-            scale = (cap / dnorm) if (dnorm > cap > 0) else 1.0
-            if scale < 1.0:
-                clipped_count += 1
-                log.warning(f"⚠️ Delta cap tripped for {path}: ‖δ‖={dnorm:.1f} > cap={cap:.1f}; scaled by {scale:.4f}")
-            if delta_opt_steps(md) is None:
-                step_scale = 1.0
-                legacy_steps += 1
-            else:
-                step_scale = _step_scale(pool_n_ref, md)
-                if step_scale != 1.0: step_scaled += 1
-            step_scales.append(round(step_scale, 4))
-            eff = pw * weight * step_scale * scale
-            validated.append((pool_id, path, weight, df, eff, pw))
-    if not validated:
-        PUB.event("agg_skipped", reason="all_rejected", rejected=rejected_count)
-        log.warning(f"⚠️ All {rejected_count} delta(s) rejected; skipping update without mutating weights or step")
-        return
-    # Exact fractional DiLoCo step applied by this call (1.0 in round mode; applied pool weight
-    # in online mode). Scaling momentum continuously (beta ** dt, carry *= dt) preserves the
-    # multi-step DiLoCo time constant and cuts online single-pool noise by ~4x.
-    applied_pw = sum(pw_i * w_i for _pid, _p, w_i, _df, _eff, pw_i in validated)
-    step_fraction = min(1.0, max(0.0, applied_pw)) if CROWDGPT_AGG_MODE == "online" else 1.0
-    decoupled_wte = (grad_buf is not None and wte_end > 0 and abs(wte_mom - mom) > 1e-9)
-    if mom > 0 or decoupled_wte:
-        try:
-            oscale = _outer_scales(lr=lr, momentum=mom, step_fraction=step_fraction)
-        except TypeError:
-            oscale = _outer_scales(lr=lr, momentum=mom)
-    else:
-        oscale = None
-    if decoupled_wte:
-        try:
-            wte_oscale = _outer_scales(lr=lr, momentum=wte_mom, step_fraction=step_fraction)
-        except TypeError:
-            wte_oscale = _outer_scales(lr=lr, momentum=wte_mom)
-    else:
-        wte_oscale = None
-    t_val = time.monotonic() - t_agg0
-    t_base0 = time.monotonic()
-    t_eng = 0.0
-    try:
-        pre_norm, norm, total_applied, total_tokens, engram_specs = apply_base_deltas(
-            MODEL.weights, grad_buf, validated, MODEL_SIZE, lr, wd, applied_pw,
-            mom, wte_mom, wte_end, oscale, wte_oscale, state=MOMENTUM, lock=weights_lock,
-        )
-        t_base = time.monotonic() - t_base0
-        with weights_lock:
-            if pre_norm > 0 and norm > 0:
-                ratio = norm / pre_norm
-                if ratio < 0.70 or ratio > 1.50:
-                    PUB.event("aggregation_reverted", step=step_before, norm_before=pre_norm, norm_after=norm, ratio=ratio)
-                    log.error(f"🚨🚨 AGGREGATION SANITY FAIL: norm {pre_norm:.1f} → {norm:.1f} (ratio={ratio:.3f}). Reverting, NOT advancing step.")
-                    reverted_step = step_before
-                    _restored_snap = False
-                    if CROWDGPT_AGG_MODE == "online" and CHECKPOINTS.saved_step != step_before and SNAPSHOTS.restore(step_before):
-                        _restored_snap = True
-                        log.warning(f"↩️ Restored exact pre-step weights from disk snapshot (step {step_before})")
-                    if not _restored_snap:
-                        if CHECKPOINTS.load_model() and CHECKPOINTS.load_engram():
-                            if CHECKPOINTS.saved_step is not None and CHECKPOINTS.saved_step < step_before:
-                                reverted_step = int(CHECKPOINTS.saved_step)
-                                log.warning(f"↩️ Disk checkpoint is from step {reverted_step}; syncing global_step {step_before} → {reverted_step}")
-                        else:
-                            log.error("🚨 Revert reload FAILED; in-memory weights still contain the discarded round")
-                    if grad_buf is not None:
-                        # The round was discarded, so its velocity is invalid: reset to zero.
-                        grad_buf.zero_()
-                        log.warning("Outer momentum buffer reset after revert")
-                    with stats_lock: MODEL.step = reverted_step
-                    return
-                else:
-                    log.info(f"✅ Norm sanity: {pre_norm:.1f} → {norm:.1f} (ratio={ratio:.3f})")
-            if norm > mxn:
-                MODEL.weights.mul_(mxn / norm)
-                log.warning(f"⚠️ Weight norm {norm:.2f} clipped to {mxn}")
-            if engram_specs and MODEL.engram_weights is not None:
-                _t_eng0 = time.monotonic()
-                apply_engram_tails(
-                    engram_specs, int(MODEL_CONFIG.get("engramDim", MODEL_CONFIG["dim"])), ENG_NUM_BUCKETS,
-                    row_lim, lr, HARDEN["ENGRAM_FULL_TRUST_WEIGHT"], MODEL.engram_weights,
-                )
-                t_eng = time.monotonic() - _t_eng0
-                gc.collect(); _trim_heap()
-            anchored = ANCHOR.take(MODEL.step + 1)
-            with stats_lock: MODEL.step += 1
-            try:
-                lags = POOL_LAG.note(ready_pool_list, {v[0] for v in validated},
-                                       step_before, step_fraction)
-            except Exception as e:
-                log.warning(f"⚠️ pool lag not recorded: {e}")
-            if CROWDGPT_AGG_MODE == "online":
-                # Credit round weight only once validation and the norm guard both pass.
-                BUDGET.spent += applied_pw
-        # Release stale snapshot under shard_lock (<0.1 ms, strictly AFTER releasing weights_lock),
-        # then persist state and run disk-streamed EMA outside BOTH locks (serialized by AGG_QUEUE.lock)
-        # so HTTP /fl/task, pool activation, and /fl/submit/finalize never stall.
-        with shard_lock:
-            SNAPSHOTS.release()      # stale by construction; rebuilt on demand
-        CHECKPOINTS.save_state()
-        AVERAGE.update(step_fraction, MODEL.step)
-    finally:
-        for _pid, path, _w, _df, _eff, _pw in validated:
-            try: os.remove(path)
-            except Exception: pass
-        if grad_buf is not None:
-            _evict_below = float(globals().get("OUTER_MEMMAP_EVICT_BELOW_GB", 3.5))
-            if CROWDGPT_AGG_MODE != "online" or _avail_mem_gb() < _evict_below:
-                MOMENTUM.evict()
-        gc.collect(); _trim_heap()
-    if anchored:
-        PUB.event("anchor_step", step=MODEL.step, loss=ANCHOR.last_loss,
-                  every=anchored, rounds=ANCHOR.rounds)
-        log.info("⚓ Anchor step %d: full-model step on the true loss every %d rounds "
-                 "(loss %.4f)", ANCHOR.rounds, anchored, ANCHOR.last_loss)
-    PUB.event("aggregation", step=MODEL.step, pools=n_pools, applied=total_applied, rejected=rejected_count, clipped=clipped_count, tokens=total_tokens, norm=norm, lr=lr,
-              poolWeights=[round(x, 4) for x in pool_w], stepScales=sorted(set(step_scales)),
-              poolNRefs=pool_n_refs,
-              stepScaled=step_scaled, legacySteps=legacy_steps, maxDeltaApplyNorm=cap,
-              outerMomentum=mom, wteOuterMomentum=wte_mom, stepFraction=round(step_fraction, 4),
-              outerDecay=round(oscale.get("decay", 0.0), 5) if oscale else 0.0,
-              poolLag=[l for l, _o in lags],
-              poolLagOuter=[round(o, 3) if o is not None else None for _l, o in lags])
-    # The single number that decides whether learning is fast or slow: how much of ||W|| the
-    # update actually moved. 0.3%/round over 3h is what v1.5 was doing; the LR is the knob.
-    drel = ((norm - pre_norm) / pre_norm) if pre_norm > 0 else 0.0
-    BUDGET.seen += total_tokens
-    log.info(f"✅ SGD step {MODEL.step}: applied {total_applied}, rejected {rejected_count}, "
-             f"tokens={total_tokens:,}, norm={norm:.2f}, moved={drel * 100:+.4f}% of ||W||, "
-             f"lr={lr:.4f}, clipped={clipped_count}/{total_applied}, "
-             f"step_scaled={step_scaled}, legacy_steps={legacy_steps}, "
-             f"elapsed={time.monotonic() - t_agg0:.1f}s (val={t_val:.1f}s base={t_base:.1f}s eng={t_eng:.1f}s)"
-             + (f", pool_lag={[l for l, _o in lags]}" if lags else "")
-             + (f", outer_momentum={mom} (wte={wte_mom}, dt={step_fraction:.4f}, decay={oscale.get('decay', 0.0):.5f}, x{oscale.get('factor', 1.0):.3f} update)" if ((mom > 0 or decoupled_wte) and oscale) else ""))
-    if HARDEN["LOSS_CHECK_MODE"] == "off":
-        # A checkpoint is 2.6 GB of model + 1.4 GB of engram.  Writing it per update would be
-        # ~4 GB every few minutes in online mode; every AGG_CHECKPOINT_EVERY updates keeps the
-        # rollback point fresh without thrashing the disk.
-        if CROWDGPT_AGG_MODE != "online" or MODEL.step % AGG_CHECKPOINT_EVERY == 0:
-            CHECKPOINTS.save_step()
-    gc.collect(); _trim_heap()
 
 # ============ FASTAPI + /fl/* ENDPOINTS ============
 limiter = Limiter(key_func=get_remote_address)
@@ -4968,54 +4666,6 @@ def admin_reset_run(dataset: int = 1, pools_and_round: int = 1, push: int = 0):
     log.warning(f"🔁 admin reset_run: {cleared} push={bool(push)}")
     return {"ok": True, "cleared": cleared, "globalStep": MODEL.step, "pushedToHuggingFace": bool(push),
             "usersPreserved": len(USERS.db.get("users", {}))}
-
-REF_MICRO_BATCH_TOKENS = 4096     # bs=2 x sl=2048: the nominal client micro-batch
-
-def _round_ref_steps(local_steps=None) -> int:
-    """Optimizer steps a round of `local_steps` chunks contains (A3's `n_ref`).
-
-    Derived from mainline's own accumulation target: `ceil(chunks / TARGET_ACCUM_STEPS)`,
-    i.e. with the shipped default accum of 8: 63 steps for a 500-chunk round and 250 for
-    a 2000-chunk round (at accum=32 those are 16 and 63). 0 when unknown.
-    """
-    try: local = int(local_steps or 0)
-    except (TypeError, ValueError): local = 0
-    try: accum = max(1, int(CROSS_CHECK.get("TARGET_ACCUM_STEPS") or 32))
-    except (TypeError, ValueError): accum = 32
-    return max(1, int(math.ceil(local / accum))) if local > 0 else 0
-
-def _step_scale(n_ref: int, md: Optional[dict]) -> float:
-    """A3: target optimizer steps / delta optimizer steps, clamped to [0.5, 2.0].
-
-    The clamp keeps bad or hostile metadata from inverting or blowing up a delta; legacy
-    deltas (no `optimizerSteps`) are applied unscaled.
-    """
-    if n_ref <= 0: return 1.0
-    n = delta_opt_steps(md)
-    if n is None: return 1.0
-    return min(2.0, max(0.5, float(n_ref) / float(n)))
-
-def _pool_verified_tokens(pool_result: dict) -> int:
-    """Server-bounded unique token count for fixed-unit online weighting.
-
-    Client-reported ``tokensProcessed`` is untrusted and summed across duplicate
-    cross-check peers. Bounding per-peer reported tokens by the server-assigned
-    ``target_steps * target_bs * maxSeqLen`` prevents inflated client headers from
-    scaling up ``pool_w`` / ``step_fraction`` without reintroducing a fleet-size cap.
-    """
-    raw = pool_token_count(pool_result)
-    n_deltas = max(1, len(pool_result.get("deltas") or []))
-    per_peer = (raw // n_deltas) if raw > 0 else 0
-    t_steps = int(pool_result.get("target_steps") or 0)
-    t_bs = int(pool_result.get("target_bs") or CROSS_CHECK.get("TARGET_BATCH_SIZE") or 2)
-    seq = int(MODEL_CONFIG.get("maxSeqLen") or 2048)
-    if t_steps > 0:
-        assigned = max(1, t_steps * max(1, t_bs) * max(1, seq))
-        return min(per_peer, assigned) if per_peer > 0 else 0
-    fallback_cap = max(1, int(CROSS_CHECK.get("TARGET_LOCAL_STEPS") or 500) * max(1, t_bs) * max(1, seq))
-    return min(per_peer, fallback_cap) if per_peer > 0 else 0
-
-
 
 @app.get("/api/admin/disk", dependencies=[Depends(require_admin)])
 async def admin_disk():
