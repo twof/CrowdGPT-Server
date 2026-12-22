@@ -20,6 +20,8 @@ from unittest.mock import Mock, patch
 import numpy as np
 import torch
 from crowdgpt_server import server  # noqa: E402
+from crowdgpt_server.aggregation.anchor import Anchor
+from crowdgpt_server.aggregation.budget import RoundBudget
 from crowdgpt_server.aggregation.momentum import OuterMomentum
 from crowdgpt_server.deltas.merge import DeltaMerger
 from crowdgpt_server.model.state import ModelState
@@ -91,8 +93,8 @@ class AggregationV2Test(unittest.TestCase):
             MOMENTUM=OuterMomentum(Path(self.tmp) / "outer_momentum.f32", model_size=MODEL_SIZE, config=server.MODEL_CONFIG, default=0.0,
                                    wte_default=0.0, cross_check=server.CROSS_CHECK, step_tokens=0, mem_guard=lambda *_args: True,
                                    free_disk=server._free_disk_bytes, disk_reserve=0, drop_cache=server._drop_page_cache),
-            _ROUND_TOKENS={"est": 1_000_000.0, "seen": 0},
-            _ANCHOR={"step": None, "every": 0, "rounds": 0, "lastLoss": None},
+            BUDGET=RoundBudget(Path(self.tmp) / "round_tokens.json", target=1_000_000),
+            ANCHOR=Anchor(),
             _mem_guard=lambda *_args: True,
             AVERAGE=Mock(updates=0, step=0, pending=0.0, decay=lambda: 0.0, min_dt=lambda: 0.0),
             CHECKPOINTS=Mock(saved_step=None, load_model=lambda: False),
@@ -110,7 +112,7 @@ class AggregationV2Test(unittest.TestCase):
         p = write_delta(self.delta_path("noanchor"), [0.1 * (i + 1) for i in range(MODEL_SIZE)])
         server.apply_round_aggregation([self.pool("a", [(p, 1.0)])])
         self.assertIsNone(self._last_event("anchor_step"))
-        self.assertEqual(server.anchor_state_now()["level"], "disabled")
+        self.assertEqual(server.ANCHOR.state()["level"], "disabled")
         self.assertAlmostEqual(float(server.MODEL.weights.sum()), 3.6, places=2)
 
     def test_anchor_step_fires_every_n_rounds_after_the_merge(self):
@@ -128,7 +130,7 @@ class AggregationV2Test(unittest.TestCase):
 
         saved = os.environ.pop("CROWDGPT_ANCHOR_EVERY", None)
         try:
-            server.set_anchor_step(step, every=2)
+            server.ANCHOR.register(step, every=2)
             # Start from a non-trivial norm: from zero weights every round doubles
             # the norm (ratio 2.0 > the 1.5 band) and gets reverted, and a reverted
             # round correctly does not anchor, so the cadence would never arrive.
@@ -145,8 +147,8 @@ class AggregationV2Test(unittest.TestCase):
         # The hook sees the counter *before* it advances (1 and 3), while the
         # published event names the completed round (2 and 4).
         self.assertEqual((ev["step"], ev["rounds"], ev["every"]), (4, 2, 2))
-        self.assertEqual(server.anchor_state_now()["level"], "ok")
-        self.assertEqual(server.anchor_state_now()["rounds"], 2)
+        self.assertEqual(server.ANCHOR.state()["level"], "ok")
+        self.assertEqual(server.ANCHOR.state()["rounds"], 2)
 
     def test_the_environment_wires_a_factory_into_the_server(self):
         """The deployment path: CROWDGPT_ANCHOR_FACTORY + _EVERY, no code change."""
@@ -164,8 +166,8 @@ class AggregationV2Test(unittest.TestCase):
             os.environ.pop("CROWDGPT_ANCHOR_EVERY", None)
             sys.modules.pop("e2e_anchor_factory", None)
         self.assertEqual(state["every"], 4)
-        self.assertEqual(server.anchor_state_now()["level"], "ok")
-        self.assertEqual(server._ANCHOR["step"](), 3.5)
+        self.assertEqual(server.ANCHOR.state()["level"], "ok")
+        self.assertEqual(server.ANCHOR.step(), 3.5)
 
     def test_a_real_torch_step_runs_inside_the_round_loop(self):
         """End to end: the shipped hook, the shipped glue, real gradients.
@@ -214,7 +216,7 @@ class AggregationV2Test(unittest.TestCase):
         step = anchor_runtime.make_anchor_step(model=model, batches=batches,
                                                sync_in=sync_in, sync_out=sync_out,
                                                lr=1e-2)
-        server.set_anchor_step(step, every=1)
+        server.ANCHOR.register(step, every=1)
         for i in range(2):
             p = write_delta(self.delta_path(f"torch{i}"), [0.01] * MODEL_SIZE)
             server.apply_round_aggregation([self.pool("a", [(p, 1.0)])])
@@ -222,14 +224,14 @@ class AggregationV2Test(unittest.TestCase):
         self.assertIsNotNone(ev, "the anchor event must fire")
         self.assertTrue(math.isfinite(ev["loss"]))
         self.assertEqual(ev["rounds"], 2)
-        self.assertEqual(server.anchor_state_now()["level"], "ok")
+        self.assertEqual(server.ANCHOR.state()["level"], "ok")
 
     def test_a_reverted_round_does_not_anchor(self):
         """The anchor trains merged weights. If the merge was rolled back there is
         nothing to anchor: the round did not happen, and ``global_step`` did not
         advance, so the cadence stays pending for the next real round."""
         seen = []
-        server.set_anchor_step(lambda: (seen.append(1), 5.0)[1], every=1)
+        server.ANCHOR.register(lambda: (seen.append(1), 5.0)[1], every=1)
         for i, size in enumerate((0.05, 5.0)):          # second one blows the norm band
             p = write_delta(self.delta_path(f"rev{i}"), [size] * MODEL_SIZE)
             server.apply_round_aggregation([self.pool("a", [(p, 1.0)])])
@@ -242,7 +244,7 @@ class AggregationV2Test(unittest.TestCase):
 
         saved = os.environ.pop("CROWDGPT_ANCHOR_EVERY", None)
         try:
-            server.set_anchor_step(boom, every=1)
+            server.ANCHOR.register(boom, every=1)
             p = write_delta(self.delta_path("boom"), [0.1] * MODEL_SIZE)
             server.apply_round_aggregation([self.pool("a", [(p, 1.0)])])
         finally:
@@ -251,12 +253,12 @@ class AggregationV2Test(unittest.TestCase):
         # The round still landed: the deltas were merged before the hook ran.
         self.assertGreater(float(server.MODEL.weights.abs().sum()), 0.0)
         self.assertEqual(server.MODEL.step, 1)
-        self.assertEqual(server.anchor_state_now()["rounds"], 0)
+        self.assertEqual(server.ANCHOR.state()["rounds"], 0)
 
     def test_anchor_cadence_from_the_environment_enables_a_registered_step(self):
         step_calls = []
-        server.set_anchor_step(lambda: (step_calls.append(1), 4.0)[1], every=0)
-        self.assertEqual(server.anchor_state_now()["level"], "disabled")
+        server.ANCHOR.register(lambda: (step_calls.append(1), 4.0)[1], every=0)
+        self.assertEqual(server.ANCHOR.state()["level"], "disabled")
         saved = os.environ.get("CROWDGPT_ANCHOR_EVERY")
         try:
             os.environ["CROWDGPT_ANCHOR_EVERY"] = "1"

@@ -1,6 +1,6 @@
 """The deployment glue for aggregator anchoring: one real torch step.
 
-``anchor_step`` owns the *arithmetic* of when to anchor; ``server.set_anchor_step``
+``anchor_step`` owns the *arithmetic* of when to anchor; ``server.ANCHOR.register``
 owns the *wiring*. This module supplies the piece in between, so a deployment can
 turn anchoring on with an environment variable instead of writing the same
 optimiser boilerplate:
@@ -76,7 +76,7 @@ def make_anchor_step(*, model, batches, sync_in: Callable, sync_out: Callable,
                      loss_fn: Callable | None = None,
                      betas: tuple[float, float] = (0.9, 0.95),
                      weight_decay: float = 0.01):
-    """Build the step function ``server.set_anchor_step`` expects.
+    """Build the step function ``server.ANCHOR.register`` expects.
 
     ``sync_in``/``sync_out`` are called on every step, not once: the aggregator's
     weights change between anchors, and a step taken on stale weights would train
@@ -115,7 +115,7 @@ def make_anchor_step(*, model, batches, sync_in: Callable, sync_out: Callable,
 def wire_from_env(register: Callable, *, env=None) -> dict | None:
     """Import ``CROWDGPT_ANCHOR_FACTORY`` and register the step it returns.
 
-    ``register`` is ``server.set_anchor_step``. Nothing is imported and nothing is
+    ``register`` is ``server.ANCHOR.register``. Nothing is imported and nothing is
     registered when the variable is unset, so an existing deployment is unchanged.
     Returns the state dict from ``register`` (useful in logs), or ``None``.
     """

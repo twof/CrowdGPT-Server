@@ -98,7 +98,7 @@ def _patch_server():
     server.HARDEN["REQUIRE_TASK_TICKET"] = False
     server.HARDEN["MIN_TRAIN_TIME_S"] = 0
     server.HARDEN["MIN_SUBMIT_INTERVAL_S"] = 0
-    server._ROUND_TOKENS["est"] = 1.0          # one pool of N tokens -> pool_w == N
+    server.BUDGET.estimate = 1.0          # one pool of N tokens -> pool_w == N
     server.round_state["current_round"] = 3
     server.round_state["is_aggregating"] = False
     server.db["tasks"]["task-1"] = {
