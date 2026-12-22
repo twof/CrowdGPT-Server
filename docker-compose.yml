@@ -30,8 +30,8 @@ services:
       - crowdgpt-data:/data
       # Model checkpoints, uploaded deltas, accounts and logs are written to
       # the working directory (/app), not under /data. They live in the container layer
-      # and are lost when the container is recreated. See docs/DEPLOYMENT.md
-      # for bind mounts that persist them.
+      # and are lost when the container is recreated. See docs/how-to/deploy.md
+      # for setting CROWDGPT_HOME=/data/state to keep them on this volume.
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5006/api/stats', timeout=4)"]
       interval: 30s

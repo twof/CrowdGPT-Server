@@ -1,0 +1,246 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="740" height="650" viewBox="0 0 740 650" role="img" aria-label="Spatial codebase contrast: PR #108 vs SD-001">
+<style>
+  :root {
+    --bg: #ffffff;
+    --card: #f8fafc;
+    --panel: #f1f5f9;
+    --border: #cbd5e1;
+    --fg: #0f172a;
+    --muted: #475569;
+    --err: #dc2626;
+    --ok: #059669;
+    --warn: #d97706;
+    --c-app: #059669;
+    --c-acc: #7c3aed;
+    --c-ds: #0d9488;
+    --c-tx: #0284c7;
+    --c-tr: #d97706;
+    --c-mod: #4f46e5;
+    --c-obs: #0891b2;
+    --c-core: #2563eb;
+    --c-orch: #ea580c;
+    --c-res: #64748b;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0d1117;
+      --card: #161b22;
+      --panel: #1f242d;
+      --border: #30363d;
+      --fg: #e6edf3;
+      --muted: #8b949e;
+      --err: #f87171;
+      --ok: #34d399;
+      --warn: #fb923c;
+      --c-app: #34d399;
+      --c-acc: #a78bfa;
+      --c-ds: #10b981;
+      --c-tx: #38bdf8;
+      --c-tr: #fbbf24;
+      --c-mod: #818cf8;
+      --c-obs: #2dd4bf;
+      --c-core: #60a5fa;
+      --c-orch: #fb923c;
+      --c-res: #94a3b8;
+    }
+  }
+  .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+</style>
+<rect x="0.5" y="0.5" width="739" height="649" rx="10" fill="var(--bg)" stroke="var(--border)" />
+<text x="24" y="26" class="sans" font-size="13.5" font-weight="700" fill="var(--fg)">Spatial Footprint: PR #108 (Flat Monolith) → SD-001 (Bounded Areas)</text>
+<text x="716" y="26" text-anchor="end" class="mono" font-size="9.5" fill="var(--muted)">15,985 total lines</text>
+
+<text x="24" y="46" class="sans" font-size="11" font-weight="700" fill="var(--fg)">PR #108 (Current · Flat)</text>
+<text x="252" y="46" text-anchor="end" class="mono" font-size="9" fill="var(--muted)">33 files</text>
+<text x="353" y="46" text-anchor="middle" class="sans" font-size="9" font-weight="600" fill="var(--muted)">CODE FLOW (split + git mv)</text>
+<text x="454" y="46" class="sans" font-size="11" font-weight="700" fill="var(--fg)">SD-001 (Proposed · Partitioned)</text>
+<text x="716" y="46" text-anchor="end" class="mono" font-size="9" fill="var(--muted)">8 areas + 2</text>
+
+<g id="ribbons">
+<path d="M 252 268.4 C 336.8 268.4, 369.2 80.5, 454 80.5" fill="none" stroke="var(--c-app)" stroke-width="2.9" stroke-opacity="0.32" />
+<path d="M 252 337.4 C 336.8 337.4, 369.2 80.5, 454 80.5" fill="none" stroke="var(--c-app)" stroke-width="2.9" stroke-opacity="0.32" />
+<path d="M 252 344.0 C 336.8 344.0, 369.2 80.5, 454 80.5" fill="none" stroke="var(--c-app)" stroke-width="4.3" stroke-opacity="0.32" />
+<path d="M 252 355.8 C 336.8 355.8, 369.2 80.5, 454 80.5" fill="none" stroke="var(--c-app)" stroke-width="8.7" stroke-opacity="0.32" />
+<path d="M 252 367.2 C 336.8 367.2, 369.2 80.5, 454 80.5" fill="none" stroke="var(--c-app)" stroke-width="3.8" stroke-opacity="0.32" />
+<path d="M 252 371.7 C 336.8 371.7, 369.2 80.5, 454 80.5" fill="none" stroke="var(--c-app)" stroke-width="1.4" stroke-opacity="0.32" />
+<path d="M 252 382.0 C 336.8 382.0, 369.2 80.5, 454 80.5" fill="none" stroke="var(--c-app)" stroke-width="10.0" stroke-opacity="0.32" />
+<path d="M 252 392.6 C 336.8 392.6, 369.2 80.5, 454 80.5" fill="none" stroke="var(--c-app)" stroke-width="1.4" stroke-opacity="0.32" />
+<path d="M 252 395.3 C 336.8 395.3, 369.2 80.5, 454 80.5" fill="none" stroke="var(--c-app)" stroke-width="1.5" stroke-opacity="0.32" />
+<path d="M 252 398.1 C 336.8 398.1, 369.2 80.5, 454 80.5" fill="none" stroke="var(--c-app)" stroke-width="1.7" stroke-opacity="0.32" />
+<path d="M 252 401.8 C 336.8 401.8, 369.2 80.5, 454 80.5" fill="none" stroke="var(--c-app)" stroke-width="2.4" stroke-opacity="0.32" />
+<path d="M 252 160.2 C 336.8 160.2, 369.2 133.0, 454 133.0" fill="none" stroke="var(--c-acc)" stroke-width="5.2" stroke-opacity="0.32" />
+<path d="M 252 168.5 C 336.8 168.5, 369.2 133.0, 454 133.0" fill="none" stroke="var(--c-acc)" stroke-width="4.0" stroke-opacity="0.32" />
+<path d="M 252 176.6 C 336.8 176.6, 369.2 133.0, 454 133.0" fill="none" stroke="var(--c-acc)" stroke-width="4.9" stroke-opacity="0.32" />
+<path d="M 252 293.7 C 336.8 293.7, 369.2 133.0, 454 133.0" fill="none" stroke="var(--c-acc)" stroke-width="3.2" stroke-opacity="0.32" />
+<path d="M 252 454.0 C 336.8 454.0, 369.2 133.0, 454 133.0" fill="none" stroke="var(--c-acc)" stroke-width="2.2" stroke-opacity="0.52" stroke-dasharray="4 2" />
+<path d="M 252 184.0 C 336.8 184.0, 369.2 178.0, 454 178.0" fill="none" stroke="var(--c-ds)" stroke-width="3.3" stroke-opacity="0.32" />
+<path d="M 252 119.2 C 336.8 119.2, 369.2 223.5, 454 223.5" fill="none" stroke="var(--c-tx)" stroke-width="7.6" stroke-opacity="0.32" />
+<path d="M 252 265.8 C 336.8 265.8, 369.2 223.5, 454 223.5" fill="none" stroke="var(--c-tx)" stroke-width="1.4" stroke-opacity="0.32" />
+<path d="M 252 454.0 C 336.8 454.0, 369.2 223.5, 454 223.5" fill="none" stroke="var(--c-tx)" stroke-width="2.2" stroke-opacity="0.52" stroke-dasharray="4 2" />
+<path d="M 252 127.2 C 336.8 127.2, 369.2 280.0, 454 280.0" fill="none" stroke="var(--c-tr)" stroke-width="1.4" stroke-opacity="0.32" />
+<path d="M 252 194.3 C 336.8 194.3, 369.2 280.0, 454 280.0" fill="none" stroke="var(--c-tr)" stroke-width="8.1" stroke-opacity="0.32" />
+<path d="M 252 204.3 C 336.8 204.3, 369.2 280.0, 454 280.0" fill="none" stroke="var(--c-tr)" stroke-width="2.9" stroke-opacity="0.32" />
+<path d="M 252 210.7 C 336.8 210.7, 369.2 280.0, 454 280.0" fill="none" stroke="var(--c-tr)" stroke-width="4.2" stroke-opacity="0.32" />
+<path d="M 252 224.8 C 336.8 224.8, 369.2 280.0, 454 280.0" fill="none" stroke="var(--c-tr)" stroke-width="2.3" stroke-opacity="0.32" />
+<path d="M 252 228.5 C 336.8 228.5, 369.2 280.0, 454 280.0" fill="none" stroke="var(--c-tr)" stroke-width="1.7" stroke-opacity="0.32" />
+<path d="M 252 236.4 C 336.8 236.4, 369.2 280.0, 454 280.0" fill="none" stroke="var(--c-tr)" stroke-width="2.0" stroke-opacity="0.32" />
+<path d="M 252 239.9 C 336.8 239.9, 369.2 280.0, 454 280.0" fill="none" stroke="var(--c-tr)" stroke-width="1.9" stroke-opacity="0.32" />
+<path d="M 252 273.3 C 336.8 273.3, 369.2 280.0, 454 280.0" fill="none" stroke="var(--c-tr)" stroke-width="2.4" stroke-opacity="0.32" />
+<path d="M 252 283.1 C 336.8 283.1, 369.2 280.0, 454 280.0" fill="none" stroke="var(--c-tr)" stroke-width="8.5" stroke-opacity="0.32" />
+<path d="M 252 318.6 C 336.8 318.6, 369.2 280.0, 454 280.0" fill="none" stroke="var(--c-tr)" stroke-width="4.2" stroke-opacity="0.32" />
+<path d="M 252 454.0 C 336.8 454.0, 369.2 280.0, 454 280.0" fill="none" stroke="var(--c-tr)" stroke-width="2.2" stroke-opacity="0.52" stroke-dasharray="4 2" />
+<path d="M 252 454.0 C 336.8 454.0, 369.2 280.0, 454 280.0" fill="none" stroke="var(--c-tr)" stroke-width="2.2" stroke-opacity="0.52" stroke-dasharray="4 2" />
+<path d="M 252 100.4 C 336.8 100.4, 369.2 340.5, 454 340.5" fill="none" stroke="var(--c-mod)" stroke-width="5.5" stroke-opacity="0.32" />
+<path d="M 252 218.7 C 336.8 218.7, 369.2 340.5, 454 340.5" fill="none" stroke="var(--c-mod)" stroke-width="4.5" stroke-opacity="0.32" />
+<path d="M 252 249.0 C 336.8 249.0, 369.2 340.5, 454 340.5" fill="none" stroke="var(--c-mod)" stroke-width="8.1" stroke-opacity="0.32" />
+<path d="M 252 263.7 C 336.8 263.7, 369.2 340.5, 454 340.5" fill="none" stroke="var(--c-mod)" stroke-width="1.5" stroke-opacity="0.32" />
+<path d="M 252 305.7 C 336.8 305.7, 369.2 340.5, 454 340.5" fill="none" stroke="var(--c-mod)" stroke-width="9.9" stroke-opacity="0.32" />
+<path d="M 252 328.6 C 336.8 328.6, 369.2 340.5, 454 340.5" fill="none" stroke="var(--c-mod)" stroke-width="6.8" stroke-opacity="0.32" />
+<path d="M 252 454.0 C 336.8 454.0, 369.2 340.5, 454 340.5" fill="none" stroke="var(--c-mod)" stroke-width="2.2" stroke-opacity="0.52" stroke-dasharray="4 2" />
+<path d="M 252 454.0 C 336.8 454.0, 369.2 340.5, 454 340.5" fill="none" stroke="var(--c-mod)" stroke-width="2.2" stroke-opacity="0.52" stroke-dasharray="4 2" />
+<path d="M 252 230.8 C 336.8 230.8, 369.2 392.5, 454 392.5" fill="none" stroke="var(--c-obs)" stroke-width="1.4" stroke-opacity="0.32" />
+<path d="M 252 232.6 C 336.8 232.6, 369.2 392.5, 454 392.5" fill="none" stroke="var(--c-obs)" stroke-width="2.2" stroke-opacity="0.32" />
+<path d="M 252 259.4 C 336.8 259.4, 369.2 392.5, 454 392.5" fill="none" stroke="var(--c-obs)" stroke-width="3.3" stroke-opacity="0.32" />
+<path d="M 252 454.0 C 336.8 454.0, 369.2 392.5, 454 392.5" fill="none" stroke="var(--c-obs)" stroke-width="2.2" stroke-opacity="0.52" stroke-dasharray="4 2" />
+<path d="M 252 81.5 C 336.8 81.5, 369.2 439.5, 454 439.5" fill="none" stroke="var(--c-core)" stroke-width="3.9" stroke-opacity="0.32" />
+<path d="M 252 90.2 C 336.8 90.2, 369.2 439.5, 454 439.5" fill="none" stroke="var(--c-core)" stroke-width="5.7" stroke-opacity="0.32" />
+<path d="M 252 108.8 C 336.8 108.8, 369.2 439.5, 454 439.5" fill="none" stroke="var(--c-core)" stroke-width="3.8" stroke-opacity="0.32" />
+<path d="M 252 129.0 C 336.8 129.0, 369.2 439.5, 454 439.5" fill="none" stroke="var(--c-core)" stroke-width="1.4" stroke-opacity="0.32" />
+<path d="M 252 134.9 C 336.8 134.9, 369.2 439.5, 454 439.5" fill="none" stroke="var(--c-core)" stroke-width="6.0" stroke-opacity="0.32" />
+<path d="M 252 147.9 C 336.8 147.9, 369.2 439.5, 454 439.5" fill="none" stroke="var(--c-core)" stroke-width="8.3" stroke-opacity="0.32" />
+<path d="M 252 454.0 C 336.8 454.0, 369.2 439.5, 454 439.5" fill="none" stroke="var(--c-core)" stroke-width="2.2" stroke-opacity="0.52" stroke-dasharray="4 2" />
+<path d="M 252 526.0 C 336.8 526.0, 369.2 490.5, 454 490.5" fill="none" stroke="var(--c-orch)" stroke-width="6.6" stroke-opacity="0.32" />
+<path d="M 252 526.0 C 336.8 526.0, 369.2 537.0, 454 537.0" fill="none" stroke="var(--c-res)" stroke-width="2.8" stroke-opacity="0.32" />
+<path d="M 252 597.0 L 446 597.0" stroke="var(--ok)" stroke-width="2" stroke-dasharray="4 3" opacity="0.75" />
+<polygon points="454,597.0 446,593.0 446,601.0" fill="var(--ok)" opacity="0.85" />
+</g>
+<g id="left">
+<rect x="24" y="56" width="228" height="352" rx="6" fill="var(--panel)" stroke="var(--err)" stroke-width="1.5" />
+<rect x="27" y="78.00" width="200" height="7.03" fill="var(--c-core)" fill-opacity="0.78" />
+<rect x="27" y="85.03" width="200" height="10.38" fill="var(--c-core)" fill-opacity="0.78" />
+<rect x="27" y="95.41" width="200" height="9.93" fill="var(--c-mod)" fill-opacity="0.78" />
+<rect x="27" y="105.34" width="200" height="6.95" fill="var(--c-core)" fill-opacity="0.78" />
+<rect x="27" y="112.29" width="200" height="13.87" fill="var(--c-tx)" fill-opacity="0.78" />
+<rect x="27" y="126.16" width="200" height="2.09" fill="var(--c-tr)" fill-opacity="0.78" />
+<rect x="27" y="128.25" width="200" height="1.50" fill="var(--c-core)" fill-opacity="0.78" />
+<rect x="27" y="129.42" width="200" height="10.99" fill="var(--c-core)" fill-opacity="0.78" />
+<rect x="27" y="140.42" width="200" height="15.01" fill="var(--c-core)" fill-opacity="0.78" />
+<rect x="27" y="155.43" width="200" height="9.46" fill="var(--c-acc)" fill-opacity="0.78" />
+<rect x="27" y="164.88" width="200" height="7.20" fill="var(--c-acc)" fill-opacity="0.78" />
+<rect x="27" y="172.08" width="200" height="8.98" fill="var(--c-acc)" fill-opacity="0.78" />
+<rect x="27" y="181.07" width="200" height="5.94" fill="var(--c-ds)" fill-opacity="0.78" />
+<rect x="27" y="187.01" width="200" height="14.68" fill="var(--c-tr)" fill-opacity="0.78" />
+<rect x="27" y="201.69" width="200" height="5.19" fill="var(--c-tr)" fill-opacity="0.78" />
+<rect x="27" y="206.88" width="200" height="7.70" fill="var(--c-tr)" fill-opacity="0.78" />
+<rect x="27" y="214.58" width="200" height="8.15" fill="var(--c-mod)" fill-opacity="0.78" />
+<rect x="27" y="222.72" width="200" height="4.24" fill="var(--c-tr)" fill-opacity="0.78" />
+<rect x="27" y="226.97" width="200" height="3.12" fill="var(--c-tr)" fill-opacity="0.78" />
+<rect x="27" y="230.09" width="200" height="1.50" fill="var(--c-obs)" fill-opacity="0.78" />
+<rect x="27" y="230.59" width="200" height="4.02" fill="var(--c-obs)" fill-opacity="0.78" />
+<rect x="27" y="234.61" width="200" height="3.63" fill="var(--c-tr)" fill-opacity="0.78" />
+<rect x="27" y="238.24" width="200" height="3.38" fill="var(--c-tr)" fill-opacity="0.78" />
+<rect x="27" y="241.61" width="200" height="14.73" fill="var(--c-mod)" fill-opacity="0.78" />
+<rect x="27" y="256.35" width="200" height="6.03" fill="var(--c-obs)" fill-opacity="0.78" />
+<rect x="27" y="262.37" width="200" height="2.71" fill="var(--c-mod)" fill-opacity="0.78" />
+<rect x="27" y="265.08" width="200" height="1.50" fill="var(--c-tx)" fill-opacity="0.78" />
+<rect x="27" y="265.75" width="200" height="5.36" fill="var(--c-app)" fill-opacity="0.78" />
+<rect x="27" y="271.11" width="200" height="4.30" fill="var(--c-tr)" fill-opacity="0.78" />
+<rect x="27" y="275.40" width="200" height="15.40" fill="var(--c-tr)" fill-opacity="0.78" />
+<rect x="27" y="290.80" width="200" height="5.86" fill="var(--c-acc)" fill-opacity="0.78" />
+<rect x="27" y="296.66" width="200" height="18.08" fill="var(--c-mod)" fill-opacity="0.78" />
+<rect x="27" y="314.74" width="200" height="7.64" fill="var(--c-tr)" fill-opacity="0.78" />
+<rect x="27" y="322.39" width="200" height="12.33" fill="var(--c-mod)" fill-opacity="0.78" />
+<rect x="27" y="334.72" width="200" height="5.30" fill="var(--c-app)" fill-opacity="0.78" />
+<rect x="27" y="340.02" width="200" height="7.90" fill="var(--c-app)" fill-opacity="0.78" />
+<rect x="27" y="347.92" width="200" height="15.85" fill="var(--c-app)" fill-opacity="0.78" />
+<rect x="27" y="363.77" width="200" height="6.95" fill="var(--c-app)" fill-opacity="0.78" />
+<rect x="27" y="370.71" width="200" height="1.93" fill="var(--c-app)" fill-opacity="0.78" />
+<rect x="27" y="372.64" width="200" height="18.72" fill="var(--c-app)" fill-opacity="0.78" />
+<rect x="27" y="391.36" width="200" height="2.57" fill="var(--c-app)" fill-opacity="0.78" />
+<rect x="27" y="393.93" width="200" height="2.68" fill="var(--c-app)" fill-opacity="0.78" />
+<rect x="27" y="396.61" width="200" height="3.04" fill="var(--c-app)" fill-opacity="0.78" />
+<rect x="27" y="399.65" width="200" height="4.35" fill="var(--c-app)" fill-opacity="0.78" />
+<text x="32" y="71" class="mono" font-size="10.5" font-weight="700" fill="var(--fg)">server.py</text>
+<text x="245" y="71" text-anchor="end" class="mono" font-size="9" font-weight="700" fill="var(--err)">73.1% · 11.7k L</text>
+<line x1="233" y1="153.0" x2="233" y2="391.0" stroke="var(--c-acc)" stroke-width="2.4" stroke-linecap="round" opacity="0.88" />
+<line x1="238" y1="126.9" x2="238" y2="397.5" stroke="var(--c-app)" stroke-width="2.4" stroke-linecap="round" opacity="0.88" />
+<line x1="243" y1="130.2" x2="243" y2="394.2" stroke="var(--c-tr)" stroke-width="2.4" stroke-linecap="round" opacity="0.88" />
+<line x1="248" y1="214.9" x2="248" y2="377.9" stroke="var(--err)" stroke-width="2.4" stroke-linecap="round" opacity="0.88" />
+<rect x="24" y="418" width="228" height="58" rx="6" fill="var(--panel)" stroke="var(--border)" stroke-width="1.2" />
+<text x="32" y="433" class="sans" font-size="10" font-weight="700" fill="var(--fg)">11 loose modules</text>
+<text x="245" y="433" text-anchor="end" class="mono" font-size="8.8" fill="var(--muted)">12.4% · 2.0k L</text>
+<rect x="30.0" y="441" width="74.5" height="26" rx="3" fill="var(--c-tx)" fill-opacity="0.82" />
+<rect x="106.0" y="441" width="44.4" height="26" rx="3" fill="var(--c-tr)" fill-opacity="0.82" />
+<rect x="152.0" y="441" width="23.1" height="26" rx="3" fill="var(--c-acc)" fill-opacity="0.82" />
+<rect x="176.6" y="441" width="17.1" height="26" rx="3" fill="var(--c-obs)" fill-opacity="0.82" />
+<rect x="195.2" y="441" width="23.2" height="26" rx="3" fill="var(--c-mod)" fill-opacity="0.82" />
+<rect x="220.0" y="441" width="12.7" height="26" rx="3" fill="var(--c-mod)" fill-opacity="0.82" />
+<rect x="234.1" y="441" width="9.0" height="26" rx="3" fill="var(--c-tr)" fill-opacity="0.82" />
+<rect x="244.6" y="441" width="2.5" height="26" rx="3" fill="var(--c-core)" fill-opacity="0.82" />
+<rect x="24" y="486" width="228" height="68" rx="6" fill="var(--panel)" stroke="var(--c-orch)" stroke-width="1.2" />
+<text x="32" y="501" class="mono" font-size="10" font-weight="700" fill="var(--fg)">orchestrator/ (20)</text>
+<text x="245" y="501" text-anchor="end" class="mono" font-size="8.8" fill="var(--muted)">14.5% · 2.3k L</text>
+<rect x="30" y="509" width="181.4" height="34" rx="3" fill="var(--c-orch)" fill-opacity="0.45" />
+<text x="36" y="530" class="sans" font-size="9" font-weight="600" fill="var(--fg)">17 active SQLite</text>
+<rect x="214.4" y="509" width="31.6" height="34" rx="3" fill="var(--c-res)" fill-opacity="0.55" />
+<text x="228.7" y="530" text-anchor="middle" class="sans" font-size="8.5" font-weight="700" fill="var(--fg)">3</text>
+<rect x="24" y="570" width="228" height="54" rx="6" fill="var(--panel)" stroke="var(--border)" stroke-dasharray="4 3" />
+<text x="32" y="588" class="mono" font-size="10" font-weight="700" fill="var(--fg)">tests/ (flat · ~60 files)</text>
+<text x="32" y="604" class="sans" font-size="8.8" fill="var(--warn)">AST hack: server_source.py</text>
+<text x="32" y="616" class="sans" font-size="8.4" fill="var(--muted)">no DAG check · import side-effects</text>
+</g>
+<g id="right">
+<rect x="454" y="56" width="262" height="49" rx="6" fill="var(--card)" stroke="var(--c-app)" stroke-width="1.3" />
+<rect x="454" y="56" width="5" height="49" rx="2" fill="var(--c-app)" />
+<text x="466" y="78.5" class="mono" font-size="10.2" font-weight="700" fill="var(--fg)">app/ + endpoints/</text>
+<text x="466" y="91.5" class="sans" font-size="8.6" fill="var(--muted)">factory · 64 URL files</text>
+<rect x="454" y="111" width="262" height="44" rx="6" fill="var(--card)" stroke="var(--c-acc)" stroke-width="1.7" stroke-dasharray="5 2" />
+<rect x="454" y="111" width="5" height="44" rx="2" fill="var(--c-acc)" />
+<text x="466" y="131.0" class="mono" font-size="10.2" font-weight="700" fill="var(--fg)">access/</text>
+<text x="466" y="144.0" class="sans" font-size="8.6" fill="var(--muted)">auth · admission · leaderboard</text>
+<rect x="656" y="116" width="54" height="14" rx="3" fill="var(--c-acc)" fill-opacity="0.18" stroke="var(--c-acc)" stroke-width="0.8" />
+<text x="683" y="125.5" text-anchor="middle" class="mono" font-size="7.4" font-weight="700" fill="var(--c-acc)">SERVER SEAM</text>
+<rect x="454" y="161" width="262" height="34" rx="6" fill="var(--card)" stroke="var(--c-ds)" stroke-width="1.3" />
+<rect x="454" y="161" width="5" height="34" rx="2" fill="var(--c-ds)" />
+<text x="466" y="176.0" class="mono" font-size="10.2" font-weight="700" fill="var(--fg)">dataset/</text>
+<text x="466" y="189.0" class="sans" font-size="8.6" fill="var(--muted)">discovery · lifecycle · scheduler</text>
+<rect x="454" y="201" width="262" height="45" rx="6" fill="var(--card)" stroke="var(--c-tx)" stroke-width="1.7" stroke-dasharray="5 2" />
+<rect x="454" y="201" width="5" height="45" rx="2" fill="var(--c-tx)" />
+<text x="466" y="221.5" class="mono" font-size="10.2" font-weight="700" fill="var(--fg)">transfer/</text>
+<text x="466" y="234.5" class="sans" font-size="8.6" fill="var(--muted)">codecs (0 locks) · uploads</text>
+<rect x="656" y="206" width="54" height="14" rx="3" fill="var(--c-tx)" fill-opacity="0.18" stroke="var(--c-tx)" stroke-width="0.8" />
+<text x="683" y="215.5" text-anchor="middle" class="mono" font-size="7.4" font-weight="700" fill="var(--c-tx)">SERVER SEAM</text>
+<rect x="454" y="252" width="262" height="56" rx="6" fill="var(--card)" stroke="var(--c-tr)" stroke-width="1.3" />
+<rect x="454" y="252" width="5" height="56" rx="2" fill="var(--c-tr)" />
+<text x="466" y="278.0" class="mono" font-size="10.2" font-weight="700" fill="var(--fg)">training/</text>
+<text x="466" y="291.0" class="sans" font-size="8.6" fill="var(--muted)">pools · tasks · validation · coord</text>
+<rect x="454" y="314" width="262" height="53" rx="6" fill="var(--card)" stroke="var(--c-mod)" stroke-width="1.3" />
+<rect x="454" y="314" width="5" height="53" rx="2" fill="var(--c-mod)" />
+<text x="466" y="338.5" class="mono" font-size="10.2" font-weight="700" fill="var(--fg)">model/</text>
+<text x="466" y="351.5" class="sans" font-size="8.6" fill="var(--muted)">spec · store · aggregation</text>
+<rect x="454" y="373" width="262" height="39" rx="6" fill="var(--card)" stroke="var(--c-obs)" stroke-width="1.3" />
+<rect x="454" y="373" width="5" height="39" rx="2" fill="var(--c-obs)" />
+<text x="466" y="390.5" class="mono" font-size="10.2" font-weight="700" fill="var(--fg)">observability/</text>
+<text x="466" y="403.5" class="sans" font-size="8.6" fill="var(--muted)">audit · telemetry (health, metrics)</text>
+<rect x="454" y="418" width="262" height="43" rx="6" fill="var(--card)" stroke="var(--c-core)" stroke-width="1.3" />
+<rect x="454" y="418" width="5" height="43" rx="2" fill="var(--c-core)" />
+<text x="466" y="437.5" class="mono" font-size="10.2" font-weight="700" fill="var(--fg)">core/</text>
+<text x="466" y="450.5" class="sans" font-size="8.6" fill="var(--muted)">8 flat foundations</text>
+<rect x="454" y="467" width="262" height="47" rx="6" fill="var(--card)" stroke="var(--c-orch)" stroke-width="1.3" />
+<rect x="454" y="467" width="5" height="47" rx="2" fill="var(--c-orch)" />
+<text x="466" y="488.5" class="mono" font-size="10.2" font-weight="700" fill="var(--fg)">orchestrator/</text>
+<text x="466" y="501.5" class="sans" font-size="8.6" fill="var(--muted)">17 active SQLite svcs</text>
+<rect x="454" y="520" width="262" height="34" rx="6" fill="var(--card)" stroke="var(--c-res)" stroke-width="1.3" />
+<rect x="454" y="520" width="5" height="34" rx="2" fill="var(--c-res)" />
+<text x="466" y="535.0" class="mono" font-size="10.2" font-weight="700" fill="var(--fg)">research/</text>
+<text x="466" y="548.0" class="sans" font-size="8.6" fill="var(--muted)">3 unwired (CD-017)</text>
+<rect x="454" y="570" width="262" height="54" rx="6" fill="var(--card)" stroke="var(--ok)" stroke-width="1.3" />
+<text x="464" y="588" class="mono" font-size="10" font-weight="700" fill="var(--fg)">tests/ (mirrored grid + E2E)</text>
+<text x="464" y="603" class="sans" font-size="8.6" fill="var(--ok)">test_server/&lt;area&gt;/ · test_e2e/ · support/</text>
+<text x="464" y="616" class="sans" font-size="8.4" fill="var(--muted)">test_package.py: DAG · 0 side-effects · 1:1 URLs</text>
+</g>
+<line x1="24" y1="620" x2="716" y2="620" stroke="var(--border)" />
+<text x="24" y="637" class="mono" font-size="8.6" fill="var(--muted)">Solid ribbons: server.py splits · Dashed ribbons: git mv relocations · Right bars inside server.py: users / shard / pool / weights locks</text>
+</svg>

@@ -1,5 +1,17 @@
 # Orchestrator modules and durable state (P1.1)
 
+> **Status (server 3.4).** These are the implementation notes of the durable orchestrator core
+> (phases P1 and P6). Some statements are out of date:
+>
+> - The package has 20 modules and the database 17 tables; see [Modules](../reference/modules.md)
+>   and [State and files](../reference/state-and-files.md).
+> - There is no `ngd1` decode branch.
+> - A ticket is rejected as `base_weights_changed` only when it is more than 64 steps stale.
+> - "Verified" leaderboard totals include submissions the cross-check rejected.
+> - The test counts are old.
+>
+> For how the pieces fit today see [Durability and the audit trail](durability-and-audit.md).
+
 The HTTP layer in `server.py` is now a transport adapter over a small,
 HTTP-free package:
 
