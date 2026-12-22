@@ -8,6 +8,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 from crowdgpt_server.model.norm import WeightNorm
 from crowdgpt_server.model.state import ModelState
@@ -88,9 +89,7 @@ class ResetClearsMomentumTest(unittest.TestCase):
     def test_reset_drops_outer_momentum(self):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
-        buffer = Path(scratch.name) / "outer_momentum.f32"
-        buffer.write_bytes(b"prior gradient")
-        outer = {"grad": object(), "momentum": None, "rounds": 3}
+        momentum = mock.Mock()
         round_tokens_file = Path(scratch.name) / "round_tokens.json"
         round_tokens_file.write_text("{}")
         round_tokens, round_weight = {"est": 1.0, "seen": 7}, {"applied": 0.6}
@@ -100,7 +99,7 @@ class ResetClearsMomentumTest(unittest.TestCase):
             "build_init_weights": lambda: "init",
             "torch": SimpleNamespace(manual_seed=lambda seed: None, randn=lambda n: _Scalable()),
             "ENG_PARAMS": 4, "loss_ratchet_state": {}, "_save_loss_state": lambda: None,
-            "WEIGHT_NORM": WeightNorm(), "_OUTER": outer, "OUTER_MOMENTUM_FILE": buffer,
+            "WEIGHT_NORM": WeightNorm(), "MOMENTUM": momentum,
             "os": __import__("os"), "log": __import__("logging").getLogger(__name__),
             "TARGET_TOKENS_PER_ROUND": 4_000_000, "_ROUND_TOKENS": round_tokens,
             "_ROUND_WEIGHT": round_weight, "_ROUND_TOKENS_FILE": round_tokens_file,
@@ -108,17 +107,11 @@ class ResetClearsMomentumTest(unittest.TestCase):
         ns["_reset_weights_to_init"]()
         self.assertEqual((model.step, model.weights), (0, "init"))
         self.assertEqual((stats.totals["totalTokens"], stats.lora["total_submissions"]), (0, 0))
-        self.assertIsNone(outer["grad"])
-        self.assertEqual(outer["rounds"], 0)
-        self.assertFalse(buffer.exists())
+        momentum.reset.assert_called_once_with()
         # the round's token estimate and spent weight start over with the weights
         self.assertEqual(round_tokens, {"est": 4_000_000.0, "seen": 0})
         self.assertEqual(round_weight["applied"], 0.0)
         self.assertFalse(round_tokens_file.exists())
-
-    def test_reload_drops_outer_momentum(self):
-        source = ast.unparse(_function("reload_checkpoint"))
-        self.assertIn("_OUTER.update(grad=None, rounds=0)", source)
 
 
 class _Scalable:

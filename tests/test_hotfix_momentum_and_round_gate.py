@@ -1,4 +1,4 @@
-"""Regression tests for outer-momentum velocity decay, round-end active-pool passthrough,
+"""Regression tests for round-end active-pool passthrough,
 and rollback when activation is declined activation near a round boundary."""
 
 import ast
@@ -23,12 +23,6 @@ def _load(names, ns):
             body.append(node)
     exec(compile(ast.Module(body=body, type_ignores=[]), str(SERVER), "exec"), ns)
     return ns
-
-
-class OuterMomentumContractTests(unittest.TestCase):
-    def test_outer_momentum_decays_velocity_and_guards_missing_decay_key(self):
-        self.assertIn('grad_buf.mul_(oscale["decay"])', SOURCE)
-        self.assertIn('if "decay" in oscale:', SOURCE)
 
 
 class RoundEndGateTests(unittest.TestCase):

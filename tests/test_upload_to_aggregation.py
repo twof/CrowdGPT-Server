@@ -26,7 +26,7 @@ from unittest import mock
 import numpy as np
 import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "CrowdGPT"))
-from crowdgpt_server import server  # noqa: E402
+from crowdgpt_server import krum_stream, server  # noqa: E402
 from crowdgpt_server.model.state import ModelState  # noqa: E402
 from crowdgpt_server.uploads import finalize, owners  # noqa: E402
 
@@ -88,7 +88,7 @@ class UploadToAggregationTest(unittest.TestCase):
             "MODEL_SIZE", "ENG_NUM_BUCKETS", "MODEL",
             "get_current_user", "CHECKPOINTS", "round_state", "db", "pools", "task_tickets",
             "client_hardware", "ready_pools", "ORCH", "CLIENT_CODEC", "CLIENT_SPARSE_FRAC",
-            "DENSE_DELTA_POLICY", "CROWDGPT_AGG_MODE", "CROWDGPT_OUTER_MOMENTUM",
+            "DENSE_DELTA_POLICY", "CROWDGPT_AGG_MODE", "MOMENTUM",
             "_ROUND_TOKENS", "_ROUND_WEIGHT", "ROUND_WEIGHT_BUDGET", "ONLINE_STEP_TOKENS",
             "DELTA_TEMP_DIR", "active_clients")}
         self._cfg = dict(server.MODEL_CONFIG)
@@ -102,7 +102,7 @@ class UploadToAggregationTest(unittest.TestCase):
         server.CLIENT_CODEC = "off"
         server.DENSE_DELTA_POLICY = "deprecated"
         server.CROWDGPT_AGG_MODE = "online"
-        server.CROWDGPT_OUTER_MOMENTUM = 0.0
+        server.MOMENTUM = mock.Mock(wte_end=0, beta=lambda: 0.0)
         # The adaptive round-EMA denominator below; the fixed 50M-token step unit is covered by
         # test_online_diloco_momentum.
         server.ONLINE_STEP_TOKENS = 0
@@ -185,7 +185,7 @@ class UploadToAggregationTest(unittest.TestCase):
         self.assertEqual(md["tokensProcessed"], 1_000_000)
         # the server re-frames the engram tail with a count, so the reader can find it again
         df = server.open_delta(path, MODEL_SIZE)
-        idx, vals = server.read_engram_tail(df, ENG_DIM)
+        idx, vals = krum_stream.read_engram_tail(df, ENG_DIM)
         self.assertEqual(idx.tolist(), [1])
         self.assertTrue(torch.allclose(vals.float(), torch.tensor([[3.0, 4.0]]), atol=1e-2))
         os.remove(path)
@@ -619,7 +619,7 @@ class UploadToAggregationTest(unittest.TestCase):
         self.assertEqual([round(float(v), 3) for v in stored_val], [-0.5, 0.25])
         # and it scatters to exactly what a dense delta would have carried
         w = torch.zeros(MODEL_SIZE)
-        server.stream_add_base_delta(w, df, 1.0)
+        krum_stream.stream_add_base_delta(w, df, 1.0)
         expected = [0.0] * MODEL_SIZE
         expected[1], expected[5] = -0.5, 0.25
         self.assertEqual([round(float(x), 3) for x in w.tolist()], expected)
@@ -675,7 +675,7 @@ class UploadToAggregationTest(unittest.TestCase):
         server.process_compressed_payload(path, "127.0.0.1", CLIENT_KEY, _Req(), None)
         dpath = server.pools["p1"]["deltas"][CLIENT_KEY]
         df = server.open_delta(dpath, MODEL_SIZE)
-        eidx, evals = server.read_engram_tail(df, ENG_DIM)
+        eidx, evals = krum_stream.read_engram_tail(df, ENG_DIM)
         self.assertEqual(eidx.tolist(), [3])
         self.assertTrue(torch.allclose(evals.float(), torch.tensor([[0.5, -0.5]]), atol=1e-2))
         os.remove(dpath)

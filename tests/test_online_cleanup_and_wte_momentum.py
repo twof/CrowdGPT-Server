@@ -1,8 +1,7 @@
 """Regression tests for:
 1. Online/round aggregation in-flight delta protection against `_cleanup_tick` / `_sweep_orphans`
    (prevents 60s cleanup from unlinking >30-min-old Peer-1 deltas while queued for the aggregation).
-2. Decoupled `wte` outer momentum (`CROWDGPT_WTE_OUTER_MOMENTUM=0.0`, trunk `CROWDGPT_OUTER_MOMENTUM=0.7`)
-   and updated `CROWDGPT_SPARSE_FRAC` default (`0.0625`).
+2. The `CROWDGPT_SPARSE_FRAC` default (`0.0625`); outer momentum is in test_outer_momentum.py.
 """
 
 import ast
@@ -33,11 +32,8 @@ SOURCE = SERVER_PY.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE, filename=str(SERVER_PY))
 
 
-from crowdgpt_server import outer_step  # noqa: E402
-
 try:
     import torch
-    from crowdgpt_server import krum_stream
     HAS_TORCH = True
 except ImportError:
     HAS_TORCH = False
@@ -55,39 +51,6 @@ def _load_server_funcs(names, ns):
         raise AssertionError(f"Missing functions in server.py: {sorted(missing)}")
     exec(compile(ast.Module(body=body, type_ignores=[]), str(SERVER_PY), "exec"), ns)
     return ns
-
-
-def _write_sparse_delta_file(path: Path, model_size: int, idx: list, vals: list) -> Path:
-    meta = json.dumps({
-        "delta_norm": float(math.sqrt(sum(v * v for v in vals))),
-        "tokensProcessed": 1000,
-        "baseCodec": "sparse",
-        "baseBytes": 12 + len(idx) * 6,
-        "baseCount": len(idx),
-    }).encode("utf-8")
-    idx_bytes = np.asarray(idx, dtype=np.uint32).tobytes()
-    val_bytes = torch.tensor(vals, dtype=torch.bfloat16).view(torch.int16).numpy().astype(np.uint16).tobytes()
-    block = b"SPK1" + struct.pack("<II", len(idx), model_size) + idx_bytes + val_bytes
-    with open(path, "wb") as f:
-        f.write(struct.pack("<I", len(meta)))
-        f.write(meta)
-        f.write(block)
-        f.write(struct.pack("<I", 0))
-    return path
-
-
-def _write_dense_delta_file(path: Path, vals: list) -> Path:
-    meta = json.dumps({
-        "delta_norm": float(math.sqrt(sum(v * v for v in vals))),
-        "tokensProcessed": 1000,
-    }).encode("utf-8")
-    val_bytes = torch.tensor(vals, dtype=torch.bfloat16).view(torch.int16).numpy().astype(np.uint16).tobytes()
-    with open(path, "wb") as f:
-        f.write(struct.pack("<I", len(meta)))
-        f.write(meta)
-        f.write(val_bytes)
-        f.write(struct.pack("<I", 0))
-    return path
 
 
 class InflightDeltaCleanupProtectionTests(unittest.TestCase):
@@ -235,127 +198,6 @@ class InflightDeltaCleanupProtectionTests(unittest.TestCase):
 
 
 @unittest.skipUnless(HAS_TORCH, "needs torch")
-class DecoupledWteMomentumTests(unittest.TestCase):
-    def _make_mom_ns(self, model_size=16, vocab=4, dim=2, mom_default=0.5, wte_default=0.0):
-        return _load_server_funcs(
-            ("outer_momentum", "wte_outer_momentum", "_wte_param_slice_end",
-             "_outer_momentum_config_sig", "_scatter_base_delta_decoupled"),
-            {
-                "os": os, "np": np, "torch": torch,
-                "MODEL_SIZE": model_size,
-                "MODEL_CONFIG": {"vocabSize": vocab, "dim": dim},
-                "CROWDGPT_OUTER_MOMENTUM": mom_default,
-                "CROWDGPT_WTE_OUTER_MOMENTUM": wte_default,
-                "CROSS_CHECK": {"TARGET_LR": 1e-4},
-                "LEGACY_CLIENT_LR": 1e-4,
-                "ONLINE_STEP_TOKENS": 50_000_000,
-                "_resolve_outer_momentum": outer_step.resolve_momentum,
-                "_parse_sparse_block": krum_stream._parse_sparse,
-            },
-        )
-
-    def test_defaults_and_env_overrides(self):
-        self.assertIn("CROWDGPT_OUTER_MOMENTUM = 0.5", SOURCE)
-        self.assertIn("CROWDGPT_WTE_OUTER_MOMENTUM = 0.0", SOURCE)
-        self.assertIn('os.getenv("CROWDGPT_SPARSE_FRAC", "0.0625")', SOURCE)
-
-        ns = self._make_mom_ns()
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("CROWDGPT_OUTER_MOMENTUM", None)
-            os.environ.pop("CROWDGPT_WTE_OUTER_MOMENTUM", None)
-            self.assertAlmostEqual(ns["outer_momentum"](), 0.5)
-            self.assertAlmostEqual(ns["wte_outer_momentum"](), 0.0)
-        with mock.patch.dict(os.environ, {"CROWDGPT_WTE_OUTER_MOMENTUM": "0.3"}):
-            self.assertAlmostEqual(ns["wte_outer_momentum"](), 0.3)
-        with mock.patch.dict(os.environ, {"CROWDGPT_OUTER_MOMENTUM": "0.75", "CROWDGPT_WTE_OUTER_MOMENTUM": "inherit"}):
-            self.assertAlmostEqual(ns["wte_outer_momentum"](), 0.75)
-
-    def test_wte_param_slice_end_skips_synthetic_small_models(self):
-        # Like test_aggregation_v2 (MODEL_SIZE=8 with real MODEL_CONFIG 151669*1536)
-        ns_small = self._make_mom_ns(model_size=8, vocab=151669, dim=1536)
-        self.assertEqual(ns_small["_wte_param_slice_end"](), 0)
-        # Real layout where wte is a proper prefix
-        ns_real = self._make_mom_ns(model_size=16, vocab=4, dim=2)
-        self.assertEqual(ns_real["_wte_param_slice_end"](), 8)
-
-    def test_decoupled_sparse_and_dense_match_analytical_reference(self):
-        model_size, wte_end = 16, 8
-        ns = self._make_mom_ns(model_size=model_size, vocab=4, dim=2)
-        lr, dt, mom = 0.7, 0.25, 0.7
-
-        for wte_mom in (0.0, 0.3):
-            for mode in ("sparse_sorted", "sparse_unsorted", "dense"):
-                w = torch.zeros(model_size, dtype=torch.float32)
-                g = torch.zeros(model_size, dtype=torch.float32)
-                # Put stale velocity in wte when wte_mom == 0.0 to ensure it gets wiped
-                if wte_mom == 0.0:
-                    g[:wte_end].fill_(99.0)
-                w_ref = torch.zeros(model_size, dtype=torch.float32)
-                g_ref = torch.zeros(model_size, dtype=torch.float32)
-
-                with tempfile.TemporaryDirectory() as tmp:
-                    for step in range(3):
-                        vals_list = [0.05 * (step + 1) * ((i % 5) - 2) for i in range(model_size)]
-                        # Quantize reference to bf16 to match wire precision
-                        d_vec = torch.tensor(vals_list, dtype=torch.bfloat16).float()
-                        p = Path(tmp) / f"d_{step}.bin"
-                        if mode == "sparse_sorted":
-                            _write_sparse_delta_file(p, model_size, list(range(model_size)), vals_list)
-                        elif mode == "sparse_unsorted":
-                            order = list(reversed(range(model_size)))
-                            _write_sparse_delta_file(p, model_size, order, [vals_list[i] for i in order])
-                        else:
-                            _write_dense_delta_file(p, vals_list)
-                        df = krum_stream.open_delta(str(p), model_size)
-
-                        oscale = outer_step.streaming_scales(lr=lr, momentum=mom, step_fraction=dt)
-                        wte_oscale = outer_step.streaming_scales(lr=lr, momentum=wte_mom, step_fraction=dt)
-
-                        # Pre-scatter carry + decay (exact server.py decoupled branch)
-                        w[wte_end:].add_(g[wte_end:], alpha=oscale["carry"])
-                        g[wte_end:].mul_(oscale["decay"])
-                        if wte_mom > 0.0:
-                            w[:wte_end].add_(g[:wte_end], alpha=wte_oscale["carry"])
-                            g[:wte_end].mul_(wte_oscale["decay"])
-                        else:
-                            g[:wte_end].zero_()
-
-                        ns["_scatter_base_delta_decoupled"](w, g, df, dt, oscale, wte_oscale, wte_end, wte_mom)
-
-                        # Analytical reference per slice
-                        w_ref[wte_end:] += oscale["carry"] * g_ref[wte_end:]
-                        g_ref[wte_end:] *= oscale["decay"]
-                        w_ref[wte_end:] += oscale["weight"] * dt * d_vec[wte_end:]
-                        g_ref[wte_end:] += oscale["buffer"] * dt * d_vec[wte_end:]
-
-                        if wte_mom > 0.0:
-                            w_ref[:wte_end] += wte_oscale["carry"] * g_ref[:wte_end]
-                            g_ref[:wte_end] *= wte_oscale["decay"]
-                            w_ref[:wte_end] += wte_oscale["weight"] * dt * d_vec[:wte_end]
-                            g_ref[:wte_end] += wte_oscale["buffer"] * dt * d_vec[:wte_end]
-                        else:
-                            w_ref[:wte_end] += lr * dt * d_vec[:wte_end]
-                            g_ref[:wte_end].zero_()
-
-                self.assertTrue(torch.allclose(w, w_ref, atol=1e-5), f"weights mismatch ({mode}, wte_mom={wte_mom})")
-                self.assertTrue(torch.allclose(g, g_ref, atol=1e-5), f"grad_buf mismatch ({mode}, wte_mom={wte_mom})")
-                if wte_mom == 0.0:
-                    self.assertEqual(float(g[:wte_end].abs().max()), 0.0)
-
-    def test_outer_momentum_config_sig_includes_wte_only_when_decoupled(self):
-        ns = self._make_mom_ns(model_size=16, vocab=4, dim=2, mom_default=0.7, wte_default=0.0)
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("CROWDGPT_OUTER_MOMENTUM", None)
-            os.environ.pop("CROWDGPT_WTE_OUTER_MOMENTUM", None)
-            sig = ns["_outer_momentum_config_sig"]()
-            self.assertEqual(sig["momentum"], 0.7)
-            self.assertEqual(sig["wte_momentum"], 0.0)
-        with mock.patch.dict(os.environ, {"CROWDGPT_WTE_OUTER_MOMENTUM": "inherit"}):
-            sig_same = ns["_outer_momentum_config_sig"]()
-            self.assertNotIn("wte_momentum", sig_same)
-
-
-@unittest.skipUnless(HAS_TORCH, "needs torch")
 class DiskBackedWeightEmaTests(unittest.TestCase):
     def _make_ema_ns(self, tmpdir: Path, model_size=24, eng_size=12, decay=0.95, min_dt=0.5, agg_mode="online"):
         log = logging.getLogger("test_weight_ema")
@@ -447,34 +289,6 @@ class DiskBackedWeightEmaTests(unittest.TestCase):
                 self.assertIsNone(ns["_update_weight_ema"](0.5, 101))
                 self.assertFalse((Path(tmp) / "ema_weights.f32").exists())
 
-    def test_evict_memmap_flushes_madvises_and_drops_page_cache(self):
-        calls = []
-        class _FakeMmap:
-            def madvise(self, opt):
-                calls.append(("madvise", opt))
-        class _FakeMemmap:
-            def __init__(self):
-                self._mmap = _FakeMmap()
-            def flush(self):
-                calls.append(("flush",))
-
-        ns = _load_server_funcs(("_evict_memmap",), {
-            "_drop_page_cache": lambda p, sync=False: calls.append(("drop", str(p), sync)),
-        })
-        ns["_evict_memmap"](_FakeMemmap(), Path("/tmp/outer_momentum.f32"))
-        self.assertEqual(calls[0], ("flush",))
-        self.assertEqual(calls[-1], ("drop", str(Path("/tmp/outer_momentum.f32")), True))
-
-        calls.clear()
-        class _FakeTensor:
-            def __init__(self, mm):
-                self._outer_mm = mm
-        ns["_evict_memmap"](_FakeTensor(_FakeMemmap()), Path("/tmp/outer_momentum.f32"))
-        self.assertEqual(calls[0], ("flush",))
-        self.assertEqual(calls[-1], ("drop", str(Path("/tmp/outer_momentum.f32")), True))
-        self.assertIn('elif not _OUTER.get("wte_zeroed"):', SOURCE)
-        self.assertIn('_evict_memmap(grad_buf, OUTER_MOMENTUM_FILE)', SOURCE)
-
     def test_ema_cadence_batches_small_online_steps_and_aggregation_does_not_hold_shard_lock(self):
         with tempfile.TemporaryDirectory() as tmp:
             tpath = Path(tmp)
@@ -519,8 +333,7 @@ class DiskBackedWeightEmaTests(unittest.TestCase):
                 body_src = ast.unparse(node)
                 if "shard_lock" in lock_names:
                     for forbidden in (
-                        "_update_weight_ema", "CHECKPOINTS.save_state", "stream_add_base_delta",
-                        "_scatter_base_delta_decoupled", "apply_engram_tails",
+                        "_update_weight_ema", "CHECKPOINTS.save_state", "apply_base_deltas", "apply_engram_tails",
                         "grad_buf",
                     ):
                         self.assertNotIn(forbidden, body_src)
@@ -715,6 +528,13 @@ class OnlineThroughputAndStalenessTests(unittest.TestCase):
         self.assertIn('if CROWDGPT_AGG_MODE != "online" or _avail_mem_gb() < _evict_below:', SOURCE)
         self.assertIn('@app.post("/api/admin/promote_ema", dependencies=[Depends(require_admin)])', SOURCE)
         self.assertIn("elif _should_periodic_hf_upload(time.time()):", SOURCE)
+
+
+class DefaultsTest(unittest.TestCase):
+    def test_defaults(self):
+        self.assertIn("CROWDGPT_OUTER_MOMENTUM = 0.5", SOURCE)
+        self.assertIn("CROWDGPT_WTE_OUTER_MOMENTUM = 0.0", SOURCE)
+        self.assertIn('os.getenv("CROWDGPT_SPARSE_FRAC", "0.0625")', SOURCE)
 
 
 if __name__ == "__main__":
