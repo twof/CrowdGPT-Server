@@ -158,7 +158,10 @@ from crowdgpt_server.bans import byzantine_flag_counts
 from crowdgpt_server.client_version import ClientVersionGate
 from crowdgpt_server.config.crosschecks import cross_check_settings, pool_bf16, two_delta_limits
 from crowdgpt_server.config.env import env_float, env_int
+from crowdgpt_server.config.limits import (MAX_CHUNK_BYTES, MAX_CHUNKS, MAX_DECOMPRESSED_BYTES, MAX_DIRECT_BODY_BYTES, MAX_SUBMIT_HEADER_BYTES,
+                                            MAX_TOTAL_UPLOAD_BYTES, client_limits, upload_ttl_s)
 from crowdgpt_server.config.matchmaking import matchmaking_settings, power_settings, round_end
+from crowdgpt_server.config.training import round_settings, training_settings
 from crowdgpt_server.admin import accounts as account_admin_router, geo as geo_admin_router, moderation as moderation_router, pools as pool_admin_router, rounds as round_admin_router
 from crowdgpt_server.admin import disk as disk_admin_router, model as model_admin_router
 from crowdgpt_server.admin.purge import WorkPurge
@@ -243,7 +246,7 @@ from crowdgpt_server.uploads.sessions import UploadSessions
 from crowdgpt_server.proposals import router as proposals_router
 from crowdgpt_server.evaluation import router as evaluation_router
 from crowdgpt_server.evaluation.heldout import RoundEvaluator
-from crowdgpt_server.evaluation.ratchet import MODES as LOSS_CHECK_MODES, LossRatchet
+from crowdgpt_server.evaluation.ratchet import LossRatchet
 from crowdgpt_server.publishing.downloads import WeightDownloads
 from crowdgpt_server.publishing.repository import HubRepository
 from crowdgpt_server.publishing.uploader import WeightUploader
@@ -287,14 +290,6 @@ CROWDGPT_SMTP_USERNAME = CROWDGPT_SMTP_USERNAME or os.getenv("CROWDGPT_SMTP_USER
 CROWDGPT_SMTP_PASSWORD = CROWDGPT_SMTP_PASSWORD or os.getenv("CROWDGPT_SMTP_PASSWORD", "")
 
 ORCH, OBJECT_STORE, NODE_ID = open_orchestrator(PATHS, endpoint=CROWDGPT_PUBLIC_URL or "http://localhost:5006")
-
-MAX_CHUNK_BYTES = 80 * 1024 * 1024
-MAX_DIRECT_BODY_BYTES = 90 * 1024 * 1024
-MAX_SUBMIT_HEADER_BYTES = 4 * 1024 * 1024   # a submit header is metadata JSON, never delta bytes
-MAX_TOTAL_UPLOAD_BYTES = 3 * 1024 * 1024 * 1024
-MAX_DECOMPRESSED_BYTES = 4 * 1024 * 1024 * 1024
-MAX_CHUNKS = 512
-UPLOAD_TTL_SECONDS = int(os.getenv("CROWDGPT_UPLOAD_TTL_S", "1800"))   # inactivity TTL
 
 import socket
 hostname = socket.gethostname()
@@ -517,26 +512,8 @@ round_state = {"current_round": 1, "round_start_time": time.time(), "round_durat
 
 POOL_STORE = PoolStore(ORCH.scheduling if ORCH is not None else None, round_state)
 
-FL_CONFIG = {
-    "CONSENSUS_REQUIRED": 1, "CHECKPOINT_INTERVAL": 1,
-    "MAX_CHECKPOINTS": int(os.getenv("CROWDGPT_MAX_CHECKPOINTS", "1")),
-    "DELTA_NORM_BASE": 500.0, "DELTA_NORM_ABSOLUTE_MAX": 5000.0,
-    # DiLoCo's standard outer LR with true Nesterov momentum (beta=0.9) is 0.7 (arXiv 2311.08105).
-    # Overridable via CROWDGPT_SERVER_LR.
-    "SERVER_LR": 0.7, "WEIGHT_DECAY": 0.00,
-    "MAX_WEIGHT_NORM": 10000000000.0,
-    # A3: per-delta clip is a tripwire, not a routine nonlinearity (~10x the norm a normal
-    # round produces).  When it fires it is logged; tune it from the sweep's measured ‖Δ‖.
-    "MAX_DELTA_APPLY_NORM": 12000.0,
-    "LR_DECAY_STEPS": 50_000, "MIN_LR_MULT": 0.05,
-    "IP_TIMEOUT_S": 900, "SHARD_TIMEOUT_S": 1800, "CLEANUP_INTERVAL_S": 60,
-    "SHUFFLE_CHUNKS": True,
-}
-ROUND_CONFIG = {
-    "MAX_ROUND_HOURS": 3.0, "TARGET_SUBMISSION_HOURS": 1.0,
-    "MIN_CLIENTS_TO_AGGREGATE": 1, "CLIENT_TIMEOUT_HOURS": 2.5,
-    "AGGREGATION_COOLDOWN_SEC": 120, "ULTIMATUM_THRESHOLD": 0.90, "ULTIMATUM_TIMEOUT_MIN": 30,
-}
+FL_CONFIG = training_settings()
+ROUND_CONFIG = round_settings()
 
 # ============ HARDENING ============
 ONLINE_AGG_MAX_BATCH = max(1, env_int("CROWDGPT_ONLINE_AGG_MAX_BATCH", 8))
@@ -545,52 +522,7 @@ OUTER_MEMMAP_EVICT_BELOW_GB = env_float("CROWDGPT_OUTER_EVICT_BELOW_GB", 3.5)
 # At 32, a fresh pool (lag 0..4) keeps 89-100% weight while a severely stale pool (lag 64..107)
 # is damped to 23-33% so stale gradients cannot compound into runaway overshoot. Set 0 to disable.
 STALE_DAMP_HALF_STEPS = env_float("CROWDGPT_STALE_DAMP_HALF_STEPS", 32.0)
-# FL_CONFIG is built without the environment; apply the env overrides here.
-FL_CONFIG["MAX_DELTA_APPLY_NORM"] = env_float("CROWDGPT_MAX_DELTA_APPLY_NORM",
-                                               FL_CONFIG["MAX_DELTA_APPLY_NORM"])
-FL_CONFIG["SERVER_LR"] = env_float("CROWDGPT_SERVER_LR", FL_CONFIG["SERVER_LR"])
-HARDEN = {
-    "MIN_TRAIN_TIME_S": env_int("CROWDGPT_MIN_TRAIN_TIME_S", 900),
-    "MIN_SUBMIT_INTERVAL_S": env_int("CROWDGPT_MIN_SUBMIT_INTERVAL_S", 0),
-    "MAX_SUBMISSIONS_PER_CLIENT_ROUND": env_int("CROWDGPT_MAX_SUBMISSIONS_PER_CLIENT_ROUND", 0),
-    "MAX_SUBMISSIONS_PER_SUBNET_ROUND": env_int("CROWDGPT_MAX_SUBMISSIONS_PER_SUBNET_ROUND", 500),
-    "MAX_LOCAL_STEPS": env_int("CROWDGPT_MAX_LOCAL_STEPS", 200_000),
-    "MAX_TOKENS_PER_STEP": env_int("CROWDGPT_MAX_TOKENS_PER_STEP", int(128 * DATASET_CONFIG["tokensPerSample"] * 1.25)),
-    "MAX_TOKENS_PER_SEC": env_float("CROWDGPT_MAX_TOKENS_PER_SEC", 1_000_000.0),
-    "REQUIRE_TASK_TICKET": os.getenv("CROWDGPT_REQUIRE_TASK_TICKET", "0") == "1",
-    "ENGRAM_ROW_NORM_MAX": env_float("CROWDGPT_ENGRAM_ROW_NORM_MAX", 8.0),
-    "ENGRAM_FULL_TRUST_WEIGHT": env_float("CROWDGPT_ENGRAM_FULL_TRUST_WEIGHT", 0.2),
-    "KRUM_F": env_int("CROWDGPT_KRUM_F", 1),
-    # 1.5 GiB holds 2-3 sparse deltas at sparseFrac=0.0625 (~941 MB for a duo). A bigger cohort
-    # is compared band by band, which is slower and never skipped.
-    "KRUM_RAM_BYTES": env_int("CROWDGPT_KRUM_RAM_BYTES", 1536 * 1024 * 1024),
-    "TOKEN_CAP_FACTOR": env_float("CROWDGPT_TOKEN_CAP_FACTOR", 3.0),
-    "DUP_REL_DIST": env_float("CROWDGPT_DUP_REL_DIST", 0.02),
-    "MIN_FREE_DISK_TASK_BYTES": env_int("CROWDGPT_MIN_FREE_DISK_TASK_BYTES", 10 * 1024**3),
-    "MIN_FREE_DISK_UPLOAD_BYTES": env_int("CROWDGPT_MIN_FREE_DISK_UPLOAD_BYTES", 4 * 1024**3),
-    "MAX_OPEN_UPLOADS": env_int("CROWDGPT_MAX_OPEN_UPLOADS", 0),   # 0 = no cap, everyone can upload
-    # Direct (/fl/submit) uploads one sender may have in flight; its body is stored before the ticket
-    # can be read. The client answers 429 by switching to the chunked path. 0 = no cap.
-    "DIRECT_UPLOADS_PER_SENDER": env_int("CROWDGPT_DIRECT_UPLOADS_PER_SENDER", 2),
-    "MAX_CONCURRENT_UPLOADS": env_int("CROWDGPT_MAX_CONCURRENT_UPLOADS", 6),
-    "UPLOAD_SLOT_WAIT_S": env_int("CROWDGPT_UPLOAD_SLOT_WAIT_S", 60),
-    # The async finalize runs on a background thread with no proxy in front of it, so it
-    # waits for a slot instead of failing fast: the client polls /fl/submit/status until
-    # its 900 s deadline (SUBMIT_TRANSIENT_BUDGET_S, client.py `_await_async_finalize`)
-    # and treats a stored 503 as a lost round. That budget must also cover assembly
-    # (which precedes the wait) and processing after the slot is acquired, so the wait
-    # defaults to 480 s, leaving ~420 s of headroom.
-    "UPLOAD_SLOT_WAIT_ASYNC_S": env_int("CROWDGPT_UPLOAD_SLOT_WAIT_ASYNC_S", 480),
-    "MAX_PENDING_DELTAS": env_int("CROWDGPT_MAX_PENDING_DELTAS", 0),
-    "LOSS_CHECK_MODE": os.getenv("CROWDGPT_LOSS_CHECK_MODE", "off").strip().lower(),
-    "LOSS_CHECK_URL": os.getenv("CROWDGPT_LOSS_CHECK_URL", "").strip(),
-    "LOSS_CHECK_TOKEN": os.getenv("CROWDGPT_LOSS_CHECK_TOKEN", "").strip(),
-    "LOSS_TOLERANCE": env_float("CROWDGPT_LOSS_TOLERANCE", 0.0),
-    "LOSS_FAIL_OPEN": os.getenv("CROWDGPT_LOSS_FAIL_OPEN", "1") == "1",
-    "LOSS_TIMEOUT_S": env_int("CROWDGPT_LOSS_TIMEOUT_S", 1800),
-    "PUBLIC_URL": (CROWDGPT_PUBLIC_URL or "https://server.crowdgpt.net").rstrip("/"),
-}
-if HARDEN["LOSS_CHECK_MODE"] not in LOSS_CHECK_MODES: HARDEN["LOSS_CHECK_MODE"] = "off"
+HARDEN = client_limits(tokens_per_sample=DATASET_CONFIG["tokensPerSample"], public_url=CROWDGPT_PUBLIC_URL)
 # Deliberately NOT re-reading CROWDGPT_ADMIN_SECRET here: ADMIN_SECRET is resolved once,
 # next to its literal, and a literal that is filled in is never replaced by the environment.
 
@@ -820,7 +752,7 @@ ROUND_LOG = RoundLog(ORCH, node_id=NODE_ID, publog=PUB, model=MODEL, ratchet=RAT
                      tasks=db["tasks"], repo_id=HF_REPO_ID, data_dir=DATA_DIR)
 
 # ============ CHUNKED UPLOAD STATE ============
-UPLOADS = UploadSessions(UPLOAD_DIR, ttl_s=UPLOAD_TTL_SECONDS, limits=HARDEN, free_bytes=lambda: _free_disk_bytes())
+UPLOADS = UploadSessions(UPLOAD_DIR, ttl_s=upload_ttl_s(), limits=HARDEN, free_bytes=lambda: _free_disk_bytes())
 MEMORY.watch(uploads=UPLOADS, snapshots=SNAPSHOTS, streams=STREAMS)
 
 DISK_USAGE = DiskUsage(BASE_DIR, checkpoints=CHECKPOINT_DIR, deltas=DELTA_TEMP_DIR, upload_dir=UPLOAD_DIR, work=WORK_TMP, uploads=UPLOADS, pools=POOLS,

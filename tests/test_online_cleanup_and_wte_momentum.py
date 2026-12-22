@@ -66,7 +66,6 @@ class OnlineThroughputAndStalenessTests(unittest.TestCase):
 
 class DefaultsTest(unittest.TestCase):
     def test_defaults(self):
-        self.assertIn('1536 * 1024 * 1024', SOURCE)
         self.assertIn("CROWDGPT_OUTER_MOMENTUM = 0.5", SOURCE)
         self.assertIn("CROWDGPT_WTE_OUTER_MOMENTUM = 0.0", SOURCE)
         self.assertIn('os.getenv("CROWDGPT_SPARSE_FRAC", "0.0625")', SOURCE)
