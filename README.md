@@ -6,7 +6,7 @@ The coordinator of [CrowdGPT](https://github.com/Vxtzq/CrowdGPT). It matches vol
 
 A client calls `GET /fl/task` and joins a pool of two (`CROWDGPT_POOL_SIZE`) with matching backend, precision and optimizer; after 90 seconds without a strict match, looser matches are allowed. Every member of a pool gets the same data slice, seed and step count, so honest members produce nearly the same delta. Clients upload their deltas in chunks. Once a pool has all its deltas, the server compares them and queues the pool; queued pools are applied to the global model one update per pool, and the new weights are published to Hugging Face, where clients download them for their next task. A pool has 75 minutes (`CROWDGPT_POOL_COMPLETE_S`) to finish: a member that stops responding is dropped, and at the deadline the pool completes with the deltas it has, or is dissolved if it has none.
 
-The model and the client are described in the [client repository](https://github.com/Vxtzq/CrowdGPT). The server side is explained on [Inside the server](https://crowdgpt.net/docs/inside-the-server/) and [Merging](https://crowdgpt.net/docs/merging/).
+The model and the client are described in the [client repository](https://github.com/Vxtzq/CrowdGPT). The server side is explained on [Inside the server](https://crowdgpt.net/docs/inside-the-server/) and [Merging](https://crowdgpt.net/docs/merging/), and in this repository's [documentation](docs/README.md), starting with [What the server is responsible for](docs/explanations/server-responsibilities.md).
 
 ## Requirements
 
@@ -35,7 +35,7 @@ cp .env.example .env              # docker compose requires CROWDGPT_ADMIN_SECRE
 docker compose up -d --build
 ```
 
-[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) covers systemd, reverse proxies, password recovery and backups; [Run your own server](https://crowdgpt.net/docs/run-a-server/) is a shorter guide for experiments or for training a different model with your own group.
+[docs/how-to/deploy.md](docs/how-to/deploy.md) covers systemd, reverse proxies, password recovery and backups; [Run your own server](https://crowdgpt.net/docs/run-a-server/) is a shorter guide for experiments or for training a different model with your own group.
 
 | Variable | Needed | Description |
 |---|---|---|
@@ -43,10 +43,10 @@ docker compose up -d --build
 | `HF_TOKEN` | To publish | Hugging Face write token for the weight uploads |
 | `CROWDGPT_PUBLIC_URL` | Public servers | URL the server gives to clients; default `https://server.crowdgpt.net` |
 | `CROWDGPT_TRUSTED_PROXIES` | Behind a proxy or tunnel | Address range of the proxy, so per-IP limits and bans see the real client |
-| `CROWDGPT_SMTP_HOST`, `_PORT`, `_FROM`, `_USERNAME`, `_PASSWORD` | For password recovery | Mail server, see [Password recovery](docs/DEPLOYMENT.md#password-recovery) |
+| `CROWDGPT_SMTP_HOST`, `_PORT`, `_FROM`, `_USERNAME`, `_PASSWORD` | For password recovery | Mail server, see [Password recovery](docs/how-to/deploy.md#password-recovery) |
 | `CROWDGPT_LOSS_CHECK_MODE`, `CROWDGPT_EVAL_URL` | No | External loss check and held-out evaluation; both off by default |
 
-Pools, rounds, verification and limits are tuned with further variables read in `server.py` (`_env_int`, `_env_float`). Logs go to stdout and to `server.log`, rotated at 50 MB with 5 files kept.
+Pools, rounds, verification and limits are tuned with further variables, all listed in [docs/reference/configuration.md](docs/reference/configuration.md). Logs go to stdout and to `server.log`, rotated at 50 MB with 5 files kept.
 
 ## API
 
@@ -62,7 +62,7 @@ Routes used by the client:
 | `POST /auth/forgot-password`, `GET`/`POST /auth/reset-password` | Password recovery |
 | `GET /api/stats`, `/api/leaderboard`, `/api/leaderboard/daily`, `/api/model_info`, `/api/public_log` | Public statistics |
 
-`GET /health` is there for uptime monitors. Routes under `/api/admin/` require the admin secret.
+`GET /health` is there for uptime monitors. Routes under `/api/admin/` require the admin secret. Every route is listed in [docs/reference/http-api.md](docs/reference/http-api.md).
 
 ## Versions
 
@@ -78,6 +78,8 @@ The server has its own version, `SERVER_VERSION` in `src/crowdgpt_server/server.
 | `users.json` | Accounts, statistics and flags |
 | `orchestrator_state.sqlite3` | Orchestrator state (`CROWDGPT_ORCHESTRATOR_DB`) |
 | `server.log` | Log |
+
+The complete list, including the node key and the public log files, is in [docs/reference/state-and-files.md](docs/reference/state-and-files.md).
 
 The open round, its training pools and the pools waiting to be applied are kept in `orchestrator_state.sqlite3` and come back after a restart, so clients in training keep their tasks. A batch that was being applied when the server stopped is not run again.
 
@@ -95,7 +97,7 @@ The open round, its training pools and the pools waiting to be applied are kept 
 | `src/crowdgpt_server/public_log.py` | Public event log and loss history |
 | `src/crowdgpt_server/password_recovery.py`, `password_recovery.html` | Password reset by e-mail |
 | `deploy/` | systemd unit |
-| `docs/` | Deployment guide and design notes |
+| `docs/` | Documentation: tutorial, how-to guides, reference and explanations ([index](docs/README.md)) |
 | `tools/` | Evaluation service and helper scripts |
 | `tests/` | Test suite |
 

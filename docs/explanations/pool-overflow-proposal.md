@@ -1,5 +1,16 @@
 # Two-peer pools, with overflow for starved peers
 
+> **Status (server 3.4): superseded.** This proposal was implemented in a different form and then
+> switched off by default:
+>
+> - `CROWDGPT_POOL_OVERFLOW_MAX` defaults to 0, and admission happens at join time through
+>   `pool_policy.py`.
+> - The half-pool *rescue seat* replaced it.
+> - `X-Pool-Overflow`, `client_wait_since` and `CROWDGPT_OVERFLOW_GRACE_S` do not exist.
+>
+> It is kept for the reasoning. For current behaviour see
+> [Matchmaking and pools](matchmaking-and-pools.md).
+
 Status: scoping (not implemented). Target: `CrowdGPT-Server`.
 
 ## The problem this solves

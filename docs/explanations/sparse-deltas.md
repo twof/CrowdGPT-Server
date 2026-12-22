@@ -1,5 +1,17 @@
 # Sparse deltas end to end
 
+> **Status (server 3.4).** This is the design note written when sparse deltas were introduced.
+> The design still holds, but some details have changed since:
+>
+> - The density default is 0.0625 (`CROWDGPT_SPARSE_FRAC`), not 1/32.
+> - Dense deltas are accepted and cut down to top-k by default
+>   (`CROWDGPT_DENSE_DELTA_POLICY=deprecated`); they get 426 only with `reject`.
+> - The open items on Hugging Face staleness and engram quantisation are implemented differently:
+>   a ring of revisions within 128 steps, and a q4 engram codec decoded at upload.
+> - Line references to `server.py` are out of date.
+>
+> For the current pipeline see [Verification and aggregation](verification-and-aggregation.md).
+
 A dense bf16 delta for this model is `657,787,392 × 2 = 1.26 GB`, and the coordinator used to
 write it **twice** per submission: once as a dense temp expansion of the incoming `SPK1` block,
 then again as the stored delta. At 100 clients that is **367 GB of in-flight disk per round**
