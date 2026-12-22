@@ -1,12 +1,10 @@
 """Pools that passed the cross-check and wait for an online aggregation survive a restart."""
 from __future__ import annotations
 
-import ast
 import asyncio
-import builtins
-import logging
+import atexit
+import dataclasses
 import os
-import sys
 import threading
 import time
 from pathlib import Path
@@ -17,11 +15,10 @@ import pytest
 
 from crowdgpt_server.orchestrator import Orchestrator  # noqa: E402
 
+from crowdgpt_server.lifespan import ServerLifespan
 from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.pools.state import PoolState
 from pool_services import aggregation_queue, completion
-from server_source import SERVER_PY
-TREE = ast.parse(SERVER_PY.read_text(encoding="utf-8"))
 
 
 class Server:
@@ -73,6 +70,15 @@ class Server:
                 time.sleep(0.005)
             assert len(self.queue) == expected
         return threads
+
+    def start(self):
+        """The server's startup, with everything but the queue and its deltas faked."""
+        fakes = {f.name: mock.MagicMock() for f in dataclasses.fields(ServerLifespan)}
+        fakes["rounds"].restore.return_value = False
+        fakes["rounds"].last_number.return_value = 7
+        lifespan = ServerLifespan(**{**fakes, "model": self.agg.model, "pools": PoolState(), "queue": self.agg, "deltas": self.deltas})
+        asyncio.run(lifespan.start())
+        atexit.unregister(lifespan.save)
 
     def stored(self, state: str) -> list:
         return [e["pool_id"] for e in self.orch.scheduling.load_aggregation_queue(state)]
@@ -200,11 +206,8 @@ def test_clearing_pending_deltas_at_boot_keeps_the_restored_ones(boot):
     orphan.write_bytes(b"x")
 
     after = boot()
-    after.agg.restore()
-    ns = {"DELTA_TEMP_DIR": after.deltas, "AGG_QUEUE": after.agg}
-    clear = next(n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == "_clear_pending_deltas")
-    exec(compile(ast.Module([clear], []), "server.py", "exec"), ns)
-    ns["_clear_pending_deltas"]()
+    after.agg.drain_restored = lambda: None
+    after.start()
 
     assert not orphan.exists()
     assert all(os.path.exists(p) for p in waiting["deltas"].values())
@@ -224,18 +227,7 @@ def test_boot_that_cannot_restore_the_round_still_applies_the_waiting_pools(boot
     before.finish_behind_a_running_batch(before.pool("p1"), before.pool("p2"))
 
     after = boot()
-    startup = next(n for n in TREE.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "startup")
-    startup.decorator_list = []
-    clear = next(n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == "_clear_pending_deltas")
-    ns = {"os": os, "time": time, "threading": threading, "log": logging.getLogger("test_agg_queue"), "ORCH": after.orch,
-          "DELTA_TEMP_DIR": after.deltas, "AGG_QUEUE": after.agg, "MODEL": after.agg.model,
-          "CROWDGPT_AGG_MODE": "online",
-          "ROUNDS": mock.Mock(restore=lambda: False, last_number=lambda: 7)}
-    for name in {n.id for n in ast.walk(startup) if isinstance(n, ast.Name)}:
-        if name not in ns and name != clear.name and not hasattr(builtins, name):
-            ns[name] = mock.MagicMock(name=name)
-    exec(compile(ast.Module([clear, startup], []), "server.py", "exec"), ns)
-    asyncio.run(ns["startup"]())
+    after.start()
 
     deadline = time.time() + 5
     while not after.applied and time.time() < deadline:

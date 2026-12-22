@@ -122,7 +122,7 @@ _dg_log("=" * 72)
 # ==================================================================
 
 import os, sys, io, json, zlib, gzip, time, struct, secrets, threading
-import math, hashlib, uuid, shutil, tempfile, gc, atexit, re
+import math, hashlib, uuid, shutil, tempfile, gc, re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Dict, List
@@ -143,7 +143,6 @@ try:
 except Exception: pass
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-import anyio
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
@@ -176,7 +175,7 @@ from crowdgpt_server.public_log import PUB, PublicLog   # public event log + los
 from crowdgpt_server import bans
 from crowdgpt_server.bans import byzantine_flag_counts
 from crowdgpt_server.client_version import ClientVersionGate
-from crowdgpt_server.client_ip import TRUSTED_PROXY_NETS, get_subnet
+from crowdgpt_server.client_ip import get_subnet
 from crowdgpt_server.admin import accounts as account_admin_router, geo as geo_admin_router, moderation as moderation_router, pools as pool_admin_router, rounds as round_admin_router
 from crowdgpt_server.admin import disk as disk_admin_router, model as model_admin_router
 from crowdgpt_server.admin.weights import WeightAdmin
@@ -186,7 +185,6 @@ from crowdgpt_server.aggregation.budget import RoundBudget
 from crowdgpt_server.aggregation.momentum import OuterMomentum
 from crowdgpt_server.aggregation.queue import AggregationQueue
 from crowdgpt_server.aggregation.step import AggregationStep
-from crowdgpt_server.aggregation.weighting import round_ref_steps
 from crowdgpt_server.auth import router as auth_router
 from crowdgpt_server.auth.dependencies import user_id_from_key
 from crowdgpt_server.public_records import router as records_router
@@ -201,6 +199,8 @@ from crowdgpt_server.deltas.engram import (ENGRAM_IO_ROWS, decode_engram_q4_rows
 from crowdgpt_server.deltas.files import read_metadata
 from crowdgpt_server.deltas.merge import DeltaMerger
 from crowdgpt_server.dependencies import Settings
+from crowdgpt_server.boot_log import BootLog
+from crowdgpt_server.lifespan import ServerLifespan
 from crowdgpt_server.geo import router as geo_router
 from crowdgpt_server.geo.dependencies import LiveClients
 from crowdgpt_server.geo.lookup import CountryLookup
@@ -1283,11 +1283,6 @@ round_state = {"current_round": 1, "round_start_time": time.time(), "round_durat
 
 POOL_STORE = PoolStore(ORCH.scheduling if ORCH is not None else None, round_state)
 
-def _clear_pending_deltas() -> None:
-    """Delete the stored deltas of a round that was not restored, except the queued ones."""
-    for f in DELTA_TEMP_DIR.glob("*.bin"):
-        if str(f) not in AGG_QUEUE.in_use: f.unlink()
-
 def _persist_submission(pool: dict, client_key: str, delta_path: str, meta: dict,
                         user_uuid: Optional[str] = None):
     if ORCH is None: return
@@ -1840,19 +1835,6 @@ def _fetch_published(filename: str, revision: str) -> str:
     cache = CHECKPOINT_DIR / "hf_cache"
     cache.mkdir(parents=True, exist_ok=True)
     return hf_hub_download(repo_id=HF_REPO_ID, filename=filename, revision=revision, token=HF_TOKEN, cache_dir=str(cache))
-
-def emergency_save():
-    # Registered from startup() only: an import (tests, tools) must never overwrite real state with defaults.
-    log.info("🛑 Shutting down, saving final state...")
-    try:
-        MOMENTUM.flush()
-        CHECKPOINTS.save_state(); CHECKPOINTS.save_model(); CHECKPOINTS.save_engram()
-        with USERS.lock:
-            USERS.save()
-        CHUNKS.save()
-    except Exception as e: log.error(f"emergency_save: {e}")
-    try: STATUS_FILES.write(push_hf=False)
-    except Exception: pass
 
 def compute_max_allowed_norm(local_steps, rank=None):
     steps = max(1, int(local_steps or 1))
@@ -2558,31 +2540,6 @@ INTAKE = UploadIntake(
 FINALIZER = UploadFinalizer(
     UPLOADS, users=USERS, submissions=ORCH.submission if ORCH is not None else None, objects=OBJECT_STORE,
     process=_guarded_process, already_submitted=_already_submitted, duplicate_response=_duplicate_response, limits=HARDEN)
-def _log_hardening_summary():
-    log.info("🛡️ Hardening: proxies=%s | quota client/subnet=%s/%s | krum f=%s ram=%dMB | "
-             "slots=%s | loss=%s | cross-check=%s" % (
-        [str(n) for n in TRUSTED_PROXY_NETS] or "NONE (headers ignored)",
-        HARDEN["MAX_SUBMISSIONS_PER_CLIENT_ROUND"], HARDEN["MAX_SUBMISSIONS_PER_SUBNET_ROUND"],
-        HARDEN["KRUM_F"], HARDEN["KRUM_RAM_BYTES"] // (1024 * 1024),
-        HARDEN["MAX_CONCURRENT_UPLOADS"], HARDEN["LOSS_CHECK_MODE"],
-        "ON" if CROSS_CHECK["ENABLED"] else "OFF"))
-    if not TRUSTED_PROXY_NETS: log.warning("⚠️ CROWDGPT_TRUSTED_PROXIES is empty: forwarding headers are ignored and every client is identified by its socket address.")
-def _log_cross_check_summary():
-    if not CROSS_CHECK["ENABLED"]: log.info(f"🔍 Cross-check: DISABLED"); return
-    log.info(f"🔍 Cross-check: ENABLED — pool={MATCHMAKING['POOL_SIZE']} (MANDATORY)")
-    log.info(f"   → targetBatchSize={CROSS_CHECK['TARGET_BATCH_SIZE']} targetLocalSteps={CROSS_CHECK['TARGET_LOCAL_STEPS']}")
-    log.info(f"   → accum={CROSS_CHECK['TARGET_ACCUM_STEPS']} (mainline), derived steps={round_ref_steps(CROSS_CHECK.get('TARGET_LOCAL_STEPS'), CROSS_CHECK) or 'legacy'}")
-    log.info(f"   → targetOptimizer={CROSS_CHECK['TARGET_OPTIMIZER']} targetLr={CROSS_CHECK['TARGET_LR']:g} targetWarmupSteps={CROSS_CHECK['TARGET_WARMUP_STEPS']}")
-    log.info(f"   → distance threshold={CROSS_CHECK['DISTANCE_THRESHOLD_RATIO']}x (2% absolute floor)")
-    log.info(f"   → ban at {CROSS_CHECK['BAN_THRESHOLD']} subnet strikes")
-    log.info(f"   → BACKEND exact; OPTIM normalize(adamw32→adamw_fp32, adamw8bit) + wildcard; OPTIM mix fp32/8bit allowed")
-    log.info(f"   → ASYMMETRIC autocast: FP32 pools accept any client (forced fp32), BF16 pools accept bf16 only")
-    log.info(f"   → POOL OPTIMIZER: weakest-link (any fp32-only member → whole pool trains fp32)")
-    log.info(f"   → POOL AUTOCAST: same-cc → bf16; mixed-cc → fp32")
-    log.info(f"   → SOLO RE-MATCHING: solo forming pools re-scanned on every poll (v2.3)")
-    log.info(f"   → solo BF16 pools dissolve after {MATCHMAKING['BF16_SOLO_DISSOLVE_S']}s")
-    log.info(f"   → solo FP32 pools dissolve after {MATCHMAKING['FP32_SOLO_DISSOLVE_S']}s")
-
 def process_compressed_payload(compressed_path: str, client_ip: str, client_key: str, request: Request, init_meta: Optional[dict] = None):
     temp_decompressed = None
     try:
@@ -2616,8 +2573,14 @@ def process_compressed_payload(compressed_path: str, client_ip: str, client_key:
             except Exception: pass
 
 # ============ FASTAPI + /fl/* ENDPOINTS ============
+LIFESPAN = ServerLifespan(
+    chunks=CHUNKS, users=USERS, checkpoints=CHECKPOINTS, ratchet=RATCHET, model=MODEL, initialize_model=initialize_model, snapshots=SNAPSHOTS,
+    momentum=MOMENTUM, countries=COUNTRIES, rounds=ROUNDS, live=LIVE_CLIENTS, pools=POOLS, queue=AGG_QUEUE, average=AVERAGE, uploader=UPLOADER,
+    status_files=STATUS_FILES, publog=PUB, round_config=ROUND_CONFIG, deltas=DELTA_TEMP_DIR, upload_dir=UPLOAD_DIR, work=WORK_TMP,
+    boot_log=BootLog(port=PORT, live=LIVE_CLIENTS, dataset=DATASET, codecs=CODEC_GATE.codecs, versions=CLIENT_VERSIONS, model_size=MODEL_SIZE,
+                     matchmaking=MATCHMAKING, cross_check=CROSS_CHECK, config=HARDEN))
 limiter = Limiter(key_func=get_remote_address)
-app = FastAPI(title="CrowdGPT Continuous FL Coordinator", version=SERVER_VERSION)
+app = FastAPI(title="CrowdGPT Continuous FL Coordinator", version=SERVER_VERSION, lifespan=LIFESPAN.lifespan)
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 # Services the routers reach with Depends (see auth/dependencies.py).
@@ -2712,110 +2675,7 @@ app.add_middleware(
                     "X-Pool-Id", "X-Pool-Fill"],
 )
 
-# ============ STARTUP ============
-@app.on_event("startup")
-async def startup():
-    # The route handlers are plain `def` (threadpool). Bound the pool so a burst of polling clients
-    # cannot exhaust pids.max; it must stay well above the number of requests that can wait on a lock.
-    # Set here because the limiter only exists inside the running event loop.
-    anyio.to_thread.current_default_thread_limiter().total_tokens = int(os.environ.get("CROWDGPT_REQUEST_THREADS", "24"))
-    log.info(f"🔧 Request thread pool: {anyio.to_thread.current_default_thread_limiter().total_tokens}")
-    CHUNKS.load(); USERS.load(); CHECKPOINTS.load_state(); RATCHET.load()
-    initialize_model()
-    weights_ok = CHECKPOINTS.load_model()
-    engram_ok = CHECKPOINTS.load_engram()
-    if MODEL.step > 0 and not (weights_ok and engram_ok):
-        raise RuntimeError(f"Saved state is at step {MODEL.step} but its checkpoint could not be loaded; "
-                           "refusing to continue on random weights. Restore model_latest.bin / "
-                           "engram_latest.bin or reset the run.")
-    SNAPSHOTS.release()     # lazy: built by SNAPSHOTS.for_step on the first /fl/task that needs it
-    # Registered only now: an exit before state is loaded must not overwrite real files with empty state.
-    atexit.register(emergency_save)
-    COUNTRIES.load()
-    CHUNKS.reconcile(); CHUNKS.ensure_permutation(); CHUNKS.recover()
-    restored = ROUNDS.restore()
-    # The round duration is configuration, not saved state.  MAX_ROUND_HOURS has no other
-    # executable consumer: the live value is round_state["round_duration_hours"], which the
-    # restore above overwrites from SQLite and every round end re-persists — so a persisted
-    # 4.0 would otherwise survive this edit forever.  One operator edit must win.
-    round_state["round_duration_hours"] = ROUND_CONFIG["MAX_ROUND_HOURS"]
-    if restored:
-        ROUNDS.save()
-    if not restored:
-        with pool_lock:
-            pools.clear(); client_pool_map.clear(); ready_pools.clear()
-        round_state["round_start_time"] = time.time()
-        # Never reuse a round number: records and receipts are keyed by round.
-        round_state["current_round"] = max(MODEL.step + 1, (ROUNDS.last_number() or 0) + 1)
-        ROUNDS.save()
-    requeued = AGG_QUEUE.restore()
-    try:
-        if not restored:
-            _clear_pending_deltas()
-            log.info("🧹 Cleared old pending delta files")
-        else:
-            log.info("🧹 Kept pending delta files referenced by the restored round")
-    except Exception: pass
-    try:
-        for p in UPLOAD_DIR.iterdir():
-            if p.is_dir(): shutil.rmtree(p, ignore_errors=True)
-            else: p.unlink(missing_ok=True)
-        log.info("🧹 Cleared old pending upload dirs")
-    except Exception: pass
-    try:
-        for f in WORK_TMP.iterdir():
-            if f.is_file(): f.unlink(missing_ok=True)
-        log.info("🧹 Cleared old work_tmp files")
-    except Exception: pass
-    try:
-        if SNAPSHOTS.directory.exists():
-            for f in SNAPSHOTS.directory.iterdir():
-                if f.is_file(): f.unlink(missing_ok=True)
-            log.info("🧹 Cleared old bf16 snapshot files")
-    except Exception: pass
-    AVERAGE.load_counters()
-    UPLOADER.sync(); STATUS_FILES.write(push_hf=True)
-    log.info("=" * 60)
-    log.info(f"🚀 CrowdGPT Coordinator on port {PORT} (v2.3 solo-rematch + optim-normalize)")
-    log.info(f"⏱️  Round: {round_state['round_duration_hours']}h")
-    log.info(f"🎲 Shuffle: {FL_CONFIG['SHUFFLE_CHUNKS']} | epoch={DATASET.position['epoch']} | "
-             f"pos={DATASET.position['permutationPos']}/{len(DATASET.position['permutation'])}")
-    log.info(f"📦 Dataset: {DATASET.info['totalChunks']} chunks")
-    log.info(f"🎚️ Delta codec: ask={CLIENT_CODEC} frac={CLIENT_SPARSE_FRAC}, "
-             f"dense={DENSE_DELTA_POLICY}, engram={CLIENT_ENGRAM_CODEC} ({ENGRAM_CODEC_POLICY}), "
-             f"min_client={CLIENT_VERSIONS.minimum or 'none'}")
-    if CLIENT_CODEC == "sparse" and DENSE_DELTA_POLICY == "deprecated":
-        log.warning(f"⚠️ Dense deltas are ACCEPTED (deprecated): one costs "
-                    f"{MODEL_SIZE * 2 / 2**30:.2f} GB on disk, twice transiently. A peer's "
-                    f"training cycle is not discarded for it; it is recorded in the delta "
-                    f"metadata and listed under denseDeltas in /fl/round_status.")
-    log.info(f"👥 Matchmaking: pool_size={MATCHMAKING['POOL_SIZE']} "
-             f"overflow={MATCHMAKING['POOL_OVERFLOW_MAX']} (duos only) "
-             f"ticket_ttl={MATCHMAKING['POOL_TIMEOUT_S']}s "
-             f"complete_by={MATCHMAKING['POOL_COMPLETE_S']}s")
-    log.info(f"   → bf16 solo dissolve={MATCHMAKING['BF16_SOLO_DISSOLVE_S']}s, "
-             f"fp32 solo dissolve={MATCHMAKING['FP32_SOLO_DISSOLVE_S']}s")
-    log.info(f"🎯 Priority: FP32 pools > BF16 pools; FP32 accepts any, BF16 bf16-only")
-    log.info(f"🎯 Optim: normalize aliases + allow fp32/8bit AdamW to mix; 'any' = wildcard")
-    log.info(f"🔄 Solo forming pools re-matched on every poll (v2.3)")
-    log.info(f"🔒 Exactly-once: chunk advances per-pool at activation; merge only at round-end.")
-    log.info(f"🔄 Initialized round {round_state['current_round']}")
-    _log_hardening_summary()
-    _log_cross_check_summary()
-    PUB.event("server_start", step=MODEL.step, round=round_state["current_round"], users=len(USERS.db["users"]),
-              requeuedPools=requeued)
-    log.info("=" * 60)
-    if requeued:
-        threading.Thread(target=AGG_QUEUE.drain_restored, daemon=True).start()
-
-
-@app.on_event("shutdown")
-def shutdown():
-    # uvicorn re-raises SIGTERM/SIGINT after a clean shutdown, which skips atexit hooks, so save here.
-    # Not reached when startup() failed, so state that was never loaded is never written.
-    atexit.unregister(emergency_save)
-    emergency_save()
-
+# ============ COMMAND ============
 def wire_anchor_from_env() -> dict | None:
     """Register the deployment's anchor step if one was configured.
 
@@ -2833,16 +2693,6 @@ def wire_anchor_from_env() -> dict | None:
     if state is not None:
         log.info("⚓ Anchor factory wired: every %s round(s)", state.get("every"))
     return state
-
-import socket
-def _bind_host():
-    try:
-        s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
-        s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)   # dual-stack
-        s.bind(("::", 0)); s.close()
-        return "::"
-    except OSError:
-        return "0.0.0.0"          # no IPv6 in this container
 
 def main():
     """Run the coordinator (the `crowdgpt-server` command)."""

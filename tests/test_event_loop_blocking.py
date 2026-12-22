@@ -21,8 +21,7 @@ HANDLER_TREES = [TREE] + [ast.parse((PACKAGE_DIR / path).read_text(encoding="utf
                                        "proposals/router.py", "geo/router.py", "admin/moderation.py", "admin/accounts.py", "admin/rounds.py", "admin/pools.py", "status/router.py", "uploads/objects.py", "uploads/router.py", "tasks/router.py", "rounds/router.py", "traffic.py")]
 THREAD_LOCKS = {"pool_lock", "pools.lock", "coordinator.round_lock", "UPLOADS.lock", "uploads.lock", "USERS.lock", "users.lock", "COUNTRIES.lock", "countries.lock", "shard_lock", "stats_lock"}
 # submit_chunk only updates byte counters under uploads.lock, and no holder of that lock does large IO.
-# startup runs once before the server accepts requests.
-ALLOWED = {"submit_chunk": {"uploads.lock"}, "startup": THREAD_LOCKS}
+ALLOWED = {"submit_chunk": {"uploads.lock"}}
 
 
 def _function(name):
