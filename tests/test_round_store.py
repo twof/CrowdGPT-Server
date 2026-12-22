@@ -30,3 +30,17 @@ def test_a_failing_database_does_not_stop_the_round(caplog):
 def test_the_number_of_the_last_round():
     assert store(SimpleNamespace(scheduling=SimpleNamespace(load_round=lambda: SimpleNamespace(round=8)))).last_number() == 8
     assert store(SimpleNamespace(scheduling=SimpleNamespace(load_round=lambda: None))).last_number() is None
+
+
+def test_a_closed_round_is_saved_as_closed(caplog):
+    saved = []
+    orch = SimpleNamespace(scheduling=SimpleNamespace(save_round=lambda rnd, **row: saved.append((rnd, row))))
+    rounds = store(orch)
+    rounds.live.round_state.update(last_aggregation_time=5.0, participating_clients={})
+    rounds.close(2, started_at=1.5)
+    assert saved == [(2, {"state": "closed", "started_at": 1.5, "duration_hours": 4.0, "last_aggregation_at": 5.0,
+                          "force_end_at": None, "global_step": 9, "participating": {}})]
+    orch.scheduling.save_round = None
+    rounds.close(2, started_at=1.5)
+    assert "close-round persist failed" in caplog.text
+    store().close(2, started_at=1.5)

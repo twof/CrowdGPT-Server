@@ -49,6 +49,18 @@ class RoundStore:
         except Exception as e:
             log.warning(f"⚠️ round state persist failed: {e}")
 
+    def close(self, rnd: int, *, started_at: float) -> None:
+        """Mark a round that ended as closed. Call it once the next round has started."""
+        if self.orch is None: return
+        round_state = self.live.round_state
+        try: self.orch.scheduling.save_round(rnd, state="closed",
+                                             started_at=started_at,
+                                             duration_hours=round_state["round_duration_hours"],
+                                             last_aggregation_at=round_state["last_aggregation_time"],
+                                             force_end_at=None, global_step=self.model.step,
+                                             participating=dict(round_state["participating_clients"]))
+        except Exception as e: log.warning(f"⚠️ close-round persist failed: {e}")
+
     def last_number(self) -> Optional[int]:
         """The number of the newest saved round, open or closed."""
         last = self.orch.scheduling.load_round() if self.orch is not None else None

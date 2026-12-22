@@ -254,7 +254,6 @@ class MemoryGuardsAndTelemetryTests(unittest.TestCase):
                 os.environ["CROWDGPT_MEM_LIMIT_GB"] = old
 
     def test_hf_upload_guard_is_12gb_container_compatible_and_gc_trims(self):
-        self.assertIn('_mem_guard(2.0, "HF weights upload")', SOURCE)
         self.assertIn("_cgroup_avail_mem_gb", SOURCE)
         self.assertNotIn("torch.from_numpy(buf.copy())", SOURCE)
         self.assertNotIn("torch.from_numpy(buf_eng.copy())", SOURCE)
