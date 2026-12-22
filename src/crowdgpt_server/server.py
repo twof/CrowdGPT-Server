@@ -121,7 +121,7 @@ if _DG_CKPT.exists():
 _dg_log("=" * 72)
 # ==================================================================
 
-import os, sys, io, json, zlib, gzip, time, struct, secrets, threading, requests
+import os, sys, io, json, zlib, gzip, time, struct, secrets, threading
 import math, hashlib, uuid, shutil, tempfile, gc, atexit, re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -230,6 +230,7 @@ from crowdgpt_server.pools.store import PoolStore
 from crowdgpt_server.pools.times import PoolTimes
 from crowdgpt_server.pools.waiting import WaitingClients
 from crowdgpt_server.rounds import router as round_router
+from crowdgpt_server.rounds.records import RoundLog
 from crowdgpt_server.rounds.status import RoundStatus
 from crowdgpt_server.rounds.store import RoundStore
 from crowdgpt_server.status import router as status_router
@@ -252,6 +253,7 @@ from crowdgpt_server.uploads.lane import UploadLane
 from crowdgpt_server.uploads.sessions import UploadSessions
 from crowdgpt_server.proposals import router as proposals_router
 from crowdgpt_server.evaluation import router as evaluation_router
+from crowdgpt_server.evaluation.heldout import RoundEvaluator
 from crowdgpt_server.evaluation.ratchet import MODES as LOSS_CHECK_MODES, LossRatchet
 from crowdgpt_server.publishing.downloads import WeightDownloads
 from crowdgpt_server.publishing.repository import HubRepository
@@ -346,8 +348,6 @@ try:
     from crowdgpt_server.orchestrator import Orchestrator
     from crowdgpt_server.orchestrator.objects import LocalObjectStore
     from crowdgpt_server.orchestrator.nodes import NodeRegistry, local_node_record, node_id_for
-    from crowdgpt_server.orchestrator.records import (build_round_record, digest_of, merkle_root,
-                                      record_hash, sign_record)
     from crowdgpt_server.orchestrator.adversarial import plausible_loss
 except Exception as _orch_import_err:  # pragma: no cover - exercised by legacy deployments
     Orchestrator = None
@@ -360,7 +360,6 @@ else:
     LocalObjectStore = LocalObjectStore
 ORCH = None
 OBJECT_STORE = None
-ROUND_BYTES_START = {"requests": 0, "bytesIn": 0, "bytesOut": 0}
 NODE_ID = None
 ORCH_DB_PATH = _resolve_orchestrator_db_path(
     STATE_DIR, MODEL_VERSION, os.getenv("CROWDGPT_ORCHESTRATOR_DB", ""), DATA_ROOT
@@ -1775,150 +1774,6 @@ COMPLETION = PoolCompletion(POOLS, cross_checks=CROSS_CHECKS, verdicts=VERDICTS,
 REFUSALS = Refusals(PUB)
 TRAFFIC = ControlPlaneTraffic(round_state)
 
-def _model_digest() -> str:
-    h = hashlib.sha256()
-    for t in (MODEL.weights, MODEL.engram_weights):
-        if t is None: continue
-        view = t.detach().cpu().contiguous().view(torch.uint8).numpy()
-        h.update(memoryview(view))
-    return h.hexdigest()
-
-def _round_roots(rnd: int) -> tuple[str, str, str]:
-    tickets = ORCH.admission.load_all(rnd) if ORCH is not None else {}
-    t_leaves = [digest_of({"ticket": t.ticket_id, "client": t.client_key,
-                           "task": t.task_id, "round": t.round})
-                for t in tickets.values()]
-    subs = ORCH.submission.load_submissions(round_no=rnd) if ORCH is not None else []
-    s_leaves = [digest_of({"id": s.submission_id, "client": s.client_key,
-                           "content": s.content_sha256, "tokens": s.tokens})
-                for s in subs]
-    d_leaves = [digest_of({"content": s.content_sha256, "path": s.delta_path or ""})
-                for s in subs]
-    return merkle_root(t_leaves), merkle_root(s_leaves), merkle_root(d_leaves)
-
-def _round_eval(held) -> Optional[dict]:
-    """Held-out evaluation for a round, or None when nothing was evaluated.
-
-    A configured loss-check service is the first source. Otherwise an
-    ``CROWDGPT_EVAL_URL`` sidecar may return ``{loss, ciLow, ciHigh, windows,
-    manifestSha256, modelSha256, source}``. A round without either stays
-    explicitly unevaluated; it is never filled with a reported training loss.
-    """
-    if held is not None:
-        try:
-            return {"mode": HARDEN["LOSS_CHECK_MODE"], "loss": f"{float(held):.6f}",
-                    "ciLow": None, "ciHigh": None, "windows": None, "source": "loss_check",
-                    "manifestSha256": None, "evaluatedAt": datetime.now(timezone.utc).isoformat()}
-        except (TypeError, ValueError):
-            return None
-    url = os.getenv("CROWDGPT_EVAL_URL", "").strip()
-    if not url:
-        return None
-    try:
-        r = requests.post(url.rstrip("/") + "/eval", json={
-            "round": round_state["current_round"], "globalStep": MODEL.step,
-            "checkpoint": str(LATEST_CHECKPOINT_FILE),
-        }, timeout=float(os.getenv("CROWDGPT_EVAL_TIMEOUT_S", "1800")))
-        if not r.ok:
-            log.warning(f"⚠️ evaluator HTTP {r.status_code}: {r.text[:200]}")
-            return None
-        body = r.json()
-        loss = body.get("loss")
-        if loss is None:
-            return None
-        return {"mode": "heldout", "loss": f"{float(loss):.6f}",
-                "ciLow": body.get("ciLow"), "ciHigh": body.get("ciHigh"),
-                "windows": body.get("windows"),
-                "manifestSha256": body.get("manifestSha256"),
-                "modelSha256": body.get("modelSha256"), "source": "eval_service",
-                "evaluatedAt": datetime.now(timezone.utc).isoformat()}
-    except Exception as exc:
-        log.warning(f"⚠️ evaluator unavailable: {exc}")
-        return None
-
-def _write_nutrition(rec: dict, rnd: int, eval_result: Optional[dict]) -> None:
-    try:
-        subs = ORCH.submission.load_submissions(round_no=rnd) if ORCH is not None else []
-        receipts = ORCH.receipts.all(rnd) if ORCH is not None else []
-        contributors = len({r.get("client_key") for r in receipts if r.get("client_key")})
-        nutrition = {
-            "schema": "ng-nutrition-1",
-            "model": {"repo": HF_REPO_ID, "revision": PUBLISHED.revision,
-                      "globalStep": int(MODEL.step), "baseWeights": rec.get("base_weights"),
-                      "aggregateWeights": rec.get("aggregate_weights")},
-            "round": int(rnd), "leader": rec.get("leader"),
-            "codeVersions": list(rec.get("code_versions") or []),
-            "tokens": {"verified": sum(int(s.tokens) for s in subs),
-                       "reported": int(RUN_STATS.totals.get("totalTokens", 0))},
-            "contributors": contributors,
-            "trainedParameters": sorted({p for t in db["tasks"].values()
-                                         for p in (t.get("trainedParams") or [])}),
-            "evaluation": eval_result or {"status": "unevaluated"},
-            "limitations": [
-                "Reported training loss is not a held-out evaluation.",
-                "A leader signature is not a witness quorum until P6.6 is operated.",
-                "Bulk weights and deltas live outside the signed record.",
-            ],
-            "writtenAt": datetime.now(timezone.utc).isoformat(),
-        }
-        tmp = DATA_DIR / "nutrition.json.tmp"
-        tmp.write_text(json.dumps(nutrition, indent=2, sort_keys=True), encoding="utf-8")
-        os.replace(tmp, DATA_DIR / "nutrition.json")
-    except Exception as exc:
-        log.warning(f"⚠️ nutrition write failed: {exc}")
-
-def _publish_round_record(rnd: int, success: bool, loss_rejected: bool, n_pools: int,
-                          held=None) -> None:
-    if ORCH is None: return
-    try:
-        view = ORCH.scheduling.load_round(rnd)
-        if view is None: return
-        opened = datetime.fromtimestamp(view.started_at, tz=timezone.utc).isoformat()
-        closed = datetime.now(timezone.utc).isoformat()
-        tickets_root, submissions_root, deltas_root = _round_roots(rnd)
-        prev = None
-        prior = ORCH.publication.all_rounds()
-        if prior: prev = record_hash(prior[-1]["record"])
-        weights_hash = _model_digest()
-        rec = build_round_record(
-            round_no=rnd, opened_at=opened, closed_at=closed,
-            base_weights=digest_of({"model": weights_hash,
-                                    "step": view.global_step - (1 if success else 0)}),
-            aggregate_weights=digest_of({"model": weights_hash,
-                                         "step": view.global_step}),
-            leader=NODE_ID or "node-unknown", witnesses=(),
-            tickets_root=tickets_root, submissions_root=submissions_root,
-            deltas_root=deltas_root, prev_record_hash=prev, eval=_round_eval(held),
-            bytes_down=max(0, TRAFFIC.counts["bytesOut"] - ROUND_BYTES_START["bytesOut"]),
-            bytes_up=max(0, TRAFFIC.counts["bytesIn"] - ROUND_BYTES_START["bytesIn"]),
-            code_versions=("3.2",))
-        rec = sign_record(rec, ORCH.identity, NODE_ID or "node-unknown")
-        ORCH.publication.publish_round(rnd, rec)
-        _write_nutrition(rec, rnd, rec.get("eval"))
-        mirror = os.getenv("CROWDGPT_AUDIT_MIRROR", "").strip()
-        if mirror:
-            try:
-                Path(mirror).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(DATA_DIR / "public_rounds.jsonl", mirror)
-            except Exception as e:
-                log.warning(f"⚠️ audit mirror failed: {e}")
-        ROUND_BYTES_START.update({k: TRAFFIC.counts[k] for k in ROUND_BYTES_START})
-        log.info(f"🧾 Signed round record {rnd} ({record_hash(rec)[:12]}…)")
-    except Exception as e:
-        log.warning(f"⚠️ signed round record failed: {e}")
-
-def _pub_round_end(rnd: int, success: bool, loss_rejected: bool, n_pools: int) -> None:
-    try:
-        held = RATCHET.held_out_loss
-        row = PUB.end_round(rnd, MODEL.step, bool(success), heldout=held)
-        PUB.event("round_end", round=rnd, step=MODEL.step, pools=n_pools, applied=bool(success),
-                  rolled_back=bool(loss_rejected), loss=row.get("loss"), heldout=held)
-        PUB.event("round_start", round=rnd + 1, step=MODEL.step)
-        _publish_round_record(rnd, success, loss_rejected, n_pools, held=held)
-        PUB.export_static()
-    except Exception: pass
-
-
 LIFECYCLE = PoolLifecycle(POOLS, LIVE_CLIENTS, rescue=RESCUE, activate=ACTIVATOR.activate, store=POOL_STORE, times=POOL_TIMES,
                           publog=PUB, tasks=db["tasks"], matchmaking=MATCHMAKING, cross_check=CROSS_CHECK,
                           model_version=MODEL_VERSION, complete=COMPLETION.spawn)
@@ -2006,6 +1861,9 @@ def compute_max_allowed_norm(local_steps, rank=None):
 
 RATCHET = LossRatchet(CHECKPOINTS.files, model=MODEL, checkpoints=CHECKPOINTS, config=HARDEN, round_state=round_state, publog=PUB,
                       shard_lock=shard_lock, stats_lock=stats_lock)
+ROUND_LOG = RoundLog(ORCH, node_id=NODE_ID, publog=PUB, model=MODEL, ratchet=RATCHET, traffic=TRAFFIC, run_stats=RUN_STATS, published=PUBLISHED,
+                     evaluator=RoundEvaluator(HARDEN, round_state=round_state, model=MODEL, checkpoint=LATEST_CHECKPOINT_FILE),
+                     tasks=db["tasks"], repo_id=HF_REPO_ID, data_dir=DATA_DIR)
 
 # ============ CHUNKED UPLOAD STATE ============
 UPLOADS = UploadSessions(UPLOAD_DIR, ttl_s=UPLOAD_TTL_SECONDS, limits=HARDEN, free_bytes=lambda: _free_disk_bytes())
@@ -2159,7 +2017,7 @@ def round_watchdog():
                         except Exception as e: log.warning(f"⚠️ close-round persist failed: {e}")
                     ROUNDS.save()
                     if success or loss_rejected: CHUNKS.save()
-                    _pub_round_end(current_round_ending, success, loss_rejected, len(ready))
+                    ROUND_LOG.close(current_round_ending, success, loss_rejected, len(ready))
                     log.info(f"🚀 Round {round_state['current_round']} started (step {MODEL.step})")
                     try: STATUS_FILES.write(push_hf=False)
                     except Exception as e: log.error(f"❌ Status write error: {e}")
