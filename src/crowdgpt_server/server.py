@@ -220,7 +220,7 @@ from crowdgpt_server.model.stats import RunStats, no_lora, no_totals
 from crowdgpt_server.pools.activation import PoolActivator
 from crowdgpt_server.pools.compat import Compatibility, backend_forces_fp32, norm_opt
 from crowdgpt_server.pools.completion import PoolCompletion
-from crowdgpt_server.pools.gpu import force_fp32_arch, gpu_arch_class, gpu_card_class, infer_compute_cap, pool_hardware_breakdown
+from crowdgpt_server.pools.gpu import force_fp32_arch, gpu_arch_class, gpu_card_class, infer_compute_cap
 from crowdgpt_server.pools.lag import PoolLag
 from crowdgpt_server.pools.lifecycle import PoolLifecycle
 from crowdgpt_server.pools.matchmaker import Matchmaker
@@ -231,6 +231,7 @@ from crowdgpt_server.pools.store import PoolStore
 from crowdgpt_server.pools.times import PoolTimes
 from crowdgpt_server.pools.waiting import WaitingClients
 from crowdgpt_server.status import router as status_router
+from crowdgpt_server.status.files import StatusFiles
 from crowdgpt_server.status.dependencies import ServerInfo
 from crowdgpt_server.uploads import objects as object_router
 from crowdgpt_server.uploads import router as upload_router
@@ -245,7 +246,7 @@ from crowdgpt_server.publishing.repository import HubRepository
 from crowdgpt_server.publishing.uploader import WeightUploader
 from crowdgpt_server.auth.dependencies import get_current_user
 from crowdgpt_server.auth.service import AuthLimits, ResetMail
-from crowdgpt_server.auth.store import UserStore, trust_score
+from crowdgpt_server.auth.store import UserStore
 from crowdgpt_server.password_recovery import ResetMailer
 
 def _normalize_model_version(raw: Optional[str]) -> str:
@@ -2459,7 +2460,6 @@ def initialize_model():
 
 # ============ HUGGINGFACE UPLOAD ============
 PUBLISHED = PublicationState()
-status_upload_lock = threading.Lock()
 
 # Allow serving HF weights across multi-step online intervals (default 128 gives ample margin
 # above 40-step HF uploads so clients never fall back to 2 GB coordinator streams during upload).
@@ -2488,113 +2488,10 @@ _TASK_FLOW = {"streams": 0, "metadata_only": 0}
 
 
 # ============ STATUS ============
-def update_and_save_status(push_hf: bool = True):
-    loss_history = RUN_STATS.totals["lossHistory"]
-    training_loss_change = (round(((loss_history[-1] - loss_history[0]) / loss_history[0]) * 100, 1)
-        if len(loss_history) >= 2 and loss_history[0] > 0 else 0.0)
-    active_gpus = LIVE_CLIENTS.active_count()
-    total_tokens = RUN_STATS.totals["totalTokens"]
-    with USERS.lock:
-        total_participants = len(USERS.db["users"])
-        users_list = [{"uuid": u["uuid"], "username": u["username"],
-            "contributions": u["stats"].get("contributions", 0),
-            "totalTokens": u["stats"].get("totalTokens", 0),
-            "totalSteps": u["stats"].get("totalSteps", 0),
-            "trustScore": trust_score(u["stats"]),
-            "byzantineFlags": u["stats"].get("byzantine_flags", 0),
-            "power": bool(u.get("power", False))} for u in USERS.db["users"].values()]
-    leaderboard_sorted = sorted(users_list, key=lambda x: x["totalTokens"], reverse=True)
-    with pool_lock:
-        mm_snapshot = {"poolSize": MATCHMAKING["POOL_SIZE"], "activePools": len(pools),
-            "formingPools": sum(1 for p in pools.values() if p["status"] == "forming"),
-            "trainingPools": sum(1 for p in pools.values() if p["status"] == "training"),
-            "readyPools": len(ready_pools)}
-        mm_snapshot["poolBreakdown"] = pool_hardware_breakdown(pools.values(), client_hardware)
-    status_data = {"totalParticipants": total_participants,
-        "totalContributions": RUN_STATS.lora.get("total_submissions", 0),
-        "activeGpus": active_gpus, "totalTokens": total_tokens,
-        "trainingLossChange": training_loss_change, "globalStep": MODEL.step,
-        "lastLoss": RUN_STATS.totals["lastLoss"],
-        "updatedAt": datetime.now(timezone.utc).isoformat(),
-        "currentRound": round_state["current_round"],
-        "hfRevision": PUBLISHED.revision, "hfRevisionStep": PUBLISHED.step,
-        "hfDirectDownloads": bool(DOWNLOADS.metadata()),
-        "crossCheck": {"enabled": CROSS_CHECK["ENABLED"], "cohortSize": CROSS_CHECK["COHORT_SIZE"],
-            "maxOverflow": CROSS_CHECK["MAX_OVERFLOW"], "threshold": CROSS_CHECK["DISTANCE_THRESHOLD_RATIO"],
-            "targetBatchSize": CROSS_CHECK["TARGET_BATCH_SIZE"], "targetLocalSteps": CROSS_CHECK["TARGET_LOCAL_STEPS"],
-            "targetOptimizer": CROSS_CHECK["TARGET_OPTIMIZER"], "targetLr": CROSS_CHECK["TARGET_LR"],
-            "targetWarmupSteps": CROSS_CHECK["TARGET_WARMUP_STEPS"]},
-        "matchmaking": mm_snapshot, "byzantineFlagCounts": dict(byzantine_flag_counts)}
-    try:
-        with open(BASE_DIR / "status.json", 'w', encoding='utf-8') as f: json.dump(status_data, f, indent=2)
-        with open(BASE_DIR / "leaderboard.json", 'w', encoding='utf-8') as f: json.dump(leaderboard_sorted, f, indent=2)
-    except Exception as e: log.error(f"❌ Failed to save json files: {e}")
-    PUB.export_static()
-    if not (push_hf and HF_ENABLED): return
-    if not status_upload_lock.acquire(blocking=False): return
-    temp_dir = None
-    try:
-        api = HfApi(token=HF_TOKEN)
-        temp_dir = Path(tempfile.mkdtemp(prefix="hf_status_", dir=str(BASE_DIR)))
-        with open(temp_dir / "status.json", 'w', encoding='utf-8') as f: json.dump(status_data, f, indent=2)
-        with open(temp_dir / "leaderboard.json", 'w', encoding='utf-8') as f: json.dump(leaderboard_sorted, f, indent=2)
-        def fmt(n):
-            if n >= 1e12: return f"{n/1e12:.1f}T"
-            if n >= 1e9: return f"{n/1e9:.1f}B"
-            if n >= 1e6: return f"{n/1e6:.1f}M"
-            if n >= 1e3: return f"{n/1e3:.1f}K"
-            return str(n)
-        badge_data = {"schemaVersion": 1, "label": "Tokens Processed", "message": fmt(total_tokens), "color": "blue"}
-        with open(temp_dir / "badge_tokens.json", 'w', encoding='utf-8') as f: json.dump(badge_data, f, indent=2)
-        operations = [
-            CommitOperationAdd(path_in_repo="status.json", path_or_fileobj=str(temp_dir / "status.json")),
-            CommitOperationAdd(path_in_repo="leaderboard.json", path_or_fileobj=str(temp_dir / "leaderboard.json")),
-            CommitOperationAdd(path_in_repo="badge_tokens.json", path_or_fileobj=str(temp_dir / "badge_tokens.json")),
-        ]
-        operations += PUB.hf_operations(temp_dir, CommitOperationAdd)
-        api.create_commit(repo_id=HF_REPO_ID, repo_type="model", operations=operations,
-            commit_message=f"chore: update stats ({badge_data['message']} tokens)")
-        log.info("✅ Uploaded status/leaderboard/badge to HF")
-    except Exception as e: log.error(f"❌ HF status upload failed: {e}")
-    finally:
-        if temp_dir is not None and temp_dir.exists(): shutil.rmtree(temp_dir, ignore_errors=True)
-        status_upload_lock.release()
-
-def hf_status_loop():
-    if not HF_ENABLED: return
-    time.sleep(60)
-    while True:
-        try: update_and_save_status(push_hf=True)
-        except Exception as e: log.error(f"❌ hf_status_loop error: {e}")
-        time.sleep(300)
-
-# ---- debounced status writer -------------------------------------------------------
-# `update_and_save_status` serialises users.json, leaderboard.json, status.json and the
-# public log.  It used to run on every submission under a global lock: with 100 peers that
-# is 100 full rewrites of a users.json that keeps growing, on the submit path, and every
-# status/admin read waited behind it.  A submission now only marks the state dirty; one
-# thread writes at most once per interval, so the cost is constant in the fleet size.
-STATUS_MIN_INTERVAL_S = 2.0
-_STATUS = {"dirty": False, "last_write": 0.0}
-
-
-def _mark_status_dirty() -> None:
-    _STATUS["dirty"] = True
-
-
-def status_writer_loop():
-    while True:
-        time.sleep(1.0)
-        try:
-            if not _STATUS["dirty"]: continue
-            now = time.time()
-            if now - _STATUS["last_write"] < STATUS_MIN_INTERVAL_S: continue
-            _STATUS["dirty"] = False
-            _STATUS["last_write"] = now
-            update_and_save_status(push_hf=False)
-        except Exception as e:
-            log.error(f"❌ status writer: {e}")
-            time.sleep(5)
+STATUS_FILES = StatusFiles(
+    BASE_DIR, stats=RUN_STATS, users=USERS, live=LIVE_CLIENTS, pools=POOLS, round_state=round_state, model=MODEL,
+    published=PUBLISHED, downloads=DOWNLOADS, flag_counts=byzantine_flag_counts, cross_check=CROSS_CHECK, matchmaking=MATCHMAKING,
+    publog=PUB, repo=HUB_REPO, api=lambda: HfApi(token=HF_TOKEN), add_file=lambda **kw: CommitOperationAdd(**kw))
 
 def emergency_save():
     # Registered from startup() only: an import (tests, tools) must never overwrite real state with defaults.
@@ -2606,7 +2503,7 @@ def emergency_save():
             USERS.save()
         CHUNKS.save()
     except Exception as e: log.error(f"emergency_save: {e}")
-    try: update_and_save_status(push_hf=False)
+    try: STATUS_FILES.write(push_hf=False)
     except Exception: pass
 
 def compute_max_allowed_norm(local_steps, rank=None):
@@ -2870,7 +2767,7 @@ def _bg_hf_upload_and_status():
         if UPLOADER.upload(retries=3): log.info("✅ HF weights synced (bg)")
         else: log.warning("❌ HF sync failed (bg)")
     except Exception as e: log.error(f"❌ BG HF upload error: {e}")
-    try: update_and_save_status(push_hf=True)
+    try: STATUS_FILES.write(push_hf=True)
     except Exception as e: log.error(f"❌ BG status update error: {e}")
 
 def round_watchdog():
@@ -2986,7 +2883,7 @@ def round_watchdog():
                     if success or loss_rejected: CHUNKS.save()
                     _pub_round_end(current_round_ending, success, loss_rejected, len(ready))
                     log.info(f"🚀 Round {round_state['current_round']} started (step {MODEL.step})")
-                    try: update_and_save_status(push_hf=False)
+                    try: STATUS_FILES.write(push_hf=False)
                     except Exception as e: log.error(f"❌ Status write error: {e}")
                     if HF_ENABLED and not loss_rejected:
                         threading.Thread(target=_bg_hf_upload_and_status, daemon=True).start()
@@ -3011,8 +2908,8 @@ def round_watchdog():
 
 threading.Thread(target=cleanup_loop, daemon=True).start()
 threading.Thread(target=round_watchdog, daemon=True).start()
-threading.Thread(target=hf_status_loop, daemon=True).start()
-threading.Thread(target=status_writer_loop, daemon=True).start()
+threading.Thread(target=STATUS_FILES.push_forever, daemon=True).start()
+threading.Thread(target=STATUS_FILES.write_forever, daemon=True).start()
 if MODEL_VERSION == "v1.7" and DATASET_REFRESH_INTERVAL_S > 0:
     threading.Thread(target=CHUNKS.refresh_forever, args=(DATASET_REFRESH_INTERVAL_S,), daemon=True).start()
 
@@ -3559,7 +3456,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                 # leaderboard.json, public log) are debounced by the status writer, so a
                 # submission's latency no longer scales with the size of users.json.
                 CHECKPOINTS.save_state()
-            _mark_status_dirty()
+            STATUS_FILES.mark_dirty()
             return {"status": "success", "globalStep": MODEL.step, "normalized": delta_metadata["normalized"],
                 "round": round_state["current_round"], "loss": loss_float, "savedPath": submitted_path}
     finally:
@@ -3774,7 +3671,7 @@ app.include_router(geo_router.router)
 app.state.coordinator = Coordinator(round_state=round_state, round_lock=shard_lock,
                                     persist_round_state=_persist_round_state, purge_user_work=_purge_user_work,
                                     persist_pool_removed=POOL_STORE.removed,
-                                    refresh_status=lambda: update_and_save_status(push_hf=False), power_config=POWER)
+                                    refresh_status=lambda: STATUS_FILES.write(push_hf=False), power_config=POWER)
 app.state.public_url = HARDEN["PUBLIC_URL"]
 app.include_router(moderation_router.router)
 app.include_router(account_admin_router.router)
@@ -4189,14 +4086,14 @@ def reload_checkpoint(step: int = -1):
             CHECKPOINTS.save()
         finally:
             if _wl is not None: _wl.release()
-    UPLOADER.sync(); update_and_save_status(push_hf=True)
+    UPLOADER.sync(); STATUS_FILES.write(push_hf=True)
     return {"status": "reloaded", "step": MODEL.step}
 
 @app.post("/api/admin/push_hf", dependencies=[Depends(require_admin)])
 def force_hf_push():
     PUBLISHED.last_upload = 0
     ok = UPLOADER.upload()
-    update_and_save_status(push_hf=True)
+    STATUS_FILES.write(push_hf=True)
     return {"status": "uploaded" if ok else "failed"}
 
 @app.post("/api/admin/promote_ema", dependencies=[Depends(require_admin)])
@@ -4230,9 +4127,9 @@ def admin_promote_ema(push: int = 1):
     if push:
         PUBLISHED.last_upload = 0
         pushed = bool(UPLOADER.upload())
-        update_and_save_status(push_hf=True)
+        STATUS_FILES.write(push_hf=True)
     else:
-        update_and_save_status(push_hf=False)
+        STATUS_FILES.write(push_hf=False)
     log.warning(f"✨ Promoted disk EMA → live weights at step {MODEL.step} (‖W‖ {norm_before:.2f} → {norm_after:.2f}, engram={engram_promoted}, pushed={pushed})")
     return {
         "status": "promoted_ema", "step": MODEL.step,
@@ -4291,9 +4188,9 @@ def admin_reset(push: int = 1):
             if _wl is not None: _wl.release()
     CHECKPOINTS.save()
     if push:
-        UPLOADER.sync(); update_and_save_status(push_hf=True)
+        UPLOADER.sync(); STATUS_FILES.write(push_hf=True)
     else:
-        update_and_save_status(push_hf=False)
+        STATUS_FILES.write(push_hf=False)
     return {"status": "reset", "pushedToHuggingFace": bool(push), "globalStep": MODEL.step}
 
 @app.post("/api/admin/reset_run", dependencies=[Depends(require_admin)])
@@ -4327,9 +4224,9 @@ def admin_reset_run(dataset: int = 1, pools_and_round: int = 1, push: int = 0):
     except Exception: pass
     CHECKPOINTS.save()
     if push:
-        UPLOADER.sync(); update_and_save_status(push_hf=True)
+        UPLOADER.sync(); STATUS_FILES.write(push_hf=True)
     else:
-        update_and_save_status(push_hf=False)
+        STATUS_FILES.write(push_hf=False)
     log.warning(f"🔁 admin reset_run: {cleared} push={bool(push)}")
     return {"ok": True, "cleared": cleared, "globalStep": MODEL.step, "pushedToHuggingFace": bool(push),
             "usersPreserved": len(USERS.db.get("users", {}))}
@@ -4405,7 +4302,7 @@ def admin_restore_from_hf(revision: str = "", step: int = -1):
     except Exception as e: log.warning(f"⚠️ Engram restore skipped: {e}")
     CHECKPOINTS.save()
     pushed = UPLOADER.upload()
-    try: update_and_save_status(push_hf=True)
+    try: STATUS_FILES.write(push_hf=True)
     except Exception as e: log.error(f"status: {e}")
     wte_norm = flat_norm(MODEL.weights[:MODEL_CONFIG["vocabSize"] * MODEL_CONFIG["dim"]])
     return {"status": "restored", "revision": revision, "step": step, "hf_step": hf_step,
@@ -4474,7 +4371,7 @@ async def startup():
             log.info("🧹 Cleared old bf16 snapshot files")
     except Exception: pass
     AVERAGE.load_counters()
-    UPLOADER.sync(); update_and_save_status(push_hf=True)
+    UPLOADER.sync(); STATUS_FILES.write(push_hf=True)
     log.info("=" * 60)
     log.info(f"🚀 CrowdGPT Coordinator on port {PORT} (v2.3 solo-rematch + optim-normalize)")
     log.info(f"⏱️  Round: {round_state['round_duration_hours']}h")

@@ -73,7 +73,7 @@ Two more, both on the submit path with 100 peers:
 * the weight stream is an **async** generator yielding 8 MB chunks through the bulk lane — a
   sync generator is driven by `iterate_in_threadpool`, which pins one request thread for the
   whole 1.3 GB response;
-* `update_and_save_status` (which rewrites `users.json`, `leaderboard.json` and the public log)
+* `StatusFiles.write` (which rewrites `users.json`, `leaderboard.json` and the public log)
   no longer runs per submission under a global lock. A submission marks the state dirty and one
   thread writes at most every 2 s, so submission latency stops scaling with `users.json`.
 
