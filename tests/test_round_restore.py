@@ -131,7 +131,7 @@ def test_closed_round_is_not_restored(tmp_path):
 
 
 def test_first_cleanup_after_a_restart_keeps_members_that_had_no_time_to_poll(tmp_path):
-    """cleanup_loop starts at import, so its first pass can come before the port is open."""
+    """The cleanup thread starts at import, so its first pass can come before the port is open."""
     old = Server(tmp_path, step=100)
     old._persist_round_state()
     old.train("p1", A, B)

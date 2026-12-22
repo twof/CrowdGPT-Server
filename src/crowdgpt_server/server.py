@@ -141,11 +141,10 @@ try:
     torch.set_num_threads(max(1, int(_CAP_N)))
     torch.set_num_interop_threads(1)
 except Exception: pass
-from fastapi import Depends, FastAPI, Request, Response, HTTPException
+from fastapi import FastAPI, Request, Response, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, JSONResponse
 import anyio
-from starlette.concurrency import run_in_threadpool
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
@@ -176,13 +175,13 @@ from crowdgpt_server.krum_stream import _parse_sparse as _parse_sparse_block
 from crowdgpt_server import pool_policy as POOL_POLICY
 from crowdgpt_server.public_log import PUB, PublicLog   # public event log + loss history
 from crowdgpt_server import bans
-from crowdgpt_server.bans import byzantine_flag_counts, expire as expire_bans
+from crowdgpt_server.bans import byzantine_flag_counts
 from crowdgpt_server.client_version import ClientVersionGate
 from crowdgpt_server.client_ip import TRUSTED_PROXY_NETS, get_client_ip, get_subnet
 from crowdgpt_server.admin import accounts as account_admin_router, geo as geo_admin_router, moderation as moderation_router, pools as pool_admin_router, rounds as round_admin_router
-from crowdgpt_server.admin import model as model_admin_router
+from crowdgpt_server.admin import disk as disk_admin_router, model as model_admin_router
 from crowdgpt_server.admin.weights import WeightAdmin
-from crowdgpt_server.admin.dependencies import Coordinator, require_admin
+from crowdgpt_server.admin.dependencies import Coordinator
 from crowdgpt_server.aggregation.anchor import Anchor
 from crowdgpt_server.aggregation.budget import RoundBudget
 from crowdgpt_server.aggregation.momentum import OuterMomentum
@@ -235,6 +234,8 @@ from crowdgpt_server.pools.waiting import WaitingClients
 from crowdgpt_server.status import router as status_router
 from crowdgpt_server.status.files import StatusFiles
 from crowdgpt_server.status.dependencies import ServerInfo
+from crowdgpt_server.storage.cleanup import Cleanup
+from crowdgpt_server.storage.usage import DiskUsage
 from crowdgpt_server.uploads import objects as object_router
 from crowdgpt_server.uploads import router as upload_router
 from crowdgpt_server.uploads.dependencies import ObjectUploads
@@ -2528,159 +2529,16 @@ RATCHET = LossRatchet(CHECKPOINTS.files, model=MODEL, checkpoints=CHECKPOINTS, c
 # ============ CHUNKED UPLOAD STATE ============
 UPLOADS = UploadSessions(UPLOAD_DIR, ttl_s=UPLOAD_TTL_SECONDS, limits=HARDEN, free_bytes=lambda: _free_disk_bytes())
 
+DISK_USAGE = DiskUsage(BASE_DIR, checkpoints=CHECKPOINT_DIR, deltas=DELTA_TEMP_DIR, upload_dir=UPLOAD_DIR, work=WORK_TMP, uploads=UPLOADS, pools=POOLS,
+                       limits=HARDEN, max_checkpoints=FL_CONFIG["MAX_CHECKPOINTS"])
+
 # ============ BACKGROUND THREADS ============
-def _dir_size(p) -> int:
-    total = 0; seen = set()
-    try:
-        for root, _d, files in os.walk(str(p)):
-            for fn in files:
-                try:
-                    st = os.lstat(os.path.join(root, fn))
-                    if (st.st_dev, st.st_ino) in seen: continue      # hard links counted once
-                    seen.add((st.st_dev, st.st_ino)); total += st.st_size
-                except OSError: pass
-    except Exception: pass
-    return total
-
-def _disk_report() -> dict:
-    gb = lambda n: round(n / 1024**3, 2)
-    try: du = shutil.disk_usage(str(CHECKPOINT_DIR)); free, tot = du.free, du.total
-    except Exception: free = tot = 0
-    parts = {"pending_deltas": _dir_size(DELTA_TEMP_DIR), "pending_uploads": _dir_size(UPLOAD_DIR),
-             "work_tmp": _dir_size(WORK_TMP), "checkpoints": _dir_size(CHECKPOINT_DIR) - _dir_size(DELTA_TEMP_DIR),
-             "hf_cache": _dir_size(CHECKPOINT_DIR / "hf_cache")}
-    with UPLOADS.lock: n_up = len(UPLOADS.by_id)
-    with pool_lock:
-        n_pd = sum(len(p.get("deltas", {})) for p in pools.values()); n_rp = sum(len(e.get("deltas", [])) for e in ready_pools)
-    return {"freeGB": gb(free), "totalGB": gb(tot), **{k + "GB": gb(v) for k, v in parts.items()},
-            "baseDirTotalGB": gb(_dir_size(BASE_DIR)), "openUploads": n_up, "deltasInPools": n_pd, "deltasReady": n_rp,
-            "limits": {"maxOpenUploads": HARDEN["MAX_OPEN_UPLOADS"], "maxCheckpoints": FL_CONFIG["MAX_CHECKPOINTS"],
-                       "minFreeUploadGB": gb(HARDEN["MIN_FREE_DISK_UPLOAD_BYTES"]), "minFreeTaskGB": gb(HARDEN["MIN_FREE_DISK_TASK_BYTES"])}}
-
-_last_disk_warn = {"t": 0.0}
-def _sweep_orphans():
-    # Never sweep while an aggregation is in flight. The watchdog captures
-    # ready_pools into a local `ready` list and immediately clears
-    # ready_pools; between that moment and the aggregator's last os.remove(),
-    # the only reference to those merged_*.bin files is the aggregator's
-    # local list — which this sweep cannot see. Skipping one 60s tick is
-    # harmless; the next sweep catches real orphans.
-    if round_state.get("is_aggregating", False):
-        return
-    now = time.time()
-    with pool_lock:
-        live = set()
-        for p in pools.values():
-            live.update(str(x) for x in p.get("deltas", {}).values())
-        for e in ready_pools:
-            for item in e.get("deltas", []):
-                live.add(str(item[0]))
-        live.update(AGG_QUEUE.in_use.keys())
-    n = 0
-    for pat in ("merged_*.bin", "tmp_*.bin"):
-        for f in DELTA_TEMP_DIR.glob(pat):
-            try:
-                # 1h → 24h. A legit round can run 4h; a merged file from
-                # 2 hours ago is not orphaned, it's a pending round result.
-                if str(f) not in live and now - f.stat().st_mtime > 24 * 3600:
-                    f.unlink(); n += 1
-            except Exception:
-                pass
-    try:
-        for f in WORK_TMP.iterdir():
-            try:
-                if f.is_file() and now - f.stat().st_mtime > 3 * 3600:
-                    f.unlink(); n += 1
-            except Exception:
-                pass
-    except Exception:
-        pass
-    try:
-        n += SNAPSHOTS.sweep(now)
-    except Exception:
-        pass
-    if n:
-        log.info(f"🧹 swept {n} orphaned temp/merge file(s)")
-    if _free_disk_bytes() < 1.5 * HARDEN["MIN_FREE_DISK_TASK_BYTES"] and now - _last_disk_warn["t"] > 600:
-        _last_disk_warn["t"] = now
-        log.warning(f"💾 LOW DISK: {_disk_report()}")
-
-def cleanup_loop():
-    while True:
-        time.sleep(FL_CONFIG["CLEANUP_INTERVAL_S"])
-        try:
-            _cleanup_tick()
-        except Exception:
-            # One bad pass (a file or dict entry vanishing mid-scan) must not stop
-            # cleanup for the life of the process.
-            log.exception("cleanup loop error; retrying next interval")
-
-def _cleanup_tick():
-    now = time.time(); now_ms = int(now * 1000)
-    # prune auth rate-limit buckets so memory stays bounded
-    AUTH_LIMITS.prune(now)
-    for key in list(active_clients.keys()):
-        if now - active_clients[key] > FL_CONFIG["IP_TIMEOUT_S"]: del active_clients[key]
-    WAITING.prune(active_clients)
-    for k in list(client_hardware.keys()):
-        hw_ls = client_hardware[k].get("last_seen", 0) if isinstance(client_hardware[k], dict) else 0
-        if now - hw_ls > 24 * 3600: del client_hardware[k]
-    for k in list(client_last_submit.keys()):
-        if now - client_last_submit[k] > 24 * 3600: del client_last_submit[k]
-    expire_bans(now)
-    task_timeout_ms = 72 * 60 * 60 * 1000
-    expired_tasks = [tid for tid, meta in list(db["tasks"].items()) if now_ms - meta.get("createdAt", now_ms) > task_timeout_ms]
-    _tbt = globals().get("tickets_by_task")
-    for tid in expired_tasks:
-        db["tasks"].pop(tid, None)
-        if isinstance(_tbt, dict): _tbt.pop(tid, None)
-    _tt = globals().get("task_tickets")
-    if isinstance(_tt, dict):
-        for k in list(_tt.keys()):
-            if now - (_tt[k].get("createdAt", now) if isinstance(_tt[k], dict) else now) > 72 * 3600:
-                _tt.pop(k, None)
-    STREAMS.forget_absent(active_clients)
-    _dl = globals().get("_DENSE_LIARS")
-    if isinstance(_dl, dict):
-        for k in list(_dl.keys()):
-            if now - _dl[k] > 24 * 3600: _dl.pop(k, None)
-    _cur_round = (globals().get("round_state") or {}).get("current_round")
-    if isinstance(_cur_round, int):
-        for _sc in (globals().get("submit_counts_client"), globals().get("submit_counts_subnet")):
-            if isinstance(_sc, dict):
-                for k in list(_sc.keys()):
-                    if isinstance(k, tuple) and len(k) >= 2 and isinstance(k[1], int) and k[1] < _cur_round - 2:
-                        _sc.pop(k, None)
-    stale_shards = [sid for sid, meta in list(db["shardMeta"].items()) if now_ms - meta.get("createdAt", 0) > FL_CONFIG["SHARD_TIMEOUT_S"] * 1000]
-    for sid in stale_shards:
-        db["shardMeta"].pop(sid, None); db["pendingSubmissions"].pop(sid, None)
-    # A stored delta whose pool died is never referenced again: an exception between the apply
-    # and its `finally`, an admin dissolve, a crash. Those were kept for 5 h regardless, which is
-    # how `pending_deltas` reached 27 GB. Anything no live pool references goes after 30 min.
-    with pool_lock:
-        _live = set()
-        for _p in pools.values():
-            _live.update(str(x) for x in _p.get("deltas", {}).values())
-        for _e in ready_pools:
-            for _it in _e.get("deltas", []):
-                _live.add(str(_it[0]))
-        _queued = set(AGG_QUEUE.in_use)      # can wait longer than 5 h behind a backlog
-    _tn = time.time()
-    for f in DELTA_TEMP_DIR.glob("delta_*.bin"):
-        try:
-            _age = _tn - f.stat().st_mtime
-            if str(f) in _queued: continue
-            if _age > 18000 or (_age > 1800 and str(f) not in _live): f.unlink()
-        except FileNotFoundError:
-            pass  # removed by aggregation between glob and stat
-    UPLOADS.expire()
-    try: _sweep_orphans()
-    except Exception as e: log.error(f"orphan sweep error: {e}")
-    try: LIFECYCLE.tick()
-    except Exception as e: log.error(f"pool cleanup error: {e}")
-    if expired_tasks or stale_shards:
-        log.info(f"🧹 GC: cleaned {len(expired_tasks)} tasks + {len(stale_shards)} shards")
-    gc.collect(); _trim_heap()
+CLEANUP = Cleanup(
+    deltas=DELTA_TEMP_DIR, work=WORK_TMP, usage=DISK_USAGE, free_disk=lambda: _free_disk_bytes(), pools=POOLS, queue=AGG_QUEUE, live=LIVE_CLIENTS,
+    waiting=WAITING, uploads=UPLOADS, snapshots=SNAPSHOTS, streams=STREAMS, lifecycle=LIFECYCLE, auth_limits=AUTH_LIMITS,
+    db=db, tickets=task_tickets, tickets_by_task=tickets_by_task, round_state=round_state,
+    last_seen=[client_last_submit, _DENSE_LIARS], per_round=[submit_counts_client, submit_counts_subnet],
+    config=FL_CONFIG, trim_heap=_trim_heap)
 
 def _bg_hf_upload_and_status():
     if not _mem_guard(2.0, "HF weights upload"):
@@ -2829,7 +2687,7 @@ def round_watchdog():
             import traceback; traceback.print_exc()
             time.sleep(10)
 
-threading.Thread(target=cleanup_loop, daemon=True).start()
+threading.Thread(target=CLEANUP.run_forever, daemon=True).start()
 threading.Thread(target=round_watchdog, daemon=True).start()
 threading.Thread(target=STATUS_FILES.push_forever, daemon=True).start()
 threading.Thread(target=STATUS_FILES.write_forever, daemon=True).start()
@@ -3613,6 +3471,8 @@ app.state.weight_admin = WeightAdmin(
     queue_lock=AGG_QUEUE.lock, shard_lock=shard_lock, weights_lock=weights_lock, stats_lock=stats_lock,
     drop_cache=_drop_page_cache, trim_heap=_trim_heap)
 app.include_router(model_admin_router.router)
+app.state.disk_usage = DISK_USAGE
+app.include_router(disk_admin_router.router)
 app.state.model_files = CHECKPOINTS.files
 app.state.loss_ratchet = RATCHET
 app.include_router(evaluation_router.router)
@@ -3981,11 +3841,6 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
     return StreamingResponse(STREAMS.stream(metadata, format, client_key, target_step=pool.get("base_step")),
         media_type="application/octet-stream", headers=headers)
 
-
-# ============ ADMIN ROUTES ============
-@app.get("/api/admin/disk", dependencies=[Depends(require_admin)])
-async def admin_disk():
-    return await run_in_threadpool(_disk_report)
 
 # ============ STARTUP ============
 @app.on_event("startup")
