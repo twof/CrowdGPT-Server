@@ -119,7 +119,7 @@ def _ask_for(base):
 
 
 def _reset_pool():
-    server.BUDGET.estimate = 1.0          # one pool of N tokens -> pool_w == N
+    server.BUDGET.estimate, server.BUDGET.spent = 1.0, 0.0      # a new round, where one pool of N tokens -> pool_w == N
     server.pools.clear()
     del server.ready_pools[:]
     server.pools["p1"] = {"pool_id": "p1", "clients": [CLIENT_KEY, "ck-other"],
