@@ -28,6 +28,7 @@ from crowdgpt_server.aggregation.weighting import round_ref_steps, step_scale
 from crowdgpt_server.deltas.files import delta_opt_steps, pool_delta_stats
 from crowdgpt_server.deltas.merge import DeltaMerger
 from crowdgpt_server.krum_stream import open_delta
+from crowdgpt_server.deltas.files import read_metadata  # noqa: E402
 from crowdgpt_server.memory import drop_page_cache  # noqa: E402
 from crowdgpt_server.model.init import expected_init_norm  # noqa: E402
 from crowdgpt_server.model.layout import calculate_model_size, flat_ln_slices  # noqa: E402
@@ -454,7 +455,7 @@ class AggregationV2Test(unittest.TestCase):
         write_delta(b, [2.0] * MODEL_SIZE, opt_steps=2)
         # the file headers carry token counts, so strip them to force the "no metadata" path
         for p in (a, b):
-            md = server.read_metadata(p)
+            md = read_metadata(p)
             md.pop("tokensProcessed", None)
             md["tokens"] = 0
             hdr = json.dumps(md).encode()
@@ -573,7 +574,7 @@ class AggregationV2Test(unittest.TestCase):
         merger = DeltaMerger(Path(self.tmp), model_size=MODEL_SIZE, engram_dim=ENG_DIM, engram_buckets=ENG_BUCKETS, drop_cache=lambda path: None)
         merged = merger.merge("poolM", [(a, 0.5), (b, 0.5)])
         self.assertIsNotNone(merged)
-        md = server.read_metadata(merged)
+        md = read_metadata(merged)
         self.assertEqual(md["optimizerSteps"], 2)
         self.assertEqual(md["tokens"], 2_000_000)
         self.assertGreater(md["delta_norm"], 0)

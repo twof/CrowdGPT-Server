@@ -31,6 +31,7 @@ import torch
 from fastapi import HTTPException
 
 from crowdgpt_server import server
+from crowdgpt_server.deltas.files import read_metadata
 from crowdgpt_server.krum_stream import open_delta
 
 PROD_MODEL_SIZE = 657_787_392
@@ -167,7 +168,7 @@ def part1_real_path():
     spath = server.pools["p1"]["deltas"][CLIENT_KEY]
     sparse_stored = os.path.getsize(spath)
     df = open_delta(spath, n)
-    md = server.read_metadata(spath)
+    md = read_metadata(spath)
     _aggregate(spath, tokens=1)
     w_sparse = server.MODEL.weights.clone()
     md_norm = float(md["delta_norm"])

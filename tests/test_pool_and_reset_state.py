@@ -1,7 +1,7 @@
 """Pool matching: who may share a pool, and what a ban or a restart leaves of it."""
 
-import ast
-import os
+import json
+import struct
 import tempfile
 import threading
 import time
@@ -10,24 +10,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from crowdgpt_server.pools.waiting import WaitingClients
+from crowdgpt_server.admin.purge import WorkPurge
 from crowdgpt_server.pools.compat import Compatibility
+from crowdgpt_server.pools.state import PoolState
 from pool_services import matchmaker
-from server_source import SERVER_PY as SERVER
-TREE = ast.parse(SERVER.read_text(encoding="utf-8"))
-
-
-def _function(name):
-    for node in TREE.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
-            node.decorator_list = []
-            return node
-    raise AssertionError(f"{name} not found in server.py")
-
-
-def _load(names, ns):
-    module = ast.Module(body=[_function(n) for n in names], type_ignores=[])
-    exec(compile(module, str(SERVER), "exec"), ns)
-    return ns
 
 
 def _sig(engram):
@@ -91,19 +77,15 @@ class BanFreesPoolSeatTest(unittest.TestCase):
         }
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         mine, other, in_pool = tmp / "mine", tmp / "other", tmp / "in_pool"
-        for f in (mine, other, in_pool): f.write_text("delta")
+        in_pool.write_text("delta")
         pools["busy"]["deltas"]["user:u1"] = str(in_pool)
         round_state = {"pending_deltas": [str(mine), str(other)]}
-        ns = {
-            "os": os, "shard_lock": threading.Lock(), "pool_lock": threading.Lock(),
-            "round_state": round_state,
-            "read_metadata": lambda p: {"nodeKey": "user:u1" if p == str(mine) else "user:u2"},
-            "pools": pools, "client_pool_map": {"user:u1": "pair", "user:u2": "pair"},
-            "user_id_from_key": lambda k: k.split(":", 1)[1],
-            "POOL_STORE": SimpleNamespace(removed=removed.append, joined=lambda pool, c: joined.append(c)),
-        }
-        _load(("_purge_user_work",), ns)
-        self.assertEqual(ns["_purge_user_work"]("u1"), 2)
+        for f, key in ((mine, "user:u1:dev:laptop"), (other, "user:u2")):
+            header = json.dumps({"nodeKey": key}).encode()
+            f.write_bytes(struct.pack("<I", len(header)) + header)
+        state = PoolState(by_id=pools, by_client={"user:u1": "pair", "user:u2": "pair"})
+        purge = WorkPurge(state, round_state, store=SimpleNamespace(removed=removed.append, joined=lambda pool, c: joined.append(c)), lock=threading.RLock())
+        self.assertEqual(purge.purge("u1"), 2)
         self.assertEqual(round_state["pending_deltas"], [str(other)])
         self.assertEqual([f.exists() for f in (mine, other, in_pool)], [False, True, False])
         self.assertEqual(pools["busy"]["deltas"], {})
@@ -111,7 +93,7 @@ class BanFreesPoolSeatTest(unittest.TestCase):
         self.assertEqual(removed, ["solo"])
         self.assertEqual(pools["pair"]["clients"], ["user:u2"])
         self.assertEqual(joined, ["user:u2"])
-        self.assertEqual(ns["client_pool_map"], {"user:u2": "pair"})
+        self.assertEqual(state.by_client, {"user:u2": "pair"})
         self.assertEqual(pools["busy"]["clients"], ["user:u3"])
 
 

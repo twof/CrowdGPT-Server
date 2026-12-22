@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "CrowdGPT"))
 from aggregation_step import aggregate
 from crowdgpt_server import krum_stream, server  # noqa: E402
 from crowdgpt_server.aggregation.budget import RoundBudget  # noqa: E402
-from crowdgpt_server.deltas.files import pool_delta_stats, stored_norm  # noqa: E402
+from crowdgpt_server.deltas.files import pool_delta_stats, read_metadata, stored_norm  # noqa: E402
 from crowdgpt_server.krum_stream import open_delta  # noqa: E402
 from crowdgpt_server.model.state import ModelState  # noqa: E402
 from crowdgpt_server.pools.state import PoolState  # noqa: E402
@@ -195,7 +195,7 @@ class UploadToAggregationTest(unittest.TestCase):
         deltas = server.pools["p1"]["deltas"]
         self.assertIn(CLIENT_KEY, deltas)
         path = deltas[CLIENT_KEY]
-        md = server.read_metadata(path)
+        md = read_metadata(path)
         self.assertEqual(md["optimizerSteps"], 2)
         self.assertEqual(md["accum"], 250)
         self.assertEqual(md["localSteps"], 500)
@@ -540,7 +540,7 @@ class UploadToAggregationTest(unittest.TestCase):
             f.write(gzip.compress(new))
         server.PROCESSOR.unpack(path, "127.0.0.1", CLIENT_KEY, _Req(), None)
         dpath = server.pools["p1"]["deltas"][CLIENT_KEY]
-        md = server.read_metadata(dpath)
+        md = read_metadata(dpath)
         self.assertNotIn("optimizerSteps", md)     # never invented
         os.remove(dpath)
 
@@ -563,7 +563,7 @@ class UploadToAggregationTest(unittest.TestCase):
         big = [4000.0] + [0.0] * (MODEL_SIZE - 1)
         self._submit(big, opt_steps=2, accum=250)
         dpath = server.pools["p1"]["deltas"][CLIENT_KEY]
-        md = server.read_metadata(dpath)
+        md = read_metadata(dpath)
         self.assertEqual(md["optimizerSteps"], 2)
         self.assertEqual(md["accum"], 250)
         os.remove(dpath)
@@ -637,7 +637,7 @@ class UploadToAggregationTest(unittest.TestCase):
             raw = f.read(df.base_bytes)
         count = struct.unpack("<II", raw[4:12])[0]
         self.assertEqual(count, 1)                       # one entry, summed
-        md = server.read_metadata(dpath)
+        md = read_metadata(dpath)
         self.assertEqual(md["baseCount"], 1)
         # the recorded norm is the norm of the vector that will be applied (3.0), not of the
         # entry list it arrived as (sqrt(5) = 2.24)
