@@ -6,7 +6,7 @@ from fastapi import Depends, Request
 
 
 async def get_leaderboard_file(request: Request) -> Path:
-    """leaderboard.json, which the status writer refreshes (server.py: update_and_save_status)."""
+    """leaderboard.json, which StatusFiles writes (status/files.py)."""
     return request.app.state.leaderboard_file
 
 
