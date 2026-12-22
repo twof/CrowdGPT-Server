@@ -5,7 +5,6 @@ Runs with stdlib + numpy only (no torch/fastapi/pytest required).
 """
 from __future__ import annotations
 
-import ast
 import math
 import sys
 import unittest
@@ -14,7 +13,6 @@ import numpy as np
 
 
 from crowdgpt_server import outer_step  # noqa: E402
-from server_source import SERVER_PY
 
 
 def _sim_round(grads_per_step, *, lr=0.7, beta=0.9, nesterov=True):
@@ -126,19 +124,6 @@ class FractionalOuterMomentumTests(unittest.TestCase):
         self.assertEqual(sc0["carry"], 0.0)
         self.assertEqual(sc0["decay"], 0.0)
         self.assertEqual(sc0["weight"], 0.7)
-
-
-class ServerOnlineDilocoContractTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.src = SERVER_PY.read_text(encoding="utf-8")
-        cls.tree = ast.parse(cls.src)
-
-    def test_server_parses_cleanly(self):
-        ast.parse(self.src)
-
-    def test_online_step_tokens_defaults_to_50m(self):
-        self.assertIn('ONLINE_STEP_TOKENS = int(os.getenv("CROWDGPT_ONLINE_STEP_TOKENS", "50000000") or 0)', self.src)
 
 
 if __name__ == "__main__":

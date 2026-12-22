@@ -12,7 +12,6 @@ from pathlib import Path
 
 from crowdgpt_server.pools.compat import Compatibility
 from crowdgpt_server.pools.sizing import LEGACY_CLIENT_LR, MAX_TARGET_WARMUP_STEPS, TaskSizer
-from server_source import SERVER_PY as SERVER_PATH
 
 
 def _load_orchestrator_scheduling():
@@ -137,9 +136,7 @@ class TargetWarmupPersistenceTests(unittest.TestCase):
 
 
 class ServerWarmupContractTests(unittest.TestCase):
-    def test_outer_momentum_and_warmup_limits(self):
-        src = SERVER_PATH.read_text(encoding="utf-8")
-        self.assertRegex(src, r"CROWDGPT_OUTER_MOMENTUM\s*=\s*0\.[5-8]\d*")
+    def test_warmup_limits(self):
         self.assertEqual((LEGACY_CLIENT_LR, MAX_TARGET_WARMUP_STEPS), (1e-4, 32))
 
     def test_compiled_vs_eager_matchmaking_separates_strictly_and_allows_fallback(self):

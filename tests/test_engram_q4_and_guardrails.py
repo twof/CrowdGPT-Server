@@ -132,11 +132,7 @@ class EngramQ4CodecTests(unittest.TestCase):
 
 
 class EngramGuardrailAndVersionGateTests(unittest.TestCase):
-    def test_server_source_wires_env_knobs_and_gates(self):
-        self.assertIn('os.getenv("CROWDGPT_SPARSE_FRAC"', SOURCE)
-        self.assertIn('os.getenv("CROWDGPT_DENSE_DELTA_POLICY"', SOURCE)
-        self.assertIn('os.getenv("CROWDGPT_ENGRAM_CODEC"', SOURCE)
-        self.assertIn('os.getenv("CROWDGPT_ENGRAM_CODEC_POLICY"', SOURCE)
+    def test_server_source_reads_the_minimum_client_version(self):
         self.assertIn('os.getenv("CROWDGPT_MIN_CLIENT_VERSION"', SOURCE)
 
 

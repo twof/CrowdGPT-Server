@@ -156,8 +156,14 @@ from crowdgpt_server.public_log import PUB, PublicLog   # public event log + los
 from crowdgpt_server import bans
 from crowdgpt_server.bans import byzantine_flag_counts
 from crowdgpt_server.client_version import ClientVersionGate
+from crowdgpt_server.config.aggregation import (AGG_CHECKPOINT_EVERY, CROWDGPT_AGG_MODE, CROWDGPT_GATE_FALLBACK, CROWDGPT_MAX_STALE_STEPS,
+                                                CROWDGPT_OUTER_MOMENTUM, CROWDGPT_WEIGHT_EMA_DECAY, CROWDGPT_WEIGHT_EMA_MIN_DT,
+                                                CROWDGPT_WTE_OUTER_MOMENTUM, ROUND_WEIGHT_BUDGET, TARGET_TOKENS_PER_ROUND, evict_below_gb,
+                                                online_max_batch, online_step_tokens, stale_damp_half_steps)
+from crowdgpt_server.config.codecs import delta_codecs
 from crowdgpt_server.config.crosschecks import cross_check_settings, pool_bf16, two_delta_limits
 from crowdgpt_server.config.env import env_float, env_int
+from crowdgpt_server.config.hub import HF_UPLOAD_INTERVAL_HOURS, dataset_repo_id, hub_repo_id, hub_settings
 from crowdgpt_server.config.limits import (MAX_CHUNK_BYTES, MAX_CHUNKS, MAX_DECOMPRESSED_BYTES, MAX_DIRECT_BODY_BYTES, MAX_SUBMIT_HEADER_BYTES,
                                             MAX_TOTAL_UPLOAD_BYTES, client_limits, upload_ttl_s)
 from crowdgpt_server.config.matchmaking import matchmaking_settings, power_settings, round_end
@@ -230,7 +236,7 @@ from crowdgpt_server.storage.usage import DiskUsage
 from crowdgpt_server.tasks import router as task_router
 from crowdgpt_server.tasks.dispatch import TaskDispatcher
 from crowdgpt_server.tasks.payload import TaskPayload
-from crowdgpt_server.tasks.requirements import CodecGate, DeltaCodecs
+from crowdgpt_server.tasks.requirements import CodecGate
 from crowdgpt_server.tasks.tickets import TaskTickets
 from crowdgpt_server.traffic import ControlPlaneTraffic, Refusals
 from crowdgpt_server.uploads import objects as object_router
@@ -304,13 +310,7 @@ HF_TOKEN = ""
 # A token written above wins. Left empty, HF_TOKEN from the environment is used
 # (README, docker-compose.yml).
 HF_TOKEN = HF_TOKEN or os.getenv("HF_TOKEN", "")
-HF_REPO_ID = os.getenv("CROWDGPT_HF_REPO_ID") or (
-    "CrowdGPT/Crowd-v1.7" if MODEL_VERSION == "v1.7" else "Vxtzq/Crowd-v1.6"
-)
-DATASET_REPO_ID = os.getenv("CROWDGPT_DATASET_REPO_ID") or (
-    "CrowdGPT/CrowdGPT-v2-600B" if MODEL_VERSION == "v1.7" else "Vxtzq/CrowdGPT"
-)
-HF_UPLOAD_INTERVAL_HOURS = 2
+HF_REPO_ID, DATASET_REPO_ID = hub_repo_id(MODEL_VERSION), dataset_repo_id(MODEL_VERSION)
 HF_ENABLED = HF_AVAILABLE and bool(HF_TOKEN)
 # The literal is the source of truth: an unset CROWDGPT_ADMIN_SECRET used to resolve this to
 # "" through `os.getenv(...) or ADMIN_SECRET`, and every /admin call answered 403.
@@ -321,128 +321,11 @@ ADMIN_SECRET = ADMIN_SECRET or os.getenv("CROWDGPT_ADMIN_SECRET", "")
 os.environ.setdefault("CROWDGPT_TRUSTED_PROXIES", "127.0.0.1/32,::1/128")
 
 # ============ AGGREGATION MODE ============
-# "round"  : one update per round, the N deltas of the round are token-averaged into it
-#            (the historical behaviour).  With ~117 deltas x 500 optimizer steps per round
-#            that collapses ~58 500 AdamW steps into a single update.
-# "online" : one update per completed pool, so the same deltas become ~117 updates.  Each
-#            pool is scaled by tokens_pool / TARGET_TOKENS_PER_ROUND, so SERVER_LR keeps the
-#            same meaning in both modes and the per-round distance stays comparable.
-CROWDGPT_AGG_MODE = "online"
-
-# Outer momentum, as DiLoCo defines it (outer_step.streaming_scales).  The algebra is:
-#     w += carry * v                       # once, at the start of every update
-#     v *= decay                           # beta: preserves velocity EMA v_t = beta*v_{t-1} + g_t
-#     per delta: w += weight * eff * d ; v += buffer * eff * d      # buffer = -1
-# With carry = -lr*beta^2, decay = beta, weight = lr*(1+beta), that matches PyTorch
-# SGD(lr, momentum=beta, nesterov=True) exactly.  Note: server.py and outer_step.py must be
-# deployed together (an outdated outer_step.py without `decay` previously raised KeyError).
-# 0.5 (~2.0x steady-state gain, lr_eff=1.40 at lr=0.7) delivers ~2x faster progress than 0.0
-# while avoiding delayed-gradient valley-wall overshoot when online pools arrive with HF lag.
-CROWDGPT_OUTER_MOMENTUM = 0.5
-# Keep outer_momentum.f32 warm in Linux page cache (~1.56 GiB trunk) while available RAM stays
-# above this threshold. Evicting + synchronously flushing 1.56 GiB on every single online step
-# throttled VPS disk IOPS to ~15 MB/s (~199 s/step). Set higher (e.g. 99) to force eviction.
-
-# Max queued online pools coalesced into a single AGGREGATION.run() call when busy.
-
-
-# Decoupled outer momentum for the leading tied embedding table (`wte`, first vocabSize*dim
-# params). With a 151k multilingual vocab, wte receives dense coherent softmax drift and ate
-# 96.9% of update energy under beta=0.85 while the 24-layer trunk got 3.1%. Setting this to 0.0
-# keeps Nesterov momentum on the trunk (0.7) while removing momentum overshoot on wte.
-# Override via CROWDGPT_WTE_OUTER_MOMENTUM (float in [0, 0.99], or "inherit" to match trunk).
-CROWDGPT_WTE_OUTER_MOMENTUM = 0.0
-
-# Disk-backed exponential moving average (EMA) of weights + engram for clean evals/releases.
-# Uses continuous-time fractional-step decay (`d_eff = decay ** step_fraction`), matching
-# `outer_step.py`: at 0.95 per 50M-token outer step the half-life is ~13.5 outer steps (~675M
-# tokens / ~4h), smoothing online single-pool & domain-shard valley-wall bouncing with 0 GB
-# fixed RAM (streamed via chunked file I/O, no mmap). Set to 0 to disable.
-CROWDGPT_WEIGHT_EMA_DECAY = 0.95
-# Minimum accumulated effective step fraction before streaming an EMA disk pass in online
-# mode (0.5 = ~25M tokens / ~10 pools, 27 samples per half-life; cuts disk I/O 10x vs updating
-# on every ~0.05-step pool). Override via CROWDGPT_WEIGHT_EMA_MIN_DT (0 updates every step).
-CROWDGPT_WEIGHT_EMA_MIN_DT = 0.5
-
-# Fixed token budget representing ONE full DiLoCo outer step (dt = 1.0) in online mode
-# (default 50M tokens = ~400 true DiLoCo outer steps per 20B tokens, using server-assigned
-# pool token bounds). Set CROWDGPT_ONLINE_STEP_TOKENS=0 to fall back to the legacy adaptive
-# round-EMA denominator (BUDGET.estimate) + ROUND_WEIGHT_BUDGET cap.
-ONLINE_STEP_TOKENS = int(os.getenv("CROWDGPT_ONLINE_STEP_TOKENS", "50000000") or 0)
-
-# Denominator for the legacy adaptive online per-pool scale (when ONLINE_STEP_TOKENS == 0).
-TARGET_TOKENS_PER_ROUND = 200_000_000
-
-# How far ONE round may move the model, in "rounds of work".  The round's estimate is the PREVIOUS
-# round's token count, so a fleet that grows makes sum(pool_w) exceed 1.0 — measured at 2.634
-# on 2026-12-02, i.e. the model moved 2.6x per round while SERVER_LR said 1x.  Two
-# consequences: the LR stopped being a rate, and the momentum carry fired 2.6x too often.
-# Above ~1.25 you must lower SERVER_LR by the same factor or you are back where you started.
-ROUND_WEIGHT_BUDGET = 1.0
+ONLINE_STEP_TOKENS = online_step_tokens()
 BUDGET = RoundBudget(CHECKPOINT_DIR / "round_tokens.json", target=TARGET_TOKENS_PER_ROUND, limit=ROUND_WEIGHT_BUDGET)
 BUDGET.load()
 
-# How many online updates a client's ticket may lag behind before it is refused.  Without
-# this, advancing MODEL.step per update invalidates every in-flight ticket and the whole
-# fleet gets 403 "base_weights_changed".
-CROWDGPT_MAX_STALE_STEPS = 64
-
 POOL_LAG = PoolLag(CROWDGPT_MAX_STALE_STEPS)
-
-# In online mode CHECKPOINTS.save_step() would otherwise write 4 GB per update.
-AGG_CHECKPOINT_EVERY = 10
-
-# What an unmeasured round does with its deltas. "legacy" runs the geometric gate, which needs
-# no model: a two-delta pool is compared member against member and a pair that agrees within
-# 10% of the smaller norm is kept; anything that diverges more is discarded. That is the
-# historical cross-check, and it stays in force when no replay evaluator is registered.
-CROWDGPT_GATE_FALLBACK = "legacy"
-
-# ---- what the clients should ship -------------------------------------------------
-# Announced in every task payload (`crossCheck.targetDeltaCodec`, `targetSparseFrac`), so a
-# fleet of volunteers does not each need CROWDGPT_DELTA_CODEC set on the machine. A dense bf16
-# delta is 1.26 GB; at this density the same delta is ~48 MB, written once.
-#
-# 0.03125 = 1/32 is the density SparseLoCo actually measures, not a round number we picked.
-# arXiv 2508.15706 Table 1 (512M, R=8, H=15) sweeps dyadic densities and the result is NOT
-# monotone: 0.78% (1/128) gives loss 2.79 -- *worse* than dense DiLoCo's 2.76 -- while 3.12%
-# (1/32) gives 2.70, better than dense, for 17.21 MB against 512.40 MB. Anything between those
-# two (2%, say) was never evaluated, so the documented operating point is the one to ship.
-#
-# A client whose own env sets CROWDGPT_DELTA_CODEC keeps its value; "off" makes the fleet ship
-# dense again.
-CLIENT_CODEC = "sparse"
-try:
-    _sf_env = float(os.getenv("CROWDGPT_SPARSE_FRAC", "0.0625"))
-    CLIENT_SPARSE_FRAC = _sf_env if (math.isfinite(_sf_env) and 0.0 < _sf_env <= 1.0) else 0.0625
-except Exception:
-    CLIENT_SPARSE_FRAC = 0.0625
-
-# What the coordinator does with a delta that arrives DENSE while it is asking for sparse.
-#
-#   "reject"     answer 426. Right for a 100-client deployment on a 150 GB disk, and what the
-#                2026-12-01 rollout did. Measured cost over 24 h: 176 refusals across 8 peers,
-#                one of them retrying for twelve hours — every one of those was a full training
-#                cycle discarded, and it is what left pools sitting at 1/2 and 1/3. The disk
-#                budget it was protecting is not real here: 5.2 TB free.
-#   "deprecated" accept it, aggregate it exactly like any other delta, and mark it deprecated:
-#                recorded in the delta metadata, counted, published, logged. The peer's work
-#                counts and the upgrade stays a nudge instead of a veto.
-DENSE_DELTA_POLICY = (os.getenv("CROWDGPT_DENSE_DELTA_POLICY", "deprecated") or "deprecated").strip().lower()
-if DENSE_DELTA_POLICY not in ("reject", "deprecated"): DENSE_DELTA_POLICY = "deprecated"
-
-# Engram delta tail wire codec:
-#   "q4"    4-bit per-128-block symmetric [-7, +7] with fp16 block scales (~792 B/row at d=1536,
-#           3.88x smaller raw / ~2.2-3.8x smaller gzipped than bf16, cos ~0.994).
-#   "bf16"  raw bfloat16 rows (3072 B/row, legacy format).
-# Announced in `/fl/task` as `crossCheck.targetEngramCodec`. Clients <= 4.23 ignore it and keep
-# sending bf16. With ENGRAM_CODEC_POLICY="prefer" (default) both q4 and bf16 are accepted so
-# rolling upgrades never break; switch CROWDGPT_ENGRAM_CODEC_POLICY=reject once the fleet updates
-# to refuse legacy bf16 engram senders with HTTP 426 (which triggers client auto-update).
-CLIENT_ENGRAM_CODEC = (os.getenv("CROWDGPT_ENGRAM_CODEC", "q4") or "q4").strip().lower()
-if CLIENT_ENGRAM_CODEC not in ("q4", "bf16"): CLIENT_ENGRAM_CODEC = "q4"
-ENGRAM_CODEC_POLICY = (os.getenv("CROWDGPT_ENGRAM_CODEC_POLICY", "prefer") or "prefer").strip().lower()
-if ENGRAM_CODEC_POLICY not in ("prefer", "reject"): ENGRAM_CODEC_POLICY = "prefer"
 
 # ============ MODEL ============
 MODEL_CONFIG = dict(MODEL_PRESETS[MODEL_VERSION])
@@ -516,12 +399,7 @@ FL_CONFIG = training_settings()
 ROUND_CONFIG = round_settings()
 
 # ============ HARDENING ============
-ONLINE_AGG_MAX_BATCH = max(1, env_int("CROWDGPT_ONLINE_AGG_MAX_BATCH", 8))
-OUTER_MEMMAP_EVICT_BELOW_GB = env_float("CROWDGPT_OUTER_EVICT_BELOW_GB", 3.5)
-# Smooth async staleness damping for online pools: scale = 1 / (1 + lag_steps / half_steps).
-# At 32, a fresh pool (lag 0..4) keeps 89-100% weight while a severely stale pool (lag 64..107)
-# is damped to 23-33% so stale gradients cannot compound into runaway overshoot. Set 0 to disable.
-STALE_DAMP_HALF_STEPS = env_float("CROWDGPT_STALE_DAMP_HALF_STEPS", 32.0)
+STALE_DAMP_HALF_STEPS = stale_damp_half_steps()
 HARDEN = client_limits(tokens_per_sample=DATASET_CONFIG["tokensPerSample"], public_url=CROWDGPT_PUBLIC_URL)
 # Deliberately NOT re-reading CROWDGPT_ADMIN_SECRET here: ADMIN_SECRET is resolved once,
 # next to its literal, and a literal that is filled in is never replaced by the environment.
@@ -625,8 +503,7 @@ CLIENT_VERSIONS = ClientVersionGate(CHECKPOINT_DIR / "min_client_version.json",
                                     block_unversioned=os.getenv("CROWDGPT_BLOCK_UNVERSIONED", "1") == "1")
 EMB_SHARED_AT = os.getenv("CROWDGPT_EMB_SHARED_AT", "2026-12-05T18:00:00Z")
 
-CODEC_GATE = CodecGate(DeltaCodecs(base=CLIENT_CODEC, sparse_frac=CLIENT_SPARSE_FRAC, dense_policy=DENSE_DELTA_POLICY,
-                                   engram=CLIENT_ENGRAM_CODEC, engram_policy=ENGRAM_CODEC_POLICY))
+CODEC_GATE = CodecGate(delta_codecs())
 
 # ============ SUBNET HELPERS ============
 def ban_subnet(ip: str, reason: str, hours: int = 24):
@@ -687,10 +564,10 @@ AGGREGATION = AggregationStep(
     momentum=MOMENTUM, budget=BUDGET, anchor=ANCHOR, lag=POOL_LAG, snapshots=SNAPSHOTS, checkpoints=CHECKPOINTS, average=AVERAGE, publog=PUB,
     shard_lock=shard_lock, weights_lock=weights_lock, stats_lock=stats_lock,
     online=CROWDGPT_AGG_MODE == "online", step_tokens=ONLINE_STEP_TOKENS, stale_half_steps=STALE_DAMP_HALF_STEPS,
-    checkpoint_every=AGG_CHECKPOINT_EVERY, evict_below_gb=OUTER_MEMMAP_EVICT_BELOW_GB,
+    checkpoint_every=AGG_CHECKPOINT_EVERY, evict_below_gb=evict_below_gb(),
     mem_guard=mem_guard, available_gb=available_gb, trim_heap=MEMORY.trim_heap)
 AGG_QUEUE = AggregationQueue(POOLS, scheduling=ORCH.scheduling if ORCH is not None else None, model=MODEL,
-                             apply=AGGREGATION.run, wait_idle=STREAMS.wait_idle, max_batch=ONLINE_AGG_MAX_BATCH)
+                             apply=AGGREGATION.run, wait_idle=STREAMS.wait_idle, max_batch=online_max_batch())
 COMPLETION = PoolCompletion(POOLS, cross_checks=CROSS_CHECKS, verdicts=VERDICTS, merger=MERGER, queue=AGG_QUEUE, store=POOL_STORE,
                             times=POOL_TIMES, publog=PUB, online=CROWDGPT_AGG_MODE == "online", model_size=MODEL_SIZE,
                             cross_check=CROSS_CHECK, power=POWER)
@@ -708,28 +585,17 @@ LIFECYCLE = PoolLifecycle(POOLS, LIVE_CLIENTS, rescue=RESCUE, activate=ACTIVATOR
 # ============ HUGGINGFACE UPLOAD ============
 PUBLISHED = PublicationState()
 
-# Allow serving HF weights across multi-step online intervals (default 128 gives ample margin
-# above 40-step HF uploads so clients never fall back to 2 GB coordinator streams during upload).
-HF_STALE_STEPS = max(0, env_int("CROWDGPT_HF_STALE_STEPS", 128))
+HUB_SETTINGS = hub_settings()
 HUB_REPO = HubRepository(HF_REPO_ID, enabled=HF_ENABLED)
-DOWNLOADS = WeightDownloads(HUB_REPO, published=PUBLISHED, model=MODEL, snapshots=SNAPSHOTS, max_lag=HF_STALE_STEPS)
-# Routine HF uploads push only bf16 (2 GB, 3x faster & smaller); fp32 (4 GB) archives every 24h
-# by default (0 = every upload, <0 = never).
-HF_FP32_UPLOAD_HOURS = env_float("CROWDGPT_HF_FP32_UPLOAD_HOURS", 24.0)
-WEIGHT_EMA_UPLOAD_HOURS = env_float("CROWDGPT_WEIGHT_EMA_UPLOAD_HOURS", 6.0)
-# Periodic lightweight bf16 HF sync in online mode so clients never train 60-107 steps behind
-# live weights between 3h round boundaries. Cooldown (default 25 min) caps commit rate.
-HF_UPLOAD_MAX_STEPS = max(0, env_int("CROWDGPT_HF_UPLOAD_STEPS", 20))
-HF_UPLOAD_MIN_INTERVAL_S = max(60.0, env_float("CROWDGPT_HF_UPLOAD_MIN_MINUTES", 25.0) * 60.0)
-BLOCK_COORDINATOR_WEIGHT_STREAMS = os.getenv("CROWDGPT_BLOCK_COORDINATOR_WEIGHT_STREAMS", "0") == "1"
+DOWNLOADS = WeightDownloads(HUB_REPO, published=PUBLISHED, model=MODEL, snapshots=SNAPSHOTS, max_lag=HUB_SETTINGS.stale_steps)
 MODEL_SPEC = ModelSpec(version=MODEL_VERSION, config=MODEL_CONFIG, size=MODEL_SIZE, engram_size=ENG_PARAMS, engram_dim=ENG_DIM)
 UPLOADER = WeightUploader(
     repo=HUB_REPO, downloads=DOWNLOADS, published=PUBLISHED, api=lambda: HfApi(token=HF_TOKEN),
     model=MODEL, spec=MODEL_SPEC, looped=is_v17_config(MODEL_CONFIG), engram_buckets=ENG_NUM_BUCKETS, average=AVERAGE,
     latest_checkpoint=PATHS.latest_checkpoint, work_dir=CHECKPOINT_DIR, data_dir=DATA_DIR,
     round_state=round_state, queue_lock=AGG_QUEUE.lock, publog=PUB,
-    fp32_hours=HF_FP32_UPLOAD_HOURS, average_hours=WEIGHT_EMA_UPLOAD_HOURS,
-    max_steps=HF_UPLOAD_MAX_STEPS, min_interval_s=HF_UPLOAD_MIN_INTERVAL_S, interval_hours=HF_UPLOAD_INTERVAL_HOURS,
+    fp32_hours=HUB_SETTINGS.fp32_hours, average_hours=HUB_SETTINGS.average_hours,
+    max_steps=HUB_SETTINGS.upload_steps, min_interval_s=HUB_SETTINGS.min_interval_s, interval_hours=HF_UPLOAD_INTERVAL_HOURS,
     available_gb=available_gb, free_disk=lambda: _free_disk_bytes(), drop_cache=drop_page_cache, trim_heap=MEMORY.trim_heap)
 
 
@@ -765,14 +631,14 @@ TASKS = TaskDispatcher(
     live=LIVE_CLIENTS, pools=POOLS, users=USERS, dataset=DATASET, chunks=CHUNKS, sizer=SIZER, lifecycle=LIFECYCLE, matchmaker=MATCHMAKER,
     times=POOL_TIMES, tickets=TICKETS, payload=TASK_PAYLOAD, limits=HARDEN, round_config=ROUND_CONFIG, matchmaking=MATCHMAKING,
     free_disk=lambda: _free_disk_bytes(), persist_round=ROUNDS.save, shard_lock=shard_lock,
-    shortest_s=ROUND_END.min_train_s + ROUND_END.margin_s, hub_only=BLOCK_COORDINATOR_WEIGHT_STREAMS and HF_ENABLED)
+    shortest_s=ROUND_END.min_train_s + ROUND_END.margin_s, hub_only=HUB_SETTINGS.block_weight_streams and HF_ENABLED)
 
 ROUND_STATUS = RoundStatus(
     live=LIVE_CLIENTS, pools=POOLS, model=MODEL, spec=MODEL_SPEC, published=PUBLISHED, downloads=DOWNLOADS, codecs=CODEC_GATE,
     versions=CLIENT_VERSIONS, momentum=MOMENTUM, average=AVERAGE, queue=AGG_QUEUE, flow=TASKS.flow, gate=GATE, anchor=ANCHOR,
     refusals=REFUSALS, traffic=TRAFFIC, publog=PUB, round_config=ROUND_CONFIG, matchmaking=MATCHMAKING,
-    persist_round=ROUNDS.save, shard_lock=shard_lock, stale_steps=HF_STALE_STEPS,
-    upload_steps=HF_UPLOAD_MAX_STEPS, stale_damp_half_steps=STALE_DAMP_HALF_STEPS)
+    persist_round=ROUNDS.save, shard_lock=shard_lock, stale_steps=HUB_SETTINGS.stale_steps,
+    upload_steps=HUB_SETTINGS.upload_steps, stale_damp_half_steps=STALE_DAMP_HALF_STEPS)
 
 # ============ BACKGROUND THREADS ============
 CLEANUP = Cleanup(
@@ -813,7 +679,7 @@ INTAKE = UploadIntake(
     submissions=ORCH.submission if ORCH is not None else None, objects=OBJECT_STORE,
     sizes=UploadLimits(direct_bytes=MAX_DIRECT_BODY_BYTES, total_bytes=MAX_TOTAL_UPLOAD_BYTES, chunk_bytes=MAX_CHUNK_BYTES,
                        chunks=MAX_CHUNKS, engram_rows=ENG_NUM_BUCKETS,
-                       require_q4_engram=CLIENT_ENGRAM_CODEC == "q4" and ENGRAM_CODEC_POLICY == "reject"))
+                       require_q4_engram=CODEC_GATE.codecs.engram == "q4" and CODEC_GATE.codecs.engram_policy == "reject"))
 FINALIZER = UploadFinalizer(
     UPLOADS, users=USERS, submissions=ORCH.submission if ORCH is not None else None, objects=OBJECT_STORE,
     process=PROCESSOR.submit, already_submitted=LEDGER.already_submitted, duplicate_response=LEDGER.duplicate, limits=HARDEN)
