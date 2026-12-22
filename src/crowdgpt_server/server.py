@@ -161,15 +161,6 @@ except ImportError:
     HF_AVAILABLE = False
     log.warning("⚠️ huggingface_hub not installed - HF uploads disabled")
 
-def read_exact(file_obj, num_bytes):
-    data = bytearray()
-    while len(data) < num_bytes:
-        chunk = file_obj.read(num_bytes - len(data))
-        if not chunk: break
-        data.extend(chunk)
-    return bytes(data)
-
-from crowdgpt_server.krum_stream import _parse_sparse as _parse_sparse_block
 from crowdgpt_server import pool_policy as POOL_POLICY
 from crowdgpt_server.public_log import PUB, PublicLog   # public event log + loss history
 from crowdgpt_server import bans
@@ -194,7 +185,6 @@ from crowdgpt_server.crosschecks.pools import PoolCrossCheck
 from crowdgpt_server.crosschecks.verdicts import PoolVerdicts
 from crowdgpt_server.dataset.chunks import ChunkSchedule, find_hf_chunks, find_local_chunks
 from crowdgpt_server.dataset.state import DatasetState
-from crowdgpt_server.deltas.engram import (ENGRAM_IO_ROWS, decode_engram_q4_rows, engram_q4_row_bytes, write_engram_tail_from_file)
 from crowdgpt_server.deltas.files import read_metadata
 from crowdgpt_server.deltas.merge import DeltaMerger
 from crowdgpt_server.dependencies import Settings
@@ -246,6 +236,7 @@ from crowdgpt_server.tasks.tickets import TaskTickets
 from crowdgpt_server.traffic import ControlPlaneTraffic, Refusals
 from crowdgpt_server.uploads import objects as object_router
 from crowdgpt_server.uploads import router as upload_router
+from crowdgpt_server.uploads.delta import DeltaReader, UploadedDelta
 from crowdgpt_server.uploads.dependencies import ObjectUploads
 from crowdgpt_server.uploads.finalize import UploadFinalizer
 from crowdgpt_server.uploads.intake import UploadIntake, UploadLimits
@@ -1098,168 +1089,6 @@ def _mem_guard(min_gb: float, context: str) -> bool:
     log.info(f"✅ Memory guard: '{context}' has {avail:.1f} GB free (need {min_gb:.1f} GB)")
     return True
 
-# ============ QUANTIZATION ============
-def _bytes_per_param(fmt: str) -> int:
-    if fmt in ("bf16", "fp16"): return 2
-    if fmt == "fp8": return 1
-    if fmt == "fp32": return 4
-    raise HTTPException(status_code=400, detail=f"Unsupported weight format: {fmt}")
-
-def _decode_delta_chunk(buf: bytearray, fmt: str) -> torch.Tensor:
-    if fmt == "fp8": return torch.frombuffer(buf, dtype=torch.uint8).view(torch.float8_e4m3fn).to(torch.float32)
-    if fmt == "fp16": return torch.frombuffer(buf, dtype=torch.uint16).view(torch.float16).to(torch.float32)
-    if fmt == "fp32": return torch.frombuffer(buf, dtype=torch.float32)
-    return torch.frombuffer(buf, dtype=torch.uint16).view(torch.bfloat16).to(torch.float32)
-
-def _encode_float32_to_bf16_bytes(t: torch.Tensor) -> bytes: return t.to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
-
-# ---- sparse (SPK1) delta container -------------------------------------------------
-# The client's `crowd_sparse` sends top-k entries carrying GLOBAL indices into the flat
-# server vector.  Storing them as-is is what makes a 100-client, 150 GB deployment fit:
-# a dense bf16 delta is MODEL_SIZE * 2 = 1.26 GB, and the old path wrote it twice (a temp
-# expansion, then the final copy) — 2.5 GB of disk per submission, per client.  At 2% of
-# coordinates the same delta is ~79 MB, written once, and the aggregation scatters it with
-# `index_add_` into the weights it already holds.
-SPARSE_MAGIC = b"SPK1"
-SPARSE_HEADER_BYTES = 12          # magic(4) + uint32 entry count + uint32 flat length
-SPARSE_ENTRY_BYTES = 6            # uint32 index + bf16 value
-
-
-def _encode_sparse_block(idx: torch.Tensor, vals: torch.Tensor, model_size: int) -> bytes:
-    """Serialise (indices, values) back to the client's `SPK1` layout."""
-    i = idx.detach().to("cpu", torch.int64).numpy().astype(np.uint32)
-    v = vals.detach().to("cpu", torch.bfloat16).view(torch.int16).numpy().astype(np.uint16)
-    return (SPARSE_MAGIC + struct.pack('<II', int(i.size), int(model_size))
-            + i.tobytes() + v.tobytes())
-
-
-def _dense_delta_to_spk1(path: str, model_size: int, frac: float):
-    """Reduce a stored bf16 dense delta to the top `frac` of its coordinates.
-
-    A peer that cannot ship sparse still gets its work counted, but the delta must arrive at
-    the same density as the sparse path or the pool mean is biased: the L2 norm of a full
-    bf16 delta is ~sqrt(1/frac) ≈ 5.7x that of a top-1/32 truncation, so a duo of one dense
-    and one sparse peer would silently weight the dense one 5.7x, and any distance-based check
-    comparing them is comparing two different scales.  Stripping restores that: every stored
-    delta is a top-k at `CLIENT_SPARSE_FRAC`, whatever the client could send.
-
-    Selection is on |value| and exactly `ceil(frac * model_size)` entries are kept — the same
-    `Q(Top-k(e))` the client would have applied.  It is done on the bf16 BIT PATTERN: bf16 is
-    sign-magnitude, so ordering the low 15 bits as an integer orders |x| exactly, which keeps
-    the whole pass in uint16 (1.26 GB) instead of a 2.6 GB fp32 copy.
-
-    NOTE there is no error feedback here: the client owns that state.  A dense peer therefore
-    loses the coordinates it did not keep, once per round, which is strictly better than the
-    delta being refused, and worse than the same peer shipping sparse.
-
-    Returns ``(indices, values)`` ascending and unique, or None when the buffer cannot be
-    allocated — the caller then keeps the dense delta instead of losing it.
-    """
-    k = max(1, int(math.ceil(frac * model_size)))
-    if k >= model_size: return None
-    need_gb = (model_size * 5 + k * 8) / (1024 ** 3)
-    if not _mem_guard(need_gb, "dense delta -> top-k"):
-        return None
-    try:
-        # Threshold pass on a working copy: `partition` reorders its input in place, so it must
-        # not run on the array whose positions we are about to read back.
-        mag = np.fromfile(path, dtype=np.uint16)
-        if mag.size != model_size:
-            log.warning(f"dense->top-k: {path} has {mag.size} values, expected {model_size}")
-            return None
-        mag &= np.uint16(0x7FFF)            # sign-magnitude: this orders |x| exactly
-        probe = mag.copy()
-        probe.partition(probe.size - k)      # in place, on the throwaway copy
-        thr = probe[probe.size - k]
-        del probe
-        # Keep every strictly larger entry first; only break ties at `thr` by index so
-        # bf16 ties in `wte` (early indices) cannot evict strictly larger block deltas.
-        gt = np.flatnonzero(mag > thr)
-        if gt.size < k:
-            eq = np.flatnonzero(mag == thr)[:k - gt.size]
-            keep = np.union1d(gt, eq)
-        else:
-            keep = gt[:k]
-        del mag
-        # Second read for the sign bits: the magnitude array above is masked, the values are not.
-        bits = np.fromfile(path, dtype=np.uint16)
-        idx = torch.from_numpy(keep.astype(np.int64))
-        vals = torch.from_numpy(bits[keep].copy()).view(torch.bfloat16).to(torch.float32)
-        return idx, vals
-    except Exception as e:
-        log.warning(f"⚠️ dense->top-k failed ({e}); keeping the dense delta")
-        return None
-
-
-def _canonical_sparse(idx: torch.Tensor, vals: torch.Tensor):
-    """Sort by index and sum repeats → strictly ascending, duplicate-free.
-
-    Done once, on the write path, so every later reader may assume order and uniqueness:
-    the cross-check's `searchsorted` needs ascending, and the norm of the entry list then
-    *is* the norm of the scattered vector.  Summing repeats matters for more than tidiness:
-    `index_add_` adds them, so a peer that shipped one coordinate k times would otherwise
-    pass a per-delta norm cap computed from the entry list while writing k× the value.
-
-    Returns ``(idx, vals, was_already_canonical)``.
-    """
-    n = idx.numel()
-    if n <= 1: return idx, vals, True
-    if bool((idx[1:] > idx[:-1]).all()): return idx, vals, True
-    order = torch.argsort(idx)
-    i = idx[order]; v = vals[order]
-    first = torch.ones(n, dtype=torch.bool); first[1:] = i[1:] != i[:-1]
-    seg = torch.cumsum(first.to(torch.int64), 0) - 1
-    i_u = i[first]
-    v_u = torch.zeros(int(i_u.numel()), dtype=torch.float32).index_add_(0, seg, v)
-    return i_u, v_u, False
-
-# ============ DISK-BASED DELTA STORAGE ============
-def save_delta_to_disk(client_ip, delta, engram_indices, engram_values, metadata):
-    ts = int(time.time() * 1000)
-    safe_ip = client_ip.replace(".", "_").replace(":", "_")
-    fname = DELTA_TEMP_DIR / f"delta_{safe_ip}_{ts}.bin"
-    with open(fname, 'wb') as f:
-        meta_bytes = json.dumps(metadata).encode('utf-8')
-        f.write(struct.pack('<I', len(meta_bytes))); f.write(meta_bytes)
-        chunk_size = 10_000_000
-        for i in range(0, MODEL_SIZE, chunk_size):
-            chunk = delta[i:i + chunk_size].cpu().view(torch.uint16).numpy()
-            f.write(chunk.tobytes())
-        if engram_indices is not None and len(engram_indices) > 0:
-            f.write(struct.pack('<I', len(engram_indices)))
-            f.write(engram_indices.tobytes())
-            f.write(engram_values.cpu().view(torch.uint16).numpy().tobytes())
-        else:
-            f.write(struct.pack('<I', 0))
-    return str(fname)
-
-def load_delta_from_disk(filepath):
-    with open(filepath, 'rb') as f:
-        meta_len = struct.unpack('<I', f.read(4))[0]
-        metadata = json.loads(f.read(meta_len).decode('utf-8'))
-        delta = torch.zeros(MODEL_SIZE, dtype=torch.bfloat16)
-        chunk_size = 10_000_000
-        offset = 0; bytes_per_param = 2
-        while offset < MODEL_SIZE:
-            read_params = min(chunk_size, MODEL_SIZE - offset)
-            chunk_bytes = f.read(read_params * bytes_per_param)
-            if not chunk_bytes: break
-            buf = bytearray(chunk_bytes)
-            chunk_t = torch.frombuffer(buf, dtype=torch.uint16).view(torch.bfloat16).clone()
-            delta[offset:offset + read_params] = chunk_t
-            offset += read_params
-        eng_count = struct.unpack('<I', f.read(4))[0]
-        if eng_count > 0:
-            _eng_dim = int(MODEL_CONFIG.get("engramDim", MODEL_CONFIG["dim"]))
-            idx_bytes = f.read(eng_count * 4)
-            val_bytes = f.read(eng_count * _eng_dim * 2)
-            engram_indices = np.frombuffer(bytearray(idx_bytes), dtype=np.uint32)
-            val_buf = bytearray(val_bytes)
-            engram_values = torch.frombuffer(val_buf, dtype=torch.uint16).view(torch.bfloat16).reshape(-1, _eng_dim).clone()
-        else:
-            engram_indices = None; engram_values = None
-    return metadata, delta, engram_indices, engram_values
-
 # ============ GLOBAL STATE ============
 db = {"tasks": {}, "pendingSubmissions": {}, "shardMeta": {}}
 active_clients: Dict[str, float] = {}
@@ -1887,6 +1716,9 @@ def _read_submit_header_task_id(dec_path: str) -> Optional[str]:
     except Exception:
         return None
 
+DELTA_READER = DeltaReader(CODEC_GATE, model_size=MODEL_SIZE, engram_dim=ENG_DIM, engram_buckets=ENG_NUM_BUCKETS, limits=HARDEN, publog=PUB, work=WORK_TMP,
+                           mem_guard=_mem_guard)
+
 def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str, request: Request, init_meta: Optional[dict] = None):
     _ticket_reason = TICKETS.rejection(client_key,
         task_id=((init_meta or {}).get("taskId")),
@@ -1906,7 +1738,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
     if _receipt_reason:
         log.warning(f"🚫 {client_key}: receipt rejected ({_receipt_reason})")
         raise HTTPException(status_code=403, detail={"reason": _receipt_reason})
-    temp_delta_path = None; temp_engram_path = None; final_delta_path = None
+    delta = UploadedDelta(); final_delta_path = None
     try:
         with open(dec_path, 'rb') as dec_f:
             payload_len_bytes = dec_f.read(4)
@@ -1930,202 +1762,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
             if _q:
                 log.warning(f"🚫 {client_key} over quota ({_q}); delta discarded")
                 return LEDGER.duplicate(_q, client_key)
-            fmt = body.get("weightFormat", "bf16")
-            if fmt not in ("bf16", "fp16", "fp8", "fp32"):
-                raise HTTPException(status_code=400, detail=f"Unsupported format: {fmt}")
-            has_engram = bool(body.get("hasEngram", False))
-            try: engram_sparse_count = int(body.get("engramSparseCount", 0) or 0)
-            except Exception: engram_sparse_count = 0
-            if engram_sparse_count < 0 or engram_sparse_count > ENG_NUM_BUCKETS:
-                raise HTTPException(status_code=400, detail="Invalid engramSparseCount")
-            engram_codec = str(body.get("engramCodec") or "bf16").strip().lower()
-            if engram_codec not in ("bf16", "q4"):
-                raise HTTPException(status_code=400, detail=f"Unsupported engram codec: {engram_codec}")
-            if (has_engram and engram_sparse_count > 0
-                    and CLIENT_ENGRAM_CODEC == "q4" and engram_codec != "q4"
-                    and ENGRAM_CODEC_POLICY == "reject"):
-                log.warning(f"🚫 {client_key}: bf16 engram delta refused (this deployment requires q4)")
-                if CODEC_GATE.engram.mark(client_key):
-                    PUB.event("engram_bf16_refused", user=PUB.who(client_key),
-                              note="uploaded bf16 engram under ENGRAM_CODEC_POLICY=reject")
-                raise HTTPException(status_code=426, detail={
-                    "status": "update_required",
-                    "reason": "engram_q4_required",
-                    "detail": "bf16 engram deltas are refused: update client.py (engramCodec=q4)",
-                    "requires": {"engramCodec": "q4"}})
-            bpp = _bytes_per_param(fmt)
-            delta_codec = str(body.get("deltaCodec") or "off")
-            base_codec = str(body.get("baseCodec") or "dense")
-            if delta_codec not in ("off", "sparse") or base_codec not in ("dense", "sparse"):
-                # Rejected before any norm check so an unreadable codec is never mistaken for a huge delta.
-                raise HTTPException(status_code=400, detail=f"Unsupported delta codec: {delta_codec}/{base_codec}")
-            dense_deprecated = False
-            if CLIENT_CODEC == "sparse" and base_codec != "sparse":
-                if DENSE_DELTA_POLICY == "reject":
-                    # Authoritative refusal: /fl/task already tells an un-updated client this is
-                    # coming, so a dense delta arriving here means a client whose header lies (it
-                    # advertises sparse, crowd_sparse fell back to dense) or a script that ignored
-                    # it. Refusing after the upload wastes only this one; accepting it silently
-                    # means 2.5 GB of disk per submission and no way to fit 100 clients.
-                    log.warning(f"🚫 {client_key}: dense delta refused (this deployment requires sparse)")
-                    if CODEC_GATE.dense.mark(client_key):
-                        PUB.event("dense_refused", user=PUB.who(client_key),
-                                  note="advertises sparse, uploaded dense — now refused at /fl/task")
-                    raise HTTPException(status_code=426, detail={
-                        "reason": "sparse_delta_required",
-                        "detail": "dense deltas are refused: update client.py (deltaCodec=sparse, baseCodec=sparse)",
-                        "requires": {"deltaCodec": "sparse", "sparseFrac": CLIENT_SPARSE_FRAC}})
-                # DEPRECATED, ACCEPTED.  The delta goes through the plain dense path — decode,
-                # norm, clamp, store, scatter — which is the same arithmetic a sparse block
-                # reaches through `index_add_`, so the aggregate is not approximated.
-                dense_deprecated = True
-                if CODEC_GATE.dense.mark(client_key):
-                    PUB.event("dense_deprecated", user=PUB.who(client_key),
-                              note="accepted and aggregated; the client still ships dense")
-                log.warning(f"⚠️ {client_key}: DENSE delta accepted (deprecated) — crowd_sparse.py "
-                            f"next to this client.py is missing or from an older release")
-            sparse_idx = sparse_vals = None
-            sparse_block: Optional[bytes] = None
-            temp_delta_path = None
-            if base_codec == "sparse":
-                # Keep the SPK1 block.  Expanding it to a dense bf16 file (the previous
-                # behaviour) is what cost 2.5 GB of disk per submission and 2.6 GB of RAM
-                # per peer during the cross-check; every reader downstream understands the
-                # sparse layout, so nothing has to be materialised at all.
-                if fmt != "bf16":
-                    raise HTTPException(status_code=400, detail="Sparse deltas must be bf16")
-                try: base_bytes = int(body.get("baseBytes") or 0)
-                except (TypeError, ValueError): base_bytes = 0
-                if base_bytes < SPARSE_HEADER_BYTES or base_bytes > SPARSE_HEADER_BYTES + MODEL_SIZE * SPARSE_ENTRY_BYTES:
-                    raise HTTPException(status_code=400, detail="Invalid baseBytes")
-                try:
-                    sparse_block = bytes(read_exact(dec_f, base_bytes))
-                    sparse_idx, sparse_vals = _parse_sparse_block(sparse_block, MODEL_SIZE)
-                except ValueError as e: raise HTTPException(status_code=400, detail=f"Invalid sparse delta: {e}")
-                if sparse_idx.numel() and (int(sparse_idx.min()) < 0 or int(sparse_idx.max()) >= MODEL_SIZE):
-                    raise HTTPException(status_code=400, detail="Sparse index out of range")
-                if not bool(torch.isfinite(sparse_vals).all()):
-                    ban_subnet(client_ip, "submitted NaN/Inf delta")
-                    raise HTTPException(status_code=400, detail="Invalid delta (NaN/Inf)")
-                if sparse_vals.numel() == 0:
-                    raise HTTPException(status_code=400, detail="Empty sparse delta")
-                # No dense scatter on the hot path: `index_add_` does not care about order.
-                # Canonicalising (sort + sum repeats) is done once here, so the block on disk
-                # is what every later reader wants and its entry-list norm is already the norm
-                # of the vector that will be applied.
-                sparse_idx, sparse_vals, _canon = _canonical_sparse(sparse_idx, sparse_vals)
-                if not _canon:
-                    log.info(f"🔀 {client_key}: sparse block canonicalised "
-                             f"({base_bytes}B → {SPARSE_HEADER_BYTES + sparse_idx.numel() * SPARSE_ENTRY_BYTES}B)")
-                    sparse_block = _encode_sparse_block(sparse_idx, sparse_vals, MODEL_SIZE)
-                delta_norm = float(sparse_vals.norm().item())
-            else:
-                with tempfile.NamedTemporaryFile(delete=False, suffix=".delta") as tdf:
-                    temp_delta_path = tdf.name
-                norm_sq = 0.0; offset = 0; has_nan_inf = False
-                with open(temp_delta_path, 'wb') as td:
-                    while offset < MODEL_SIZE:
-                        read_params = min(10_000_000, MODEL_SIZE - offset)
-                        chunk_bytes = dec_f.read(read_params * bpp)
-                        if not chunk_bytes or len(chunk_bytes) < read_params * bpp:
-                            raise HTTPException(status_code=400, detail="Incomplete base delta payload")
-                        td.write(chunk_bytes)
-                        chunk_t = _decode_delta_chunk(bytearray(chunk_bytes), fmt)
-                        if torch.isnan(chunk_t).any() or torch.isinf(chunk_t).any():
-                            has_nan_inf = True; break
-                        norm_sq += torch.sum(chunk_t * chunk_t).item()
-                        offset += read_params; del chunk_t
-                if has_nan_inf:
-                    ban_subnet(client_ip, "submitted NaN/Inf delta")
-                    raise HTTPException(status_code=400, detail="Invalid delta (NaN/Inf)")
-                delta_norm = math.sqrt(norm_sq)
-            # Norm of what the client actually sent. Stripping below lowers `delta_norm`, and the
-            # anti-abuse tripwire must still see the untruncated magnitude it was written against.
-            submitted_norm = delta_norm
-            if dense_deprecated and CLIENT_SPARSE_FRAC > 0:
-                # Strip the dense delta to the sparse path's density before storing it, so every
-                # delta in a pool carries the same scale (a full bf16 vector's norm is ~5.7x a
-                # top-1/32 one, which would weight a dense peer 5.7x in the pool mean). It also
-                # keeps 1.26 GB off the disk. Only bf16 can be stripped here: the temp file is
-                # in the client's own format, and every real dense upload is bf16.
-                stripped = (None if fmt != "bf16"
-                            else _dense_delta_to_spk1(temp_delta_path, MODEL_SIZE, CLIENT_SPARSE_FRAC))
-                if stripped is not None:
-                    sparse_idx, sparse_vals = stripped
-                    sparse_block = _encode_sparse_block(sparse_idx, sparse_vals, MODEL_SIZE)
-                    delta_norm = float(sparse_vals.norm().item())
-                    try: os.unlink(temp_delta_path)
-                    except Exception: pass
-                    temp_delta_path = None
-                    log.info(f"📉 {client_key}: dense delta stripped to top-"
-                             f"{CLIENT_SPARSE_FRAC:.5f} → {sparse_idx.numel():,} entries, "
-                             f"‖δ‖={delta_norm:.2f}, {len(sparse_block) / 2**20:.1f} MB")
-                else:
-                    log.warning(f"⚠️ {client_key}: dense delta kept dense (fmt={fmt}, "
-                                f"strip unavailable) — the pool mean will mix scales")
-            engram_indices = None; engram_values = None
-            if has_engram and engram_sparse_count > 0:
-                idx_bytes_len = engram_sparse_count * 4
-                idx_bytes = read_exact(dec_f, idx_bytes_len)
-                if len(idx_bytes) < idx_bytes_len:
-                    raise HTTPException(status_code=400, detail="Incomplete engram payload")
-                engram_indices = np.frombuffer(bytearray(idx_bytes), dtype=np.uint32)
-                del idx_bytes
-                if np.any(engram_indices >= ENG_NUM_BUCKETS):
-                    raise HTTPException(status_code=400, detail="Invalid engram index")
-                if len(np.unique(engram_indices)) != len(engram_indices):
-                    raise HTTPException(status_code=400, detail="Duplicate engram indices")
-                # Stream & validate/clip engram rows to a temp file in bounded chunks (~25 MB fp32)
-                # instead of holding raw bytes + bytearray + bf16 + fp32 (~2.8 GB per upload!).
-                with tempfile.NamedTemporaryFile(delete=False, suffix=".engram", dir=str(WORK_TMP)) as tef:
-                    temp_engram_path = tef.name
-                dim = int(MODEL_CONFIG.get("engramDim", MODEL_CONFIG["dim"]))
-                _lim = HARDEN["ENGRAM_ROW_NORM_MAX"]
-                clipped_rows = 0
-                done_rows = 0
-                with open(temp_engram_path, "wb") as eng_out:
-                    q4_row_bytes = engram_q4_row_bytes(dim) if engram_codec == "q4" else 0
-                    while done_rows < engram_sparse_count:
-                        take = min(ENGRAM_IO_ROWS, engram_sparse_count - done_rows)
-                        if engram_codec == "q4":
-                            chunk_len = take * q4_row_bytes
-                            val_bytes = read_exact(dec_f, chunk_len)
-                            if len(val_bytes) < chunk_len:
-                                raise HTTPException(status_code=400, detail="Incomplete engram payload")
-                            try:
-                                ev32 = decode_engram_q4_rows(val_bytes, take, dim)
-                            except ValueError as e:
-                                raise HTTPException(status_code=400, detail=f"Invalid engram q4 payload: {e}")
-                            del val_bytes
-                        else:
-                            chunk_len = take * dim * bpp
-                            val_bytes = read_exact(dec_f, chunk_len)
-                            if len(val_bytes) < chunk_len:
-                                raise HTTPException(status_code=400, detail="Incomplete engram payload")
-                            val_buf = bytearray(val_bytes)
-                            del val_bytes
-                            if fmt == "fp16":
-                                ev32 = torch.frombuffer(val_buf, dtype=torch.uint16).view(torch.float16).reshape(take, dim).float()
-                            elif fmt == "fp32":
-                                ev32 = torch.frombuffer(val_buf, dtype=torch.float32).reshape(take, dim).clone()
-                            elif fmt == "fp8":
-                                ev32 = torch.frombuffer(val_buf, dtype=torch.uint8).view(torch.float8_e4m3fn).reshape(take, dim).float()
-                            else:
-                                ev32 = torch.frombuffer(val_buf, dtype=torch.uint16).view(torch.bfloat16).reshape(take, dim).float()
-                            del val_buf
-                        if not bool(torch.isfinite(ev32).all()):
-                            ban_subnet(client_ip, "NaN/Inf engram delta")
-                            raise HTTPException(status_code=400, detail="Invalid engram delta (NaN/Inf)")
-                        rn = ev32.norm(dim=1)
-                        over = rn > _lim
-                        if bool(over.any()):
-                            clipped_rows += int(over.sum().item())
-                            ev32.mul_(torch.clamp(_lim / rn.clamp_min(1e-12), max=1.0).unsqueeze(1))
-                        eng_out.write(ev32.to(torch.bfloat16).contiguous().view(torch.uint16).numpy().tobytes())
-                        del ev32, rn, over
-                        done_rows += take
-                if clipped_rows > 0:
-                    log.warning(f"⚠️ {client_key}: clipping {clipped_rows} engram rows")
+            DELTA_READER.read(dec_f, body, delta, client_key, client_ip)
             task_id = body.get("taskId")
             task_meta = db["tasks"].get(task_id)
             if task_meta is None: raise HTTPException(status_code=404, detail="Task expired")
@@ -2247,9 +1884,9 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                 raise HTTPException(status_code=400, detail={"reason": "implausible_loss"})
             max_allowed = compute_max_allowed_norm(local_steps, rank)
             abs_max = max(FL_CONFIG["DELTA_NORM_ABSOLUTE_MAX"], max_allowed * 3)
-            if submitted_norm > abs_max:
-                ban_subnet(client_ip, f"delta norm {submitted_norm:.0f} > {abs_max:.0f}")
-                raise HTTPException(status_code=400, detail=f"Delta too large ({submitted_norm:.2f})")
+            if delta.submitted_norm > abs_max:
+                ban_subnet(client_ip, f"delta norm {delta.submitted_norm:.0f} > {abs_max:.0f}")
+                raise HTTPException(status_code=400, detail=f"Delta too large ({delta.submitted_norm:.2f})")
             ts = int(time.time() * 1000)
             safe_key = client_key.replace(":", "_").replace(".", "_")
             final_delta_path = str(DELTA_TEMP_DIR / f"delta_{safe_key}_{ts}.bin")
@@ -2257,7 +1894,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                 "ticketId": ((init_meta or {}).get("ticketId") or body.get("ticketId")),
                 "checksum": ((init_meta or {}).get("checksum") or body.get("checksum")),
                 "deltaSchema": delta_schema,
-                "delta_norm": delta_norm, "rank": rank, "loss": loss_float,
+                "delta_norm": delta.norm, "rank": rank, "loss": loss_float,
                 "localSteps": local_steps, "tokensProcessed": _bounded_tokens(body, client_key, local_steps),
                 **({"optimizerSteps": opt_steps, "accum": accum_steps} if opt_steps > 0 else {}),
                 "normalized": False, "submittedAt": int(time.time() * 1000), "weightFormat": "bf16",
@@ -2271,69 +1908,13 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                 # A dense delta is aggregated like any other; this only records that it came in
                 # on the deprecated transport, and how much of it survived the strip, so the log
                 # and the round record can show it without re-reading the whole file.
-                # `baseCodec` is set below by the sparse writer when the strip succeeded.
-                **({"deprecated": "dense", "submittedNorm": round(submitted_norm, 4)}
-                   if dense_deprecated else {}),
-                **({"engramCodec": engram_codec} if (has_engram and engram_sparse_count > 0) else {}),
+                # `baseCodec` is set by UploadedDelta.write when the strip succeeded.
+                **({"deprecated": "dense", "submittedNorm": round(delta.submitted_norm, 4)}
+                   if delta.deprecated else {}),
+                **({"engramCodec": delta.engram_codec} if delta.engram_indices is not None else {}),
             }
-            if sparse_block is not None:
-                # The header is fully known at this point (norm, tokens, steps), so a sparse
-                # delta is written exactly once: no temp expansion, no second copy.
-                _scale = 1.0
-                if delta_norm > max_allowed:
-                    _scale = max_allowed / delta_norm
-                    delta_metadata["normalized"] = True
-                    delta_metadata["unclipped_norm"] = float(delta_norm)
-                    delta_metadata["delta_norm"] = float(max_allowed)
-                    log.warning(f"⚠️ {client_key}: sparse delta ‖δ‖={delta_norm:.1f} > "
-                                f"{max_allowed:.1f}; rescaling entry values by {_scale:.4f}")
-                    sparse_vals = sparse_vals.mul(_scale)
-                    sparse_block = _encode_sparse_block(sparse_idx, sparse_vals, MODEL_SIZE)
-                delta_metadata.update({"baseCodec": "sparse", "baseBytes": len(sparse_block),
-                                       "baseCount": int(sparse_idx.numel())})
-                with open(final_delta_path, 'wb') as out_f:
-                    mb = json.dumps(delta_metadata).encode('utf-8')
-                    out_f.write(struct.pack('<I', len(mb))); out_f.write(mb)
-                    out_f.write(sparse_block)
-                    write_engram_tail_from_file(out_f, engram_indices, temp_engram_path, int(MODEL_CONFIG.get("engramDim", MODEL_CONFIG["dim"])), _scale)
-                del sparse_block, sparse_idx, sparse_vals
-            elif delta_norm > max_allowed:
-                scale_factor = max_allowed / delta_norm
-                delta_metadata["normalized"] = True
-                delta_metadata["unclipped_norm"] = float(delta_norm)
-                delta_metadata["delta_norm"] = float(max_allowed)
-                with open(temp_delta_path, 'rb') as in_f, open(final_delta_path, 'wb') as out_f:
-                    mb = json.dumps(delta_metadata).encode('utf-8')
-                    out_f.write(struct.pack('<I', len(mb))); out_f.write(mb)
-                    offset = 0
-                    while offset < MODEL_SIZE:
-                        rp = min(10_000_000, MODEL_SIZE - offset)
-                        cb = in_f.read(rp * bpp)
-                        if not cb or len(cb) < rp * bpp: raise HTTPException(status_code=400, detail="Incomplete delta during normalization")
-                        ct = _decode_delta_chunk(bytearray(cb), fmt); ct.mul_(scale_factor)
-                        out_f.write(_encode_float32_to_bf16_bytes(ct)); offset += rp; del ct
-                    write_engram_tail_from_file(out_f, engram_indices, temp_engram_path, int(MODEL_CONFIG.get("engramDim", MODEL_CONFIG["dim"])), scale_factor)
-            else:
-                with open(temp_delta_path, 'rb') as in_f, open(final_delta_path, 'wb') as out_f:
-                    mb = json.dumps(delta_metadata).encode('utf-8')
-                    out_f.write(struct.pack('<I', len(mb))); out_f.write(mb)
-                    offset = 0
-                    while offset < MODEL_SIZE:
-                        rp = min(10_000_000, MODEL_SIZE - offset)
-                        cb = in_f.read(rp * bpp)
-                        if not cb or len(cb) < rp * bpp: raise HTTPException(status_code=400, detail="Incomplete delta during copy")
-                        if fmt == "bf16": out_f.write(cb)
-                        else:
-                            ct = _decode_delta_chunk(bytearray(cb), fmt)
-                            out_f.write(_encode_float32_to_bf16_bytes(ct)); del ct
-                        offset += rp
-                    write_engram_tail_from_file(out_f, engram_indices, temp_engram_path, int(MODEL_CONFIG.get("engramDim", MODEL_CONFIG["dim"])))
-            if temp_engram_path and os.path.exists(temp_engram_path):
-                try: os.unlink(temp_engram_path)
-                except Exception: pass
-            temp_engram_path = None
-            if temp_delta_path and os.path.exists(temp_delta_path): os.unlink(temp_delta_path)
-            temp_delta_path = None
+            delta.write(final_delta_path, delta_metadata, max_allowed, client_key)
+            delta.discard()
             submitted_path = None
             pool_for_completion = None
             with pool_lock:
@@ -2377,7 +1958,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                     entry["submitted"] = True; entry["ultimatum_sent"] = False; entry["poolId"] = pool_id
                 n_sub = len(pool["deltas"]); n_need = len(pool["clients"])
                 log.info(f"📥 {client_key} → pool {pool_id} ({n_sub}/{n_need}, chunk={pool['chunk_idx']}, "
-                         f"norm={delta_norm:.2f}, cc={cc_used}, "
+                         f"norm={delta.norm:.2f}, cc={cc_used}, "
                          f"tgt_opt={norm_opt(task_meta.get('targetOptimizer'))}, "
                          f"tokens={delta_metadata['tokensProcessed']:,})")
                 PUB.event("submission", user=PUB.who(client_key), tokens=delta_metadata["tokensProcessed"], pool=pool_id, filled=f"{n_sub}/{n_need}", cross_check=bool(cc_used))
@@ -2412,10 +1993,10 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
             return {"status": "success", "globalStep": MODEL.step, "normalized": delta_metadata["normalized"],
                 "round": round_state["current_round"], "loss": loss_float, "savedPath": submitted_path}
     finally:
-        for p in (temp_delta_path, temp_engram_path, final_delta_path):
-            if p and os.path.exists(p):
-                try: os.unlink(p)
-                except Exception: pass
+        delta.discard()
+        if final_delta_path and os.path.exists(final_delta_path):
+            try: os.unlink(final_delta_path)
+            except Exception: pass
 
 # ============ HARDENING HELPERS ============
 def _free_disk_bytes() -> int:

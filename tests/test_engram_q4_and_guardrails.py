@@ -7,30 +7,17 @@ Covers:
    chunked streaming equivalence, and malformed/NaN/negative-scale rejection.
 2. `CROWDGPT_SPARSE_FRAC` and `CROWDGPT_DENSE_DELTA_POLICY` env wiring; the refusals are in
    test_task_requirements.py.
-3. End-to-end streaming decode in `process_decompressed_payload` for both q4
-   and legacy bf16 (absent `engramCodec`), init mismatch, unknown codec,
-   NaN-scale rejection, and `ENGRAM_CODEC_POLICY=reject`.
+
+Reading uploaded engram rows is tested in test_delta_reader.py.
 """
 
-import ast
-import json
-import logging
-import math
-import os
-import struct
-import tempfile
-import time
 import unittest
-from pathlib import Path
-from types import SimpleNamespace
-from typing import Dict, Optional
 from unittest import mock
 
 import numpy as np
 
 from server_source import SERVER_PY
 SOURCE = SERVER_PY.read_text(encoding="utf-8")
-TREE = ast.parse(SOURCE, filename=str(SERVER_PY))
 
 
 try:
@@ -39,28 +26,6 @@ try:
     HAS_TORCH = True
 except ImportError:
     HAS_TORCH = False
-
-
-class _DummyHTTPException(Exception):
-    def __init__(self, status_code: int, detail=None, headers=None):
-        super().__init__(f"HTTP {status_code}: {detail}")
-        self.status_code = status_code
-        self.detail = detail
-        self.headers = headers or {}
-
-
-def _load_server_funcs(names, ns):
-    body = []
-    for node in TREE.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names:
-            node.decorator_list = []
-            body.append(node)
-    found = {n.name for n in body}
-    missing = set(names) - found
-    if missing:
-        raise AssertionError(f"Missing functions in server.py: {sorted(missing)}")
-    exec(compile(ast.Module(body=body, type_ignores=[]), str(SERVER_PY), "exec"), ns)
-    return ns
 
 
 @unittest.skipUnless(HAS_TORCH, "needs torch")
@@ -173,202 +138,6 @@ class EngramGuardrailAndVersionGateTests(unittest.TestCase):
         self.assertIn('os.getenv("CROWDGPT_ENGRAM_CODEC"', SOURCE)
         self.assertIn('os.getenv("CROWDGPT_ENGRAM_CODEC_POLICY"', SOURCE)
         self.assertIn('os.getenv("CROWDGPT_MIN_CLIENT_VERSION"', SOURCE)
-
-
-@unittest.skipUnless(HAS_TORCH, "needs torch")
-class StreamingEngramSubmitTests(unittest.TestCase):
-    """Test streaming q4 and legacy bf16 engram decode through `process_decompressed_payload`."""
-
-    def _run_submit_case(self, tmpdir: Path, body_dict: dict, base_bytes: bytes,
-                         engram_idx: np.ndarray, engram_payload: bytes,
-                         engram_policy: str = "prefer", init_meta=None):
-        log = logging.getLogger("test_submit_engram")
-        log.addHandler(logging.NullHandler())
-        banned = []
-        marked_liars = []
-        pub_events = []
-
-        def _read_exact(f, n):
-            chunks = []
-            rem = n
-            while rem > 0:
-                b = f.read(rem)
-                if not b:
-                    break
-                chunks.append(b)
-                rem -= len(b)
-            return b"".join(chunks)
-
-        dim = 128
-        model_size = 16
-        delta_dir = tmpdir / "deltas"
-        delta_dir.mkdir(exist_ok=True)
-        work_tmp = tmpdir / "work"
-        work_tmp.mkdir(exist_ok=True)
-
-        dec_path = tmpdir / "payload.bin"
-        hdr = json.dumps(body_dict).encode("utf-8")
-        with open(dec_path, "wb") as f:
-            f.write(struct.pack("<I", len(hdr)))
-            f.write(hdr)
-            f.write(base_bytes)
-            if len(engram_idx) > 0:
-                f.write(engram_idx.astype("<u4").tobytes())
-                f.write(engram_payload)
-
-        ns = {
-            "os": os, "json": json, "math": math, "struct": struct, "time": time,
-            "tempfile": tempfile, "np": np, "torch": torch, "log": log,
-            "Optional": Optional, "Dict": Dict, "Request": object,
-            "HTTPException": _DummyHTTPException,
-            "MODEL_SIZE": model_size,
-            "MAX_SUBMIT_HEADER_BYTES": 4 * 1024 * 1024,   # process_decompressed_payload refuses oversized headers before reading
-            "MODEL_CONFIG": {"dim": dim},
-            "ENG_NUM_BUCKETS": 1000,
-            "ENGRAM_IO_ROWS": 8,
-            "engram_q4_row_bytes": engram.engram_q4_row_bytes,
-            "decode_engram_q4_rows": engram.decode_engram_q4_rows,
-            "write_engram_tail_from_file": engram.write_engram_tail_from_file,
-            "WORK_TMP": work_tmp,
-            "DELTA_TEMP_DIR": delta_dir,
-            "HARDEN": {"ENGRAM_ROW_NORM_MAX": 10.0, "MAX_LOCAL_STEPS": 5000},
-            "FL_CONFIG": {"DELTA_NORM_ABSOLUTE_MAX": 1e6},
-            "LORA_CONFIG": {"FULL_RANK": dim},
-            "CLIENT_CODEC": "off",
-            "CLIENT_SPARSE_FRAC": 0.03125,
-            "DENSE_DELTA_POLICY": "deprecated",
-            "CLIENT_ENGRAM_CODEC": "q4",
-            "ENGRAM_CODEC_POLICY": engram_policy,
-            "round_state": {"current_round": 1},
-            "db": {"tasks": {"t1": {"round": 1, "shardId": "p1", "targetLocalSteps": 100, "targetOptimizer": "adamw_fp32"}}},
-            "PUB": SimpleNamespace(
-                who=lambda k: k,
-                event=lambda *a, **kw: pub_events.append((a, kw)),
-            ),
-            "TICKETS": mock.Mock(rejection=lambda *a, **kw: None, receipt_rejection=lambda *a, **kw: None, issued_at=lambda *a: None),
-            "LEDGER": SimpleNamespace(over_quota=lambda *a: None),
-            "_bytes_per_param": lambda fmt: 2,
-            "_decode_delta_chunk": lambda buf, fmt: torch.frombuffer(buf, dtype=torch.uint16).view(torch.bfloat16).float(),
-            "_encode_float32_to_bf16_bytes": lambda t: t.to(torch.bfloat16).contiguous().view(torch.uint16).numpy().tobytes(),
-            "read_exact": _read_exact,
-            "ban_subnet": lambda ip, reason: banned.append((ip, reason)),
-            "CODEC_GATE": SimpleNamespace(engram=SimpleNamespace(mark=lambda k: (marked_liars.append(k) or True))),
-            "_projection_required": lambda: False,
-            "_EMB_SHARED_AT": "2026-12-05T18:00:00Z",
-        }
-        _load_server_funcs(
-            ("process_decompressed_payload",),
-            ns,
-        )
-        # We want to verify everything up to writing the final delta file; intercept
-        # right after task_meta lookup fails or let it fail cleanly on a known sentinel
-        # after engram streaming completes.
-        ns["db"]["tasks"] = {}   # triggers 404 Task expired AFTER engram decode+validation!
-        saved_temp_engrams = []
-        orig_unlink = os.unlink
-
-        # Capture temp_engram_path contents right before finally cleans it up
-        def _spy_unlink(p):
-            if str(p).endswith(".engram") and os.path.exists(p):
-                saved_temp_engrams.append(Path(p).read_bytes())
-            return orig_unlink(p)
-
-        req = SimpleNamespace(headers={"X-Client-Engram-Codec": "q4"})
-        err = None
-        with mock.patch("os.unlink", side_effect=_spy_unlink):
-            try:
-                ns["process_decompressed_payload"](str(dec_path), "1.2.3.4", "peer1", req, init_meta=init_meta)
-            except _DummyHTTPException as exc:
-                err = exc
-        return err, saved_temp_engrams, banned, marked_liars, ns
-
-    def test_q4_streams_multi_chunk_decodes_clips_and_writes_bf16(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            tpath = Path(tmp)
-            torch.manual_seed(99)
-            base_bf16 = (torch.randn(16) * 0.1).to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
-            n_rows, dim = 20, 128   # > ENGRAM_IO_ROWS=8 -> tests 3 streaming chunks!
-            rows = torch.randn(n_rows, dim, dtype=torch.float32) * 0.05
-            rows[0] = torch.full((dim,), 2.0)   # norm = 2 * sqrt(128) = 22.6 > ENGRAM_ROW_NORM_MAX=10.0 -> clipped!
-            idx = np.arange(10, 10 + n_rows, dtype=np.uint32)
-            q4_bytes = engram.encode_engram_q4_rows(rows)
-            body = {
-                "taskId": "t1", "weightFormat": "bf16", "hasEngram": True,
-                "engramSparseCount": n_rows, "engramCodec": "q4",
-            }
-            err, saved, banned, liars, _ = self._run_submit_case(
-                tpath, body, base_bf16, idx, q4_bytes, engram_policy="reject",
-                init_meta={"taskId": "t1", "weightFormat": "bf16", "hasEngram": True,
-                           "engramSparseCount": n_rows, "engramCodec": "q4"},
-            )
-            # Passed engram decode cleanly and hit the post-decode task lookup sentinel (404)
-            self.assertIsNotNone(err)
-            self.assertEqual(err.status_code, 404)
-            self.assertEqual(banned, [])
-            self.assertEqual(liars, [])
-            self.assertEqual(len(saved), 1)
-            # Decoded temp file is standard bf16 (n_rows * dim * 2 bytes)
-            decoded_bf16 = torch.frombuffer(bytearray(saved[0]), dtype=torch.uint16).view(torch.bfloat16).reshape(n_rows, dim).float()
-            # Row 0 was clipped to norm ~ 10.0
-            self.assertAlmostEqual(float(decoded_bf16[0].norm()), 10.0, delta=0.15)
-            # Remaining rows closely match input (cos > 0.99)
-            cos = float(torch.nn.functional.cosine_similarity(
-                rows[1:].reshape(1, -1), decoded_bf16[1:].reshape(1, -1)
-            ).item())
-            self.assertGreater(cos, 0.99)
-
-    def test_legacy_bf16_accepted_under_prefer_and_rejected_under_reject(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            tpath = Path(tmp)
-            base_bf16 = (torch.randn(16) * 0.1).to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
-            rows_bf16 = (torch.randn(4, 128) * 0.05).to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
-            idx = np.array([1, 2, 3, 4], dtype=np.uint32)
-            # Legacy client omits engramCodec completely
-            body = {"taskId": "t1", "weightFormat": "bf16", "hasEngram": True, "engramSparseCount": 4}
-            err_pref, saved_pref, _, liars_pref, _ = self._run_submit_case(
-                tpath, body, base_bf16, idx, rows_bf16, engram_policy="prefer"
-            )
-            self.assertEqual(err_pref.status_code, 404)   # passed engram decode!
-            self.assertEqual(len(saved_pref), 1)
-            self.assertEqual(liars_pref, [])
-
-            err_rej, saved_rej, _, liars_rej, _ = self._run_submit_case(
-                tpath, body, base_bf16, idx, rows_bf16, engram_policy="reject"
-            )
-            self.assertEqual(err_rej.status_code, 426)
-            self.assertEqual(saved_rej, [])
-            self.assertEqual(liars_rej, ["peer1"])
-
-    def test_init_mismatch_unknown_codec_and_nan_scale(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            tpath = Path(tmp)
-            base_bf16 = (torch.randn(16) * 0.1).to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
-            idx = np.array([1], dtype=np.uint32)
-            # Init mismatch on engramCodec
-            body = {"taskId": "t1", "weightFormat": "bf16", "hasEngram": True,
-                    "engramSparseCount": 1, "engramCodec": "bf16"}
-            err, _, _, _, _ = self._run_submit_case(
-                tpath, body, base_bf16, idx, b"\x00" * 256,
-                init_meta={"taskId": "t1", "weightFormat": "bf16", "hasEngram": True,
-                           "engramSparseCount": 1, "engramCodec": "q4"},
-            )
-            self.assertEqual(err.status_code, 400)
-            self.assertIn("engramCodec", str(err.detail))
-
-            # Unsupported engramCodec
-            body_bad = {"taskId": "t1", "weightFormat": "bf16", "hasEngram": True,
-                        "engramSparseCount": 1, "engramCodec": "int4"}
-            err2, _, _, _, _ = self._run_submit_case(tpath, body_bad, base_bf16, idx, b"\x00" * 66)
-            self.assertEqual(err2.status_code, 400)
-
-            # NaN fp16 scale triggers ban + 400
-            nan_row = np.array([float("nan")], dtype="<f2").tobytes() + bytes([0x88] * 64)
-            body_q4 = {"taskId": "t1", "weightFormat": "bf16", "hasEngram": True,
-                       "engramSparseCount": 1, "engramCodec": "q4"}
-            err3, _, banned3, _, _ = self._run_submit_case(tpath, body_q4, base_bf16, idx, nan_row)
-            self.assertEqual(err3.status_code, 400)
-            self.assertEqual(len(banned3), 1)
-            self.assertIn("NaN/Inf", banned3[0][1])
 
 
 if __name__ == "__main__":
