@@ -108,7 +108,7 @@ The open round, its training pools and the pools waiting to be applied are kept 
 | `src/crowdgpt_server/traffic.py` | Middleware that counts refused requests and the bytes of the control routes |
 | `src/crowdgpt_server/client_version.py` | The minimum client version, and the 426 an outdated client gets |
 | `src/crowdgpt_server/bans.py`, `client_ip.py` | Banned accounts, clients and subnets; the client address behind a trusted proxy |
-| `src/crowdgpt_server/orchestrator/` | Persistent state, admission, scheduling and audit records |
+| `src/crowdgpt_server/orchestrator/` | Persistent state, admission, scheduling and audit records; `opening.py` opens it when the server starts |
 | `src/crowdgpt_server/pool_policy.py` | Pool size and matchmaking policy |
 | `src/crowdgpt_server/solo_check.py` | Acceptance of a submission by its effect on the loss |
 | `src/crowdgpt_server/krum_stream.py` | Streaming delta aggregation and Krum (reference implementation; a deployment can replace it) |
