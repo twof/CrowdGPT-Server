@@ -19,15 +19,16 @@ import pytest
 from crowdgpt_server.orchestrator import Orchestrator  # noqa: E402
 
 from crowdgpt_server.aggregation.weighting import stale_pool_scale
+from crowdgpt_server.geo.dependencies import LiveClients
 from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.pools.state import PoolState
 from crowdgpt_server.pools.store import PoolStore
+from crowdgpt_server.rounds.store import RoundStore
 from crowdgpt_server.tasks.tickets import TaskTickets
 from pool_services import lifecycle, rescue_seats, task_payload
 from server_source import SERVER_PY
 TREE = ast.parse(SERVER_PY.read_text(encoding="utf-8"))
-FUNCS = ("_persist_round_state", "_persist_submission",
-         "_restore_orchestrator_state")
+FUNCS = ("_persist_submission",)
 A, B, C = "user:a:dev:1", "user:b:dev:1", "user:c:dev:1"
 
 
@@ -44,7 +45,6 @@ class Server:
         self.ns = {
             "os": os, "time": time, "hashlib": hashlib, "Optional": Optional,
             "log": logging.getLogger("test_round_restore"), "ORCH": self.orch, "MODEL": ModelState(step=step),
-            "pool_lock": threading.RLock(), "shard_lock": threading.RLock(),
             "pools": {}, "client_pool_map": {}, "ready_pools": [], "active_clients": {},
             "db": {"tasks": {}}, "LEGACY_CLIENT_LR": 1e-4,
             "round_state": {"current_round": round_no, "round_start_time": time.time() - 600,
@@ -60,8 +60,11 @@ class Server:
             "complete": self.completed.append,
         }
         self.ns["POOL_STORE"] = PoolStore(self.orch.scheduling, self.ns["round_state"])
-        self.ns["TICKETS"] = TaskTickets(self.orch, model=self.MODEL, round_state=self.round_state, pools=PoolState(), lock=self.shard_lock, limits={},
-                                         cross_check={}, matchmaking={}, max_stale_steps=64)
+        live = LiveClients(active=self.active_clients, hardware={}, round_state=self.round_state, config={"IP_TIMEOUT_S": 900})
+        pools = PoolState(by_id=self.pools, by_client=self.client_pool_map)
+        lock = threading.RLock()
+        tickets = TaskTickets(self.orch, model=self.MODEL, round_state=self.round_state, pools=pools, lock=lock, limits={}, cross_check={}, matchmaking={}, max_stale_steps=64)
+        self.rounds = RoundStore(self.orch, live=live, model=self.MODEL, pools=pools, tasks=self.db["tasks"], tickets=tickets, cross_check=self.CROSS_CHECK, lock=lock)
         self.ns["RESCUE"] = rescue_seats(self.ns)
         self.lifecycle = lifecycle(self.ns)
         found = {n.name for n in TREE.body if isinstance(n, ast.FunctionDef)}
@@ -98,14 +101,14 @@ class Server:
 
 def restart(old: Server, *, step: int) -> Server:
     new = Server(old.base, step=step, round_no=0)
-    new.restored = new._restore_orchestrator_state()
+    new.restored = new.rounds.restore()
     return new
 
 
 def test_round_is_restored_after_the_step_advanced(tmp_path):
     """Online mode moves global_step once per batch of pools; the round stays the same."""
     old = Server(tmp_path, step=100)
-    old._persist_round_state()
+    old.rounds.save()
     old.train("p1", A, B)
 
     new = restart(old, step=103)
@@ -119,7 +122,7 @@ def test_round_is_restored_after_the_step_advanced(tmp_path):
 def test_round_from_a_later_step_is_not_restored(tmp_path):
     """The saved state went back (a reset, an older checkpoint): that round belongs to other weights."""
     old = Server(tmp_path, step=100)
-    old._persist_round_state()
+    old.rounds.save()
     old.train("p1", A, B)
 
     new = restart(old, step=99)
@@ -130,14 +133,14 @@ def test_round_from_a_later_step_is_not_restored(tmp_path):
 
 def test_closed_round_is_not_restored(tmp_path):
     old = Server(tmp_path, step=100)
-    old._persist_round_state("closed")
+    old.orch.scheduling.save_round(7, state="closed", started_at=time.time(), duration_hours=3.0, last_aggregation_at=0.0, force_end_at=None, global_step=100, participating={})
     assert restart(old, step=100).restored is False
 
 
 def test_first_cleanup_after_a_restart_keeps_members_that_had_no_time_to_poll(tmp_path):
     """The cleanup thread starts at import, so its first pass can come before the port is open."""
     old = Server(tmp_path, step=100)
-    old._persist_round_state()
+    old.rounds.save()
     old.train("p1", A, B)
 
     new = restart(old, step=100)
@@ -149,7 +152,7 @@ def test_first_cleanup_after_a_restart_keeps_members_that_had_no_time_to_poll(tm
 
 def test_member_that_never_comes_back_is_still_evicted(tmp_path):
     old = Server(tmp_path, step=100)
-    old._persist_round_state()
+    old.rounds.save()
     old.deliver(old.train("p1", A, B), A)
 
     new = restart(old, step=100)
@@ -162,7 +165,7 @@ def test_member_that_never_comes_back_is_still_evicted(tmp_path):
 def test_restored_pool_gets_no_rescue_seat(tmp_path):
     """The rescue seat is not saved, so after a restart the pool may already have had its one."""
     old = Server(tmp_path, step=100)
-    old._persist_round_state()
+    old.rounds.save()
     old.deliver(old.train("p1", A, B, base_step=100), A)
 
     new = restart(old, step=100)
@@ -177,7 +180,7 @@ def test_restored_pool_gets_no_rescue_seat(tmp_path):
 def test_member_that_already_delivered_is_free_for_another_pool(tmp_path):
     """Submitting releases the client; mapping it again would hand it the task it just finished."""
     old = Server(tmp_path, step=100)
-    old._persist_round_state()
+    old.rounds.save()
     old.deliver(old.train("p1", A, B), A)
 
     new = restart(old, step=100)
@@ -188,7 +191,7 @@ def test_member_that_already_delivered_is_free_for_another_pool(tmp_path):
 
 def test_client_in_two_pools_is_mapped_to_the_one_it_is_training_in(tmp_path):
     old = Server(tmp_path, step=100)
-    old._persist_round_state()
+    old.rounds.save()
     old.deliver(old.train("p1", A, B), A)
     old.train("p2", A, C)
 
@@ -202,7 +205,7 @@ def _hand_out(server: Server, pool: dict, client: str, hf_step: int) -> None:
 
 def test_delta_trained_before_the_restart_is_still_damped_by_its_age(tmp_path):
     old = Server(tmp_path, step=100)
-    old._persist_round_state()
+    old.rounds.save()
     pool = old.train("p1", A, B, base_step=100)
     _hand_out(old, pool, A, hf_step=84)
 
@@ -229,7 +232,7 @@ def test_weight_step_is_written_only_when_it_changes(tmp_path):
 
 def test_database_written_by_the_previous_version_is_still_restored(tmp_path):
     old = Server(tmp_path, step=100)
-    old._persist_round_state()
+    old.rounds.save()
     old.train("p1", A, B, base_step=100)
     old.orch.store.close()
     with sqlite3.connect(tmp_path / "state.sqlite3") as conn:

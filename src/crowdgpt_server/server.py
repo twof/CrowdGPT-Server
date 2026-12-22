@@ -231,6 +231,7 @@ from crowdgpt_server.pools.times import PoolTimes
 from crowdgpt_server.pools.waiting import WaitingClients
 from crowdgpt_server.rounds import router as round_router
 from crowdgpt_server.rounds.status import RoundStatus
+from crowdgpt_server.rounds.store import RoundStore
 from crowdgpt_server.status import router as status_router
 from crowdgpt_server.status.files import StatusFiles
 from crowdgpt_server.status.dependencies import ServerInfo
@@ -1280,29 +1281,6 @@ round_state = {"current_round": 1, "round_start_time": time.time(), "round_durat
     "participating_clients": {}, "aggregations_this_round": 0,
     "last_aggregation_time": 0, "pending_deltas": [], "is_aggregating": False, "force_end_at": None}
 
-# ============ DURABLE STATE ADAPTER (P1.1) ============
-# The HTTP layer keeps its fast in-memory view.  Every mutation that matters
-# after a restart is mirrored here; boot reconstructs the in-memory view from
-# SQLite instead of starting a fresh round with empty pools.
-def _orch():
-    return ORCH
-
-def _persist_round_state(state: str = "open"):
-    if ORCH is None: return
-    try:
-        with shard_lock:
-            ORCH.scheduling.save_round(
-                round_state["current_round"], state=state,
-                started_at=round_state["round_start_time"],
-                duration_hours=round_state["round_duration_hours"],
-                last_aggregation_at=round_state.get("last_aggregation_time", 0.0),
-                force_end_at=round_state.get("force_end_at"),
-                global_step=MODEL.step,
-                participating=dict(round_state.get("participating_clients", {})),
-            )
-    except Exception as e:
-        log.warning(f"⚠️ round state persist failed: {e}")
-
 POOL_STORE = PoolStore(ORCH.scheduling if ORCH is not None else None, round_state)
 
 def _clear_pending_deltas() -> None:
@@ -1332,91 +1310,6 @@ def _persist_submission(pool: dict, client_key: str, delta_path: str, meta: dict
         )
     except Exception as e:
         log.warning(f"⚠️ submission persist failed: {e}")
-
-def _restore_orchestrator_state() -> bool:
-    """Rebuild pools, members, tickets, tasks, and the open round from SQLite."""
-    if ORCH is None: return False
-    try:
-        rnd = ORCH.scheduling.load_round()
-        if rnd is None:
-            return False
-        # Rounds that end without an update advance the round number but not the
-        # step, so compare the step saved with the round, not round == step + 1. Online mode
-        # advances the step with every batch of pools and the round stays open, so the saved step
-        # is usually behind. Ahead means the run was reset or an older checkpoint was put back.
-        if rnd.state != "open" or rnd.global_step > MODEL.step:
-            log.info(f"🗄️ Not restoring round {rnd.round} (state={rnd.state}, "
-                     f"savedStep={rnd.global_step}, globalStep={MODEL.step})")
-            return False
-        pools_view = ORCH.scheduling.load_pools(round_no=rnd.round,
-                                                statuses=("forming", "training"))
-        tickets = ORCH.admission.load_all(rnd.round)
-        submissions = ORCH.submission.load_submissions(round_no=rnd.round)
-        by_pool = {}
-        for sub in submissions:
-            if sub.pool_id and sub.delta_path and os.path.exists(sub.delta_path):
-                by_pool.setdefault(sub.pool_id, {})[sub.client_key] = sub.delta_path
-        with pool_lock:
-            pools.clear(); client_pool_map.clear(); ready_pools.clear()
-            for pv in pools_view:
-                _restored_lr = pv.target_lr if pv.target_lr is not None else LEGACY_CLIENT_LR
-                _restored_warmup = int(pv.target_warmup_steps) if pv.target_warmup_steps is not None else 0
-                p = {
-                    "pool_id": pv.pool_id, "clients": list(pv.clients),
-                    "hardware_sig": tuple(pv.hardware_sig), "status": pv.status,
-                    "created_at": pv.created_at, "last_activity": pv.last_activity,
-                    "chunk_idx": pv.chunk_idx, "task_id": pv.task_id,
-                    "target_seed": pv.target_seed, "target_autocast": pv.target_autocast,
-                    "target_optimizer": pv.target_optimizer, "target_steps": pv.target_steps,
-                    "target_lr": _restored_lr,
-                    "target_warmup_steps": _restored_warmup,
-                    **({"target_deltanet_kernel": pv.target_deltanet_kernel}
-                       if getattr(pv, "target_deltanet_kernel", None) is not None else {}),
-                    "base_step": pv.base_step, "weight_step": pv.weight_step,
-                    "restored": True,
-                    "round": pv.round, "deltas": dict(by_pool.get(pv.pool_id, {})),
-                    "power": pv.power,
-                }
-                if pv.activated_at: p["activated_at"] = pv.activated_at
-                pools[pv.pool_id] = p
-                for c in pv.clients:
-                    # Nobody could poll while the server was down. Count the silence from now, or
-                    # the first cleanup pass evicts every member.
-                    active_clients[c] = time.time()
-                    if c not in p["deltas"]: client_pool_map[c] = pv.pool_id
-                if pv.task_id:
-                    db["tasks"][pv.task_id] = {
-                        "poolId": pv.pool_id, "shardId": pv.pool_id,
-                        "chunkIdx": pv.chunk_idx, "round": pv.round,
-                        "createdAt": int(pv.created_at * 1000), "poolClients": list(pv.clients),
-                        "targetSeed": pv.target_seed,
-                        "targetLocalSteps": pv.target_steps or CROSS_CHECK["TARGET_LOCAL_STEPS"],
-                        "targetBatchSize": CROSS_CHECK["TARGET_BATCH_SIZE"],
-                        "targetAccumSteps": CROSS_CHECK["TARGET_ACCUM_STEPS"],
-                        "targetAutocast": pv.target_autocast or CROSS_CHECK["TARGET_AUTOCAST"],
-                        "targetOptimizer": pv.target_optimizer or CROSS_CHECK["TARGET_OPTIMIZER"],
-                        "targetLr": _restored_lr,
-                        "targetWarmupSteps": _restored_warmup,
-                        **({"targetDeltaNetKernel": pv.target_deltanet_kernel}
-                           if getattr(pv, "target_deltanet_kernel", None) is not None else {}),
-                        "baseStep": pv.base_step,
-                    }
-        with shard_lock:
-            TICKETS.restore(tickets, rnd.round)
-            round_state["current_round"] = rnd.round
-            round_state["round_start_time"] = rnd.started_at
-            round_state["round_duration_hours"] = rnd.duration_hours
-            round_state["last_aggregation_time"] = rnd.last_aggregation_at
-            round_state["force_end_at"] = rnd.force_end_at
-            round_state["participating_clients"] = dict(rnd.participating)
-            round_state["is_aggregating"] = False
-        log.info(f"🗄️ Restored round {rnd.round}: {len(pools_view)} pool(s), "
-                 f"{len(TICKETS.by_client)} live ticket(s), {len(submissions)} submission record(s)")
-        return True
-    except Exception as e:
-        log.error(f"❌ Orchestrator restore failed: {e}")
-        import traceback; traceback.print_exc()
-        return False
 
 FL_CONFIG = {
     "CONSENSUS_REQUIRED": 1, "CHECKPOINT_INTERVAL": 1,
@@ -1804,6 +1697,8 @@ CHUNKS = ChunkSchedule(DATASET, lock=shard_lock, cache_file=DATASET_CACHE_FILE, 
 
 LIVE_CLIENTS = LiveClients(active=active_clients, hardware=client_hardware, round_state=round_state, config=FL_CONFIG)
 
+ROUNDS = RoundStore(ORCH, live=LIVE_CLIENTS, model=MODEL, pools=POOLS, tasks=db["tasks"], tickets=TICKETS, cross_check=CROSS_CHECK, lock=shard_lock)
+
 # ============ MATCHMAKING (STRICT, FP32-FIRST, v2.3) ============
 RESCUE = RescueSeats(POOLS, client_hardware, waiting=WAITING, model=MODEL, compat=COMPAT, sizer=SIZER, store=POOL_STORE,
                      publog=PUB, round_state=round_state, cross_check=CROSS_CHECK, matchmaking=MATCHMAKING,
@@ -2124,14 +2019,14 @@ TASK_PAYLOAD = TaskPayload(
 TASKS = TaskDispatcher(
     live=LIVE_CLIENTS, pools=POOLS, users=USERS, dataset=DATASET, chunks=CHUNKS, sizer=SIZER, lifecycle=LIFECYCLE, matchmaker=MATCHMAKER,
     times=POOL_TIMES, tickets=TICKETS, payload=TASK_PAYLOAD, limits=HARDEN, round_config=ROUND_CONFIG, matchmaking=MATCHMAKING,
-    free_disk=lambda: _free_disk_bytes(), persist_round=lambda: _persist_round_state(), shard_lock=shard_lock,
+    free_disk=lambda: _free_disk_bytes(), persist_round=ROUNDS.save, shard_lock=shard_lock,
     shortest_s=ROUND_END_MIN_TRAIN_S + ROUND_END_MARGIN_S, hub_only=BLOCK_COORDINATOR_WEIGHT_STREAMS and HF_ENABLED)
 
 ROUND_STATUS = RoundStatus(
     live=LIVE_CLIENTS, pools=POOLS, model=MODEL, spec=MODEL_SPEC, published=PUBLISHED, downloads=DOWNLOADS, codecs=CODEC_GATE,
     versions=CLIENT_VERSIONS, momentum=MOMENTUM, average=AVERAGE, queue=AGG_QUEUE, flow=TASKS.flow, gate=GATE, anchor=ANCHOR,
     refusals=REFUSALS, traffic=TRAFFIC, publog=PUB, round_config=ROUND_CONFIG, matchmaking=MATCHMAKING,
-    persist_round=lambda: _persist_round_state(), shard_lock=shard_lock, stale_steps=HF_STALE_STEPS,
+    persist_round=ROUNDS.save, shard_lock=shard_lock, stale_steps=HF_STALE_STEPS,
     upload_steps=HF_UPLOAD_MAX_STEPS, stale_damp_half_steps=STALE_DAMP_HALF_STEPS)
 
 # ============ BACKGROUND THREADS ============
@@ -2262,7 +2157,7 @@ def round_watchdog():
                                                         force_end_at=None, global_step=MODEL.step,
                                                         participating=dict(round_state["participating_clients"]))
                         except Exception as e: log.warning(f"⚠️ close-round persist failed: {e}")
-                    _persist_round_state()
+                    ROUNDS.save()
                     if success or loss_rejected: CHUNKS.save()
                     _pub_round_end(current_round_ending, success, loss_rejected, len(ready))
                     log.info(f"🚀 Round {round_state['current_round']} started (step {MODEL.step})")
@@ -2279,7 +2174,7 @@ def round_watchdog():
                         round_state["current_round"] += 1
                         round_state["round_start_time"] = time.time()
                         round_state["participating_clients"] = {}
-                        _persist_round_state()
+                        ROUNDS.save()
             elif UPLOADER.due(time.time()):
                 UPLOADER.last_attempt = time.time()
                 log.info(f"🤗 Triggering periodic HF bf16 sync (step={MODEL.step}, hfStep={PUBLISHED.step}, lag={MODEL.step - PUBLISHED.step})")
@@ -3030,7 +2925,7 @@ app.state.country_lookup = COUNTRY_LOOKUP
 app.state.live_clients = LIVE_CLIENTS
 app.include_router(geo_router.router)
 app.state.coordinator = Coordinator(round_state=round_state, round_lock=shard_lock,
-                                    persist_round_state=_persist_round_state, purge_user_work=_purge_user_work,
+                                    persist_round_state=ROUNDS.save, purge_user_work=_purge_user_work,
                                     persist_pool_removed=POOL_STORE.removed,
                                     refresh_status=lambda: STATUS_FILES.write(push_hf=False), power_config=POWER)
 app.state.public_url = HARDEN["PUBLIC_URL"]
@@ -3047,7 +2942,7 @@ app.state.status_files = STATUS_FILES
 app.state.weight_admin = WeightAdmin(
     model=MODEL, checkpoints=CHECKPOINTS, momentum=MOMENTUM, average=AVERAGE, snapshots=SNAPSHOTS, ratchet=RATCHET, budget=BUDGET,
     weight_norm=WEIGHT_NORM, stats=RUN_STATS, round_state=round_state, dataset=DATASET, chunks=CHUNKS, pools=POOLS, tickets=TICKETS.by_client,
-    init_weights=lambda: build_init_weights(), fetch=_fetch_published, persist_round=_persist_round_state,
+    init_weights=lambda: build_init_weights(), fetch=_fetch_published, persist_round=ROUNDS.save,
     queue_lock=AGG_QUEUE.lock, shard_lock=shard_lock, weights_lock=weights_lock, stats_lock=stats_lock,
     drop_cache=_drop_page_cache, trim_heap=_trim_heap)
 app.include_router(model_admin_router.router)
@@ -3121,22 +3016,21 @@ async def startup():
     atexit.register(emergency_save)
     COUNTRIES.load()
     CHUNKS.reconcile(); CHUNKS.ensure_permutation(); CHUNKS.recover()
-    restored = _restore_orchestrator_state()
+    restored = ROUNDS.restore()
     # The round duration is configuration, not saved state.  MAX_ROUND_HOURS has no other
     # executable consumer: the live value is round_state["round_duration_hours"], which the
     # restore above overwrites from SQLite and every round end re-persists — so a persisted
     # 4.0 would otherwise survive this edit forever.  One operator edit must win.
     round_state["round_duration_hours"] = ROUND_CONFIG["MAX_ROUND_HOURS"]
     if restored:
-        _persist_round_state()
+        ROUNDS.save()
     if not restored:
         with pool_lock:
             pools.clear(); client_pool_map.clear(); ready_pools.clear()
         round_state["round_start_time"] = time.time()
-        last = ORCH.scheduling.load_round() if ORCH is not None else None
         # Never reuse a round number: records and receipts are keyed by round.
-        round_state["current_round"] = max(MODEL.step + 1, (last.round + 1) if last else 0)
-        _persist_round_state()
+        round_state["current_round"] = max(MODEL.step + 1, (ROUNDS.last_number() or 0) + 1)
+        ROUNDS.save()
     requeued = AGG_QUEUE.restore()
     try:
         if not restored:
