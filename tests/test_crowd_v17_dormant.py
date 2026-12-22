@@ -61,19 +61,6 @@ def _chunks(state, *, lock=None, find_hf=lambda: None, find_local=lambda: None):
     return chunks
 
 
-class _FakeResponse:
-    def __init__(self, content=b"", status_code=200, media_type="application/json", headers=None):
-        self.body = content
-        self.status_code = status_code
-        self.media_type = media_type
-        self.headers = headers or {}
-
-
-class _FakeRequest:
-    def __init__(self, headers=None):
-        self.headers = headers or {}
-
-
 class CrowdV17ConfigAndInitTests(unittest.TestCase):
     def setUp(self):
         self.presets = _extract_model_presets()
@@ -175,25 +162,12 @@ class CrowdV17ConfigAndInitTests(unittest.TestCase):
 
 class CrowdV17GateAndMatchmakingTests(unittest.TestCase):
     def _make_ns(self, model_version="v1.6"):
-        log = logging.getLogger(f"test_v17_{model_version}")
-        log.addHandler(logging.NullHandler())
-        ns = {
-            "json": json, "log": log, "Optional": Optional, "Dict": Dict,
-            "Response": _FakeResponse,
-            "Request": object,
-            "MODEL_VERSION": model_version,
-            "client_hardware": {},
-            "get_client_key": lambda req: "user:test",
-        }
-        _load((
-            "_parse_client_model_versions", "_model_version_gate",
-        ), ns)
+        ns = {"client_hardware": {}}
         ns["COMPAT"] = Compatibility(ns["client_hardware"], bf16="arch", model_version=model_version)
         return ns
 
-    def test_v16_gate_is_dormant_and_hw_sig_is_9_tuple(self):
+    def test_v16_hw_sig_is_9_tuple(self):
         ns = self._make_ns("v1.6")
-        self.assertIsNone(ns["_model_version_gate"](_FakeRequest({})))
         ns["client_hardware"]["user:a"] = {
             "backend": "CUDA", "bs": 2, "autocast": "bf16", "optim": "adamw8bit",
             "gpu": "RTX 4090", "compute_cap": "sm_89", "engram": True,
@@ -202,21 +176,6 @@ class CrowdV17GateAndMatchmakingTests(unittest.TestCase):
         sig = ns["COMPAT"].signature("user:a")
         self.assertEqual(len(sig), 9)
         self.assertIsNone(ns["COMPAT"].target_deltanet_kernel({"clients": ["user:a"]}))
-
-    def test_v17_gate_blocks_legacy_clients_with_426(self):
-        ns = self._make_ns("v1.7")
-        resp_missing = ns["_model_version_gate"](_FakeRequest({}))
-        self.assertIsNotNone(resp_missing)
-        self.assertEqual(resp_missing.status_code, 426)
-        self.assertEqual(resp_missing.headers.get("X-Required-Model-Version"), "v1.7")
-        self.assertEqual(json.loads(resp_missing.body)["reason"], "model_version_required")
-
-        resp_v16_only = ns["_model_version_gate"](_FakeRequest({"X-Client-Model-Versions": "v1.6"}))
-        self.assertIsNotNone(resp_v16_only)
-        self.assertEqual(resp_v16_only.status_code, 426)
-
-        self.assertIsNone(ns["_model_version_gate"](_FakeRequest({"X-Client-Model-Versions": "v1.6,v1.7"})))
-        self.assertIsNone(ns["_model_version_gate"](_FakeRequest({"X-Client-Model-Versions": "1.7"})))
 
     def test_v17_deltanet_kernel_cohort_separation_and_fallback(self):
         ns = self._make_ns("v1.7")

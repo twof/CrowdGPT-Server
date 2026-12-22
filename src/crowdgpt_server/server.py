@@ -236,6 +236,7 @@ from crowdgpt_server.status.files import StatusFiles
 from crowdgpt_server.status.dependencies import ServerInfo
 from crowdgpt_server.storage.cleanup import Cleanup
 from crowdgpt_server.storage.usage import DiskUsage
+from crowdgpt_server.tasks.requirements import CodecGate, DeltaCodecs, check_model_version, parse_model_versions
 from crowdgpt_server.tasks.tickets import TaskTickets
 from crowdgpt_server.uploads import objects as object_router
 from crowdgpt_server.uploads import router as upload_router
@@ -1768,193 +1769,8 @@ def _projection_required() -> bool:
     except Exception:
         return False
 
-# ============ DELTA CODEC GATE ============
-# Peers that advertised `X-Client-Delta-Codec: sparse` and then uploaded a DENSE delta.
-#
-# The header is a build-time capability (`CODEC_CAPABILITY`), not the codec the client actually
-# used: when `crowd_sparse` is missing or too old next to client.py, `_effective_codec()` falls
-# back to dense while the header keeps claiming sparse.  Such a peer passes this gate, trains
-# for twenty minutes, uploads 1.26 GB and is refused — measured on the 2026-12-01/02 log as 176
-# refusals across 8 peers, one of them retrying for twelve hours straight, and none of it visible
-# outside a log.warning in a 117k-line file.  Remembering the peer turns that into a two-second
-# refusal and, more importantly, keeps it out of a pool where it holds a seat it cannot fill
-# (that is what left pools sitting at 1/2 and 1/3 until the round watchdog discarded them).
-_DENSE_LIARS: Dict[str, float] = {}
-_DENSE_LIAR_TTL_S = 6 * 3600     # one retry window per peer, so a fixed client recovers by itself
-# The writers run on the event loop (routes) while /fl/round_status reads from the threadpool,
-# and iterating a dict another thread is resizing raises RuntimeError — which would turn the
-# endpoint every client polls into a 500.  One lock, three tiny helpers.
-_DENSE_LIARS_LOCK = threading.Lock()
-
-
-def _mark_dense_liar(client_key: str) -> bool:
-    """Record a peer that advertised sparse and uploaded dense. True if it is newly recorded."""
-    now = time.time()
-    with _DENSE_LIARS_LOCK:
-        if len(_DENSE_LIARS) > 512:      # expired entries are read-filtered, so drop them here
-            for k in [k for k, t in _DENSE_LIARS.items() if now - t >= _DENSE_LIAR_TTL_S]:
-                _DENSE_LIARS.pop(k, None)
-        new = client_key not in _DENSE_LIARS
-        _DENSE_LIARS[client_key] = now
-    return new
-
-
-def _dense_liar_age(client_key: str) -> Optional[float]:
-    with _DENSE_LIARS_LOCK:
-        t = _DENSE_LIARS.get(client_key)
-    return None if t is None else time.time() - t
-
-
-def _dense_liars_snapshot(ttl_s: float) -> Dict[str, float]:
-    now = time.time()
-    with _DENSE_LIARS_LOCK:
-        return {k: now - t for k, t in _DENSE_LIARS.items() if now - t < ttl_s}
-
-
-def _delta_codec_gate(request: Request):
-    """Refuse a client that cannot ship the codec this deployment *requires*.
-
-    Only active under `DENSE_DELTA_POLICY == "reject"`.  With "deprecated" nothing is refused
-    here: a peer that falls back to dense is allowed to train, and its delta is accepted and
-    marked deprecated at submit time.  Refusing at task time was the cheaper half of the
-    strict mode (it spent no GPU), but it still turned an upgrade into a lockout — and a
-    locked-out peer is indistinguishable from a dead one in every other number this server
-    reports.
-    """
-    if CLIENT_CODEC != "sparse" or DENSE_DELTA_POLICY != "reject": return None
-    try: client_key = get_client_key(request)
-    except Exception: client_key = ""
-    lied_at = _dense_liar_age(client_key) if client_key else None
-    if lied_at is not None and lied_at < _DENSE_LIAR_TTL_S:
-        log.info(f"🚫 refusing {client_key}: advertises sparse but uploaded a dense delta "
-                 f"{int(lied_at / 60)} min ago")
-        return Response(content=json.dumps({
-            "status": "update_required",
-            "reason": "codec_header_lies",
-            "detail": ("Your client sends X-Client-Delta-Codec: sparse but uploads a DENSE delta, "
-                       "which means crowd_sparse.py next to client.py is missing or from an older "
-                       "release. Reinstall both files from the same release."),
-            "requires": {"deltaCodec": "sparse", "sparseFrac": CLIENT_SPARSE_FRAC}}).encode(),
-            status_code=426, media_type="application/json",
-            headers={"X-Status": "update", "X-Required-Codec": "sparse"})
-    got = str(request.headers.get("X-Client-Delta-Codec") or "").strip().lower()
-    if got == "sparse": return None
-    log.info(f"🚫 refusing {client_key or 'a client'} without sparse support "
-             f"(X-Client-Delta-Codec={got or 'absent'})")
-    return Response(content=json.dumps({
-        "status": "update_required",
-        "reason": "sparse_delta_required",
-        "detail": ("This deployment only accepts sparse (SPK1) deltas: update client.py, "
-                   "which then sends X-Client-Delta-Codec: sparse."),
-        "requires": {"deltaCodec": "sparse", "sparseFrac": CLIENT_SPARSE_FRAC}}).encode(),
-        status_code=426, media_type="application/json",
-        headers={"X-Status": "update", "X-Required-Codec": "sparse"})
-
-# ============ ENGRAM CODEC GATE ============
-_ENGRAM_LIARS: Dict[str, float] = {}
-_ENGRAM_LIAR_TTL_S = 6 * 3600
-_ENGRAM_LIARS_LOCK = threading.Lock()
-
-
-def _mark_engram_liar(client_key: str) -> bool:
-    """Record a peer that advertised q4 engram support but uploaded bf16."""
-    now = time.time()
-    with _ENGRAM_LIARS_LOCK:
-        if len(_ENGRAM_LIARS) > 512:
-            for k in [k for k, t in _ENGRAM_LIARS.items() if now - t >= _ENGRAM_LIAR_TTL_S]:
-                _ENGRAM_LIARS.pop(k, None)
-        new = client_key not in _ENGRAM_LIARS
-        _ENGRAM_LIARS[client_key] = now
-    return new
-
-
-def _engram_liar_age(client_key: str) -> Optional[float]:
-    with _ENGRAM_LIARS_LOCK:
-        t = _ENGRAM_LIARS.get(client_key)
-    return None if t is None else time.time() - t
-
-
-def _engram_codec_gate(request: Request):
-    """Refuse engram-active clients that cannot ship q4 when ENGRAM_CODEC_POLICY == 'reject'.
-
-    Under the default 'prefer' policy nothing is refused here so rolling upgrades stay seamless:
-    updated clients (4.24+) see targetEngramCodec='q4' and ship q4, while older clients keep
-    shipping bf16 until the operator flips CROWDGPT_ENGRAM_CODEC_POLICY=reject (or bumps
-    min_client_version).
-    """
-    if CLIENT_ENGRAM_CODEC != "q4" or ENGRAM_CODEC_POLICY != "reject":
-        return None
-    if str(request.headers.get("X-Client-Engram", "1")).strip() == "0":
-        return None
-    try: client_key = get_client_key(request)
-    except Exception: client_key = ""
-    lied_at = _engram_liar_age(client_key) if client_key else None
-    if lied_at is not None and lied_at < _ENGRAM_LIAR_TTL_S:
-        log.info(f"🚫 refusing {client_key}: advertises q4 engram codec but uploaded bf16 "
-                 f"{int(lied_at / 60)} min ago")
-        return Response(content=json.dumps({
-            "status": "update_required",
-            "reason": "engram_codec_header_lies",
-            "detail": ("Your client advertises X-Client-Engram-Codec: q4 but uploaded a bf16 "
-                       "engram delta. Reinstall client.py from the latest release."),
-            "requires": {"engramCodec": "q4"}}).encode(),
-            status_code=426, media_type="application/json",
-            headers={"X-Status": "update", "X-Required-Engram-Codec": "q4"})
-    got = str(request.headers.get("X-Client-Engram-Codec") or "").strip().lower()
-    if got == "q4":
-        return None
-    log.info(f"🚫 refusing {client_key or 'a client'} without q4 engram support "
-             f"(X-Client-Engram-Codec={got or 'absent'})")
-    return Response(content=json.dumps({
-        "status": "update_required",
-        "reason": "engram_q4_required",
-        "detail": ("This deployment requires 4-bit quantized engram deltas (q4): update client.py, "
-                   "which then sends X-Client-Engram-Codec: q4."),
-        "requires": {"engramCodec": "q4"}}).encode(),
-        status_code=426, media_type="application/json",
-        headers={"X-Status": "update", "X-Required-Engram-Codec": "q4"})
-
-
-def _parse_client_model_versions(raw: Optional[str]) -> set:
-    if not raw:
-        return set()
-    out = set()
-    for part in str(raw).split(","):
-        p = part.strip().lower()
-        if p in ("1.6", "v1.6"):
-            out.add("v1.6")
-        elif p in ("1.7", "v1.7"):
-            out.add("v1.7")
-        elif p:
-            out.add(p)
-    return out
-
-
-def _model_version_gate(request: Request):
-    """Refuse clients that do not advertise support for the active model architecture.
-
-    Completely dormant on v1.6 (returns None immediately). When CROWDGPT_MODEL_VERSION=v1.7
-    is enabled, requires ``v1.7`` in ``X-Client-Model-Versions`` so pre-4.36 v1.6-only clients
-    receive HTTP 426 and auto-update cleanly instead of crashing on a CrowdV17 checkpoint.
-    """
-    active = globals().get("MODEL_VERSION", "v1.6")
-    if active == "v1.6":
-        return None
-    supported = _parse_client_model_versions(request.headers.get("X-Client-Model-Versions"))
-    if active in supported:
-        return None
-    try: client_key = get_client_key(request)
-    except Exception: client_key = ""
-    log.info(f"🚫 refusing {client_key or 'a client'} without {active} model support "
-             f"(X-Client-Model-Versions={request.headers.get('X-Client-Model-Versions') or 'absent'})")
-    return Response(content=json.dumps({
-        "status": "update_required",
-        "reason": "model_version_required",
-        "detail": (f"This deployment is training Crowd-{active}: update client.py to 4.36+, "
-                   f"which advertises {active} in X-Client-Model-Versions."),
-        "requires": {"modelVersion": active}}).encode(),
-        status_code=426, media_type="application/json",
-        headers={"X-Status": "update", "X-Required-Model-Version": active})
+CODEC_GATE = CodecGate(DeltaCodecs(base=CLIENT_CODEC, sparse_frac=CLIENT_SPARSE_FRAC, dense_policy=DENSE_DELTA_POLICY,
+                                   engram=CLIENT_ENGRAM_CODEC, engram_policy=ENGRAM_CODEC_POLICY))
 
 # ============ SUBNET HELPERS ============
 def ban_subnet(ip: str, reason: str, hours: int = 24):
@@ -2400,7 +2216,7 @@ CLEANUP = Cleanup(
     deltas=DELTA_TEMP_DIR, work=WORK_TMP, usage=DISK_USAGE, free_disk=lambda: _free_disk_bytes(), pools=POOLS, queue=AGG_QUEUE, live=LIVE_CLIENTS,
     waiting=WAITING, uploads=UPLOADS, snapshots=SNAPSHOTS, streams=STREAMS, lifecycle=LIFECYCLE, auth_limits=AUTH_LIMITS,
     db=db, tickets=TICKETS.by_client, tickets_by_task=TICKETS.by_task, round_state=round_state,
-    last_seen=[client_last_submit, _DENSE_LIARS], per_round=[submit_counts_client, submit_counts_subnet],
+    last_seen=[client_last_submit, CODEC_GATE.dense.seen], per_round=[submit_counts_client, submit_counts_subnet],
     config=FL_CONFIG, trim_heap=_trim_heap)
 
 def _bg_hf_upload_and_status():
@@ -2637,7 +2453,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                     and CLIENT_ENGRAM_CODEC == "q4" and engram_codec != "q4"
                     and ENGRAM_CODEC_POLICY == "reject"):
                 log.warning(f"🚫 {client_key}: bf16 engram delta refused (this deployment requires q4)")
-                if _mark_engram_liar(client_key):
+                if CODEC_GATE.engram.mark(client_key):
                     PUB.event("engram_bf16_refused", user=PUB.who(client_key),
                               note="uploaded bf16 engram under ENGRAM_CODEC_POLICY=reject")
                 raise HTTPException(status_code=426, detail={
@@ -2660,7 +2476,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                     # it. Refusing after the upload wastes only this one; accepting it silently
                     # means 2.5 GB of disk per submission and no way to fit 100 clients.
                     log.warning(f"🚫 {client_key}: dense delta refused (this deployment requires sparse)")
-                    if _mark_dense_liar(client_key):
+                    if CODEC_GATE.dense.mark(client_key):
                         PUB.event("dense_refused", user=PUB.who(client_key),
                                   note="advertises sparse, uploaded dense — now refused at /fl/task")
                     raise HTTPException(status_code=426, detail={
@@ -2671,7 +2487,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                 # norm, clamp, store, scatter — which is the same arithmetic a sparse block
                 # reaches through `index_add_`, so the aggregate is not approximated.
                 dense_deprecated = True
-                if _mark_dense_liar(client_key):
+                if CODEC_GATE.dense.mark(client_key):
                     PUB.event("dense_deprecated", user=PUB.who(client_key),
                               note="accepted and aggregated; the client still ships dense")
                 log.warning(f"⚠️ {client_key}: DENSE delta accepted (deprecated) — crowd_sparse.py "
@@ -3488,8 +3304,7 @@ def get_round_status(request: Request):
     # a DENSE delta, with their age in seconds — accepted, but they are the ones to nudge.
     with _REFUSED_LOCK:
         refusals = dict(sorted(_REFUSED.items(), key=lambda kv: -kv[1])[:20])
-    dense_senders = sorted(_dense_liars_snapshot(_DENSE_LIAR_TTL_S).items(),
-                           key=lambda kv: kv[1])[:20]
+    dense_senders = sorted(CODEC_GATE.dense.recent().items(), key=lambda kv: kv[1])[:20]
     dense_senders = [(PUB.who(k), int(age)) for k, age in dense_senders]   # anonymous / salted name, never the key
     return {"current_round": round_state["current_round"], "round_elapsed_hours": round_elapsed_hours,
         "max_round_hours": client_max_round, "round_duration_hours": round_state["round_duration_hours"],
@@ -3555,11 +3370,9 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
     if _reason: raise HTTPException(status_code=403, detail=_reason)
     _gate = CLIENT_VERSIONS.check(request)
     if _gate is not None: return _gate
-    _codec_gate = _delta_codec_gate(request)
+    _codec_gate = CODEC_GATE.check(request)
     if _codec_gate is not None: return _codec_gate
-    _engram_gate = _engram_codec_gate(request)
-    if _engram_gate is not None: return _engram_gate
-    _model_gate = _model_version_gate(request)
+    _model_gate = check_model_version(request, MODEL_VERSION)
     if _model_gate is not None: return _model_gate
     client_ip = get_client_ip(request)
     client_key = get_client_key(request)
@@ -3596,7 +3409,7 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
         "compiled": _parse_bool_header(request.headers.get("X-Client-Compiled")),
         "supports_target_lr": _parse_bool_header(request.headers.get("X-Client-Target-Lr")) is True,
         "supports_target_warmup": _parse_bool_header(request.headers.get("X-Client-Target-Warmup")) is True,
-        "model_versions": sorted(_parse_client_model_versions(request.headers.get("X-Client-Model-Versions"))),
+        "model_versions": sorted(parse_model_versions(request.headers.get("X-Client-Model-Versions"))),
         "deltanet_kernel": ((request.headers.get("X-Client-DeltaNet-Kernel") or "").strip().lower()
                             if (request.headers.get("X-Client-DeltaNet-Kernel") or "").strip().lower() in ("fla", "torch")
                             else ""),

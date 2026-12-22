@@ -77,11 +77,6 @@ class _Req:
     url = type("U", (), {"path": "/fl/submit"})()
 
 
-class _ReqSparse(_Req):
-    """A client that advertises the sparse codec, so the task-time gate lets it through."""
-    headers = {**_Req.headers, "X-Client-Delta-Codec": "sparse"}
-
-
 class UploadToAggregationTest(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory(prefix="upagg_")
@@ -695,20 +690,6 @@ class UploadToAggregationTest(unittest.TestCase):
         self.assertEqual(cm.exception.detail["reason"], "sparse_delta_required")
         self.assertEqual(cm.exception.detail["requires"]["deltaCodec"], "sparse")
         self.assertNotIn(CLIENT_KEY, server.pools["p1"]["deltas"])
-
-    def test_the_task_gate_turns_away_a_client_that_cannot_ship_sparse(self):
-        """Refused at /fl/task, before the client trains for half an hour."""
-        server.CLIENT_CODEC = "sparse"
-        server.DENSE_DELTA_POLICY = "reject"
-        self.assertIsNone(server._delta_codec_gate(_ReqSparse()))
-        resp = server._delta_codec_gate(_Req())
-        self.assertIsNotNone(resp)
-        self.assertEqual(resp.status_code, 426)
-        self.assertEqual(resp.headers["X-Required-Codec"], "sparse")
-        self.assertEqual(json.loads(resp.body)["reason"], "sparse_delta_required")
-        # one constant rolls it back to accepting dense again
-        server.CLIENT_CODEC = "off"
-        self.assertIsNone(server._delta_codec_gate(_Req()))
 
     def test_sparse_index_out_of_range_is_rejected(self):
         idx = np.array([MODEL_SIZE], dtype=np.uint32)
