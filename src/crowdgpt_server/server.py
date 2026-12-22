@@ -162,11 +162,13 @@ from crowdgpt_server.config.aggregation import (AGG_CHECKPOINT_EVERY, CROWDGPT_A
                                                 online_max_batch, online_step_tokens, stale_damp_half_steps)
 from crowdgpt_server.config.codecs import delta_codecs
 from crowdgpt_server.config.crosschecks import cross_check_settings, pool_bf16, two_delta_limits
+from crowdgpt_server.config.dataset import dataset_settings, refresh_interval_s
 from crowdgpt_server.config.env import env_float, env_int
 from crowdgpt_server.config.hub import HF_UPLOAD_INTERVAL_HOURS, dataset_repo_id, hub_repo_id, hub_settings
 from crowdgpt_server.config.limits import (MAX_CHUNK_BYTES, MAX_CHUNKS, MAX_DECOMPRESSED_BYTES, MAX_DIRECT_BODY_BYTES, MAX_SUBMIT_HEADER_BYTES,
                                             MAX_TOTAL_UPLOAD_BYTES, client_limits, upload_ttl_s)
 from crowdgpt_server.config.matchmaking import matchmaking_settings, power_settings, round_end
+from crowdgpt_server.config.model import init_mode, lora_settings, snapshot_ring
 from crowdgpt_server.config.training import round_settings, training_settings
 from crowdgpt_server.admin import accounts as account_admin_router, geo as geo_admin_router, moderation as moderation_router, pools as pool_admin_router, rounds as round_admin_router
 from crowdgpt_server.admin import disk as disk_admin_router, model as model_admin_router
@@ -329,30 +331,9 @@ POOL_LAG = PoolLag(CROWDGPT_MAX_STALE_STEPS)
 
 # ============ MODEL ============
 MODEL_CONFIG = dict(MODEL_PRESETS[MODEL_VERSION])
-LORA_CONFIG = {
-    "FULL_RANK": MODEL_CONFIG["dim"],
-    "RANK_TIERS": {"minimal": 32, "low": 64, "medium": 128, "high": 256,
-                   "ultra": 512, "extreme": 1024, "max": 2048, "full": MODEL_CONFIG["dim"]},
-    "DEFAULT_RANK": MODEL_CONFIG["dim"], "WEIGHT_BY_RANK": True, "LOG_EFFECTIVE_RANK": True,
-}
-_FALLBACK_CHUNKS_RAW = (os.getenv("CROWDGPT_FALLBACK_CHUNKS", "") or "").strip()
-_DEFAULT_FALLBACK_CHUNKS = (
-    int(_FALLBACK_CHUNKS_RAW) if _FALLBACK_CHUNKS_RAW.isdigit()
-    else (0 if MODEL_VERSION == "v1.7" else 5659)
-)
-DATASET_CONFIG = {
-    "repoId": DATASET_REPO_ID,
-    # Offline fallback only when HF discovery, local chunks/, and cached DATASET.info.json are all
-    # unavailable. For v1.7 (growing dataset), defaults to 0 so the server never fabricates guessed
-    # chunk IDs unless CROWDGPT_FALLBACK_CHUNKS is explicitly configured; v1.6 keeps 5659 unchanged.
-    "totalChunks": _DEFAULT_FALLBACK_CHUNKS,
-    "subChunkMB": 10,
-    "tokensPerSample": MODEL_CONFIG["maxSeqLen"] + 1,
-    "tokenBytes": 2 if MODEL_VERSION == "v1.7" else 4,
-}
-# Periodic HF dataset refresh interval for growing datasets (default 30 min; 0 disables)
-DATASET_REFRESH_INTERVAL_S = int(os.getenv("CROWDGPT_DATASET_REFRESH_S", "1800") or "1800")
-
+LORA_CONFIG = lora_settings(MODEL_CONFIG["dim"])
+DATASET_CONFIG = dataset_settings(MODEL_VERSION, repo_id=DATASET_REPO_ID, max_seq_len=MODEL_CONFIG["maxSeqLen"])
+DATASET_REFRESH_INTERVAL_S = refresh_interval_s()
 
 MODEL_SIZE = calculate_model_size(MODEL_CONFIG)
 log.info(f"🧮 {MODEL_CONFIG['architecture']} ({MODEL_VERSION}) size: {MODEL_SIZE:,} params (~{MODEL_SIZE*4/1024/1024:.2f} MB FP32)")
@@ -361,13 +342,7 @@ ENG_DIM = int(MODEL_CONFIG.get("engramDim", MODEL_CONFIG["dim"]))
 ENG_PARAMS = ENG_NUM_BUCKETS * ENG_DIM
 log.info(f"🧠 Engram size: {ENG_PARAMS:,} params ({ENG_NUM_BUCKETS:,} x {ENG_DIM}, ~{ENG_PARAMS*4/1024/1024:.2f} MB FP32)")
 
-# Fresh-run initialisation (PLAN.md §4): N(0,0.02) for every weight matrix, LayerNorm
-# weight 1 / bias 0.  "flat" keeps the pre-v2 behaviour of drawing N(0,0.02) for *all*
-# base parameters, LayerNorm included — that is what v1 actually ran with, and its
-# ln1.weight started at rms 0.02 instead of 1.  Kept selectable so the two runs stay
-# comparable; the documented init is the default.
-INIT_MODE = (os.getenv("CROWDGPT_INIT_MODE", "ln_identity") or "ln_identity").strip().lower()
-if INIT_MODE not in ("ln_identity", "flat"): INIT_MODE = "ln_identity"
+INIT_MODE = init_mode()
 
 WEIGHT_NORM = WeightNorm()
 
@@ -378,9 +353,7 @@ client_hardware: Dict[str, dict] = {}
 
 MODEL = ModelState()
 FRESH_WEIGHTS = FreshWeights(MODEL, config=MODEL_CONFIG, engram_size=ENG_PARAMS, mode=INIT_MODE)
-# Default 1 preserves minimal disk footprint; disk-backed snapshots use ~0 MB anonymous RAM
-# even when many slow clients stream overlapping steps simultaneously.
-SNAPSHOT_RING_MAX = max(1, int(os.getenv("CROWDGPT_SNAPSHOT_RING", "1")))
+SNAPSHOT_RING_MAX = snapshot_ring()
 RUN_STATS = RunStats()
 
 DATASET = DatasetState(info={
