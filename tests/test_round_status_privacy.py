@@ -29,8 +29,7 @@ def _request(path="/fl/round_status", ip="198.51.100.9"):
 
 class RoundStatusPrivacy(unittest.TestCase):
     def setUp(self):
-        with server._DENSE_LIARS_LOCK:
-            self._liars = dict(server._DENSE_LIARS); server._DENSE_LIARS.clear()
+        dense = server.CODEC_GATE.dense.seen; self._dense = dict(dense); dense.clear()
         with server._REFUSED_LOCK:
             self._refused = dict(server._REFUSED); server._REFUSED.clear()
         self._participants = dict(server.round_state["participating_clients"])
@@ -38,8 +37,7 @@ class RoundStatusPrivacy(unittest.TestCase):
         p.start(); self.addCleanup(p.stop)
 
     def tearDown(self):
-        with server._DENSE_LIARS_LOCK:
-            server._DENSE_LIARS.clear(); server._DENSE_LIARS.update(self._liars)
+        dense = server.CODEC_GATE.dense.seen; dense.clear(); dense.update(self._dense)
         with server._REFUSED_LOCK:
             server._REFUSED.clear(); server._REFUSED.update(self._refused)
         server.round_state["participating_clients"].clear()
@@ -54,8 +52,8 @@ class RoundStatusPrivacy(unittest.TestCase):
         asyncio.run(server._count_refusals(_request(path), call_next))
 
     def test_dense_senders_are_listed_without_their_address_or_account(self):
-        server._mark_dense_liar(f"ip:{PEER_IP}")
-        server._mark_dense_liar(f"user:{PEER_UUID}:dev:laptop")
+        server.CODEC_GATE.dense.mark(f"ip:{PEER_IP}")
+        server.CODEC_GATE.dense.mark(f"user:{PEER_UUID}:dev:laptop")
         text = self._status_text()
         self.assertNotIn(PEER_IP, text)
         self.assertNotIn(PEER_UUID, text)

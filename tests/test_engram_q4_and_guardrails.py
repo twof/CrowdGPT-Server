@@ -5,10 +5,8 @@ Covers:
    `encode_engram_q4_rows`, `decode_engram_q4_rows`): wire size, accuracy
    (cosine > 0.99), odd/non-multiple-of-128 widths, zero/extreme values,
    chunked streaming equivalence, and malformed/NaN/negative-scale rejection.
-2. Rolling-upgrade guardrails:
-   - `_engram_codec_gate` under `prefer` vs `reject`, `X-Client-Engram: 0`,
-     and header-liar fast refusal.
-   - `CROWDGPT_SPARSE_FRAC` and `CROWDGPT_DENSE_DELTA_POLICY` env wiring.
+2. `CROWDGPT_SPARSE_FRAC` and `CROWDGPT_DENSE_DELTA_POLICY` env wiring; the refusals are in
+   test_task_requirements.py.
 3. End-to-end streaming decode in `process_decompressed_payload` for both q4
    and legacy bf16 (absent `engramCodec`), init mismatch, unknown codec,
    NaN-scale rejection, and `ENGRAM_CODEC_POLICY=reject`.
@@ -20,9 +18,7 @@ import logging
 import math
 import os
 import struct
-import sys
 import tempfile
-import threading
 import time
 import unittest
 from pathlib import Path
@@ -50,14 +46,6 @@ class _DummyHTTPException(Exception):
         super().__init__(f"HTTP {status_code}: {detail}")
         self.status_code = status_code
         self.detail = detail
-        self.headers = headers or {}
-
-
-class _DummyResponse:
-    def __init__(self, content=b"", status_code: int = 200, media_type: str = "", headers=None):
-        self.content = content if isinstance(content, (bytes, bytearray)) else str(content).encode()
-        self.status_code = status_code
-        self.media_type = media_type
         self.headers = headers or {}
 
 
@@ -179,61 +167,6 @@ class EngramQ4CodecTests(unittest.TestCase):
 
 
 class EngramGuardrailAndVersionGateTests(unittest.TestCase):
-    def _make_gate_ns(self, tmpdir: Path, engram_codec="q4", policy="prefer"):
-        log = logging.getLogger("test_guardrails")
-        log.addHandler(logging.NullHandler())
-        ns = {
-            "os": os, "json": json, "time": time, "threading": threading,
-            "Dict": Dict, "Optional": Optional, "Path": Path,
-            "Request": object, "Response": _DummyResponse, "log": log,
-            "CLIENT_ENGRAM_CODEC": engram_codec,
-            "ENGRAM_CODEC_POLICY": policy,
-            "_ENGRAM_LIARS": {},
-            "_ENGRAM_LIAR_TTL_S": 6 * 3600,
-            "_ENGRAM_LIARS_LOCK": threading.Lock(),
-            "get_client_key": lambda req: req.headers.get("X-Test-Key", "peer1"),
-        }
-        return _load_server_funcs(
-            ("_mark_engram_liar", "_engram_liar_age", "_engram_codec_gate"),
-            ns,
-        )
-
-    def test_engram_codec_gate_prefer_allows_legacy_clients(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            ns = self._make_gate_ns(Path(tmp), engram_codec="q4", policy="prefer")
-            req = SimpleNamespace(headers={})
-            self.assertIsNone(ns["_engram_codec_gate"](req))
-
-    def test_engram_codec_gate_reject_blocks_legacy_and_allows_q4_or_disabled(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            ns = self._make_gate_ns(Path(tmp), engram_codec="q4", policy="reject")
-            # Missing header -> 426
-            r_old = ns["_engram_codec_gate"](SimpleNamespace(headers={}))
-            self.assertIsNotNone(r_old)
-            self.assertEqual(r_old.status_code, 426)
-            self.assertEqual(r_old.headers.get("X-Status"), "update")
-            self.assertEqual(r_old.headers.get("X-Required-Engram-Codec"), "q4")
-            body = json.loads(r_old.content.decode())
-            self.assertEqual(body["reason"], "engram_q4_required")
-            # Explicit bf16 -> 426
-            r_bf16 = ns["_engram_codec_gate"](SimpleNamespace(headers={"X-Client-Engram-Codec": "bf16"}))
-            self.assertEqual(r_bf16.status_code, 426)
-            # Explicit q4 -> allowed
-            self.assertIsNone(ns["_engram_codec_gate"](SimpleNamespace(headers={"X-Client-Engram-Codec": "q4"})))
-            # Engram disabled -> allowed even without q4 header
-            self.assertIsNone(ns["_engram_codec_gate"](SimpleNamespace(headers={"X-Client-Engram": "0"})))
-
-    def test_engram_liar_blocked_immediately_under_reject(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            ns = self._make_gate_ns(Path(tmp), engram_codec="q4", policy="reject")
-            self.assertTrue(ns["_mark_engram_liar"]("peer_liar"))
-            self.assertFalse(ns["_mark_engram_liar"]("peer_liar"))
-            req = SimpleNamespace(headers={"X-Test-Key": "peer_liar", "X-Client-Engram-Codec": "q4"})
-            resp = ns["_engram_codec_gate"](req)
-            self.assertIsNotNone(resp)
-            self.assertEqual(resp.status_code, 426)
-            self.assertEqual(json.loads(resp.content.decode())["reason"], "engram_codec_header_lies")
-
     def test_server_source_wires_env_knobs_and_gates(self):
         self.assertIn('os.getenv("CROWDGPT_SPARSE_FRAC"', SOURCE)
         self.assertIn('os.getenv("CROWDGPT_DENSE_DELTA_POLICY"', SOURCE)
@@ -244,7 +177,6 @@ class EngramGuardrailAndVersionGateTests(unittest.TestCase):
         self.assertIn('"engramCodec": CLIENT_ENGRAM_CODEC', SOURCE)
         self.assertIn('"engramCodecPolicy": ENGRAM_CODEC_POLICY', SOURCE)
         self.assertIn('"minClientVersion": CLIENT_VERSIONS.minimum or None', SOURCE)
-        self.assertIn('_engram_gate = _engram_codec_gate(request)', SOURCE)
 
 
 @unittest.skipUnless(HAS_TORCH, "needs torch")
@@ -324,7 +256,7 @@ class StreamingEngramSubmitTests(unittest.TestCase):
             "_encode_float32_to_bf16_bytes": lambda t: t.to(torch.bfloat16).contiguous().view(torch.uint16).numpy().tobytes(),
             "read_exact": _read_exact,
             "ban_subnet": lambda ip, reason: banned.append((ip, reason)),
-            "_mark_engram_liar": lambda k: (marked_liars.append(k) or True),
+            "CODEC_GATE": SimpleNamespace(engram=SimpleNamespace(mark=lambda k: (marked_liars.append(k) or True))),
             "_projection_required": lambda: False,
             "_EMB_SHARED_AT": "2026-12-05T18:00:00Z",
         }
