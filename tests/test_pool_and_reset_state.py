@@ -87,12 +87,7 @@ class StarvedWaiterTest(unittest.TestCase):
 
 class ResetClearsMomentumTest(unittest.TestCase):
     def test_reset_drops_outer_momentum(self):
-        scratch = tempfile.TemporaryDirectory()
-        self.addCleanup(scratch.cleanup)
-        momentum, average = mock.Mock(), mock.Mock()
-        round_tokens_file = Path(scratch.name) / "round_tokens.json"
-        round_tokens_file.write_text("{}")
-        round_tokens, round_weight = {"est": 1.0, "seen": 7}, {"applied": 0.6}
+        momentum, average, budget = mock.Mock(), mock.Mock(), mock.Mock()
         model, stats = ModelState(step=9), RunStats(totals={"totalTokens": 5}, lora={"total_submissions": 5})
         ns = _load(("_reset_weights_to_init",), {
             "MODEL": model, "RUN_STATS": stats, "no_totals": no_totals, "no_lora": no_lora,
@@ -100,19 +95,14 @@ class ResetClearsMomentumTest(unittest.TestCase):
             "torch": SimpleNamespace(manual_seed=lambda seed: None, randn=lambda n: _Scalable()),
             "ENG_PARAMS": 4, "loss_ratchet_state": {}, "_save_loss_state": lambda: None,
             "WEIGHT_NORM": WeightNorm(), "MOMENTUM": momentum, "AVERAGE": average,
-            "os": __import__("os"), "log": __import__("logging").getLogger(__name__),
-            "TARGET_TOKENS_PER_ROUND": 4_000_000, "_ROUND_TOKENS": round_tokens,
-            "_ROUND_WEIGHT": round_weight, "_ROUND_TOKENS_FILE": round_tokens_file,
+            "BUDGET": budget,
         })
         ns["_reset_weights_to_init"]()
         self.assertEqual((model.step, model.weights), (0, "init"))
         self.assertEqual((stats.totals["totalTokens"], stats.lora["total_submissions"]), (0, 0))
         momentum.reset.assert_called_once_with()
         average.reset.assert_called_once_with()
-        # the round's token estimate and spent weight start over with the weights
-        self.assertEqual(round_tokens, {"est": 4_000_000.0, "seen": 0})
-        self.assertEqual(round_weight["applied"], 0.0)
-        self.assertFalse(round_tokens_file.exists())
+        budget.reset.assert_called_once_with()       # the token estimate and spent weight start over with the weights
 
 
 class _Scalable:

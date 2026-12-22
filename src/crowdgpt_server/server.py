@@ -173,8 +173,6 @@ def read_exact(file_obj, num_bytes):
     return bytes(data)
 
 from crowdgpt_server.krum_stream import open_delta, _parse_sparse as _parse_sparse_block
-from crowdgpt_server.anchor_step import (anchor_state as _anchor_state, resolve_every as _resolve_anchor_every,
-                         should_anchor as _should_anchor)
 from crowdgpt_server.outer_step import streaming_scales as _outer_scales
 from crowdgpt_server import pool_policy as POOL_POLICY
 from crowdgpt_server.public_log import PUB, PublicLog   # public event log + loss history
@@ -184,7 +182,9 @@ from crowdgpt_server.client_version import ClientVersionGate
 from crowdgpt_server.client_ip import TRUSTED_PROXY_NETS, get_client_ip, get_subnet
 from crowdgpt_server.admin import accounts as account_admin_router, geo as geo_admin_router, moderation as moderation_router, pools as pool_admin_router, rounds as round_admin_router
 from crowdgpt_server.admin.dependencies import Coordinator, require_admin
+from crowdgpt_server.aggregation.anchor import Anchor
 from crowdgpt_server.aggregation.apply import apply_base_deltas
+from crowdgpt_server.aggregation.budget import RoundBudget
 from crowdgpt_server.aggregation.momentum import OuterMomentum
 from crowdgpt_server.aggregation.queue import AggregationQueue
 from crowdgpt_server.auth import router as auth_router
@@ -496,53 +496,20 @@ CROWDGPT_WEIGHT_EMA_MIN_DT = 0.5
 # Fixed token budget representing ONE full DiLoCo outer step (dt = 1.0) in online mode
 # (default 50M tokens = ~400 true DiLoCo outer steps per 20B tokens, using server-assigned
 # pool token bounds). Set CROWDGPT_ONLINE_STEP_TOKENS=0 to fall back to the legacy adaptive
-# round-EMA denominator (_ROUND_TOKENS["est"]) + ROUND_WEIGHT_BUDGET cap.
+# round-EMA denominator (BUDGET.estimate) + ROUND_WEIGHT_BUDGET cap.
 ONLINE_STEP_TOKENS = int(os.getenv("CROWDGPT_ONLINE_STEP_TOKENS", "50000000") or 0)
 
 # Denominator for the legacy adaptive online per-pool scale (when ONLINE_STEP_TOKENS == 0).
 TARGET_TOKENS_PER_ROUND = 200_000_000
-_ROUND_TOKENS = {"est": float(TARGET_TOKENS_PER_ROUND), "seen": 0}
 
-# How far ONE round may move the model, in "rounds of work".  `est` above is the PREVIOUS
+# How far ONE round may move the model, in "rounds of work".  The round's estimate is the PREVIOUS
 # round's token count, so a fleet that grows makes sum(pool_w) exceed 1.0 — measured at 2.634
 # on 2026-12-02, i.e. the model moved 2.6x per round while SERVER_LR said 1x.  Two
 # consequences: the LR stopped being a rate, and the momentum carry fired 2.6x too often.
 # Above ~1.25 you must lower SERVER_LR by the same factor or you are back where you started.
 ROUND_WEIGHT_BUDGET = 1.0
-_ROUND_WEIGHT = {"applied": 0.0}
-
-# `est` started memory-only, so a restart reset it to the 200 M default.  That divided every
-# pool weight by ~26 and flattened `moved` from +0.3531 % to +0.0000 % of ||W|| for identical
-# deltas — a restart silently multiplied the learning rate by 1/26.  It is now on disk.
-_ROUND_TOKENS_FILE = str(CHECKPOINT_DIR / "round_tokens.json")
-
-
-def _save_round_tokens():
-    try:
-        os.makedirs(os.path.dirname(_ROUND_TOKENS_FILE), exist_ok=True)
-        _tmp = _ROUND_TOKENS_FILE + ".tmp"
-        with open(_tmp, "w", encoding="utf-8") as fh:
-            json.dump({"est": float(_ROUND_TOKENS["est"]),
-                       "savedAt": datetime.now(timezone.utc).isoformat()}, fh)
-        os.replace(_tmp, _ROUND_TOKENS_FILE)
-    except Exception as e:
-        log.warning(f"round_tokens: not persisted ({e})")
-
-
-def _load_round_tokens():
-    try:
-        with open(_ROUND_TOKENS_FILE, encoding="utf-8") as fh:
-            _v = float(json.load(fh).get("est") or 0.0)
-        if _v > 0:
-            _ROUND_TOKENS["est"] = _v
-            log.info(f"🔢 Round token budget restored: est={_v:,.0f} tokens per 1.0 pool weight")
-    except FileNotFoundError:
-        log.info(f"🔢 No {_ROUND_TOKENS_FILE}; est starts at {TARGET_TOKENS_PER_ROUND:,.0f}")
-    except Exception as e:
-        log.warning(f"round_tokens: not restored ({e})")
-
-
-_load_round_tokens()
+BUDGET = RoundBudget(CHECKPOINT_DIR / "round_tokens.json", target=TARGET_TOKENS_PER_ROUND, limit=ROUND_WEIGHT_BUDGET)
+BUDGET.load()
 
 # How many online updates a client's ticket may lag behind before it is refused.  Without
 # this, advancing MODEL.step per update invalidates every in-flight ticket and the whole
@@ -3314,30 +3281,19 @@ def round_watchdog():
                     elif CROWDGPT_AGG_MODE == "online":
                         # Every pool already applied itself when it completed; this round still
                         # did work, so the chunk is consumed and must not be replayed on restart.
-                        success = _ROUND_TOKENS["seen"] > 0
+                        success = BUDGET.seen > 0
                         if not success: log.warning("⚠️ Round ended with no completed pools")
                     else: log.warning("⚠️ Round ended with no completed pools")
                     ended_round_started_at = round_state["round_start_time"]
                     with shard_lock:
-                        # Smooth next round's per-pool token denominator with a 50/50 EMA
-                        # floored at 10% of TARGET_TOKENS_PER_ROUND so one quiet round cannot
-                        # collapse `est` and zero out most of the next round's pools.
-                        _spent = _ROUND_WEIGHT["applied"]
-                        _seen_tokens = _ROUND_TOKENS["seen"]
-                        if _seen_tokens > 0:
-                            _floor = max(1.0, 0.1 * float(TARGET_TOKENS_PER_ROUND))
-                            _ema = 0.5 * float(_ROUND_TOKENS["est"]) + 0.5 * float(_seen_tokens)
-                            _ROUND_TOKENS["est"] = max(_floor, _ema)
-                            _save_round_tokens()
-                        _ROUND_TOKENS["seen"] = 0
-                        _ROUND_WEIGHT["applied"] = 0.0
+                        _spent, _seen_tokens = BUDGET.close_round()
                         if ONLINE_STEP_TOKENS > 0:
                             log.info(f"🔢 Round outer steps: {_spent:.2f} DiLoCo step(s) applied "
                                      f"(unit={ONLINE_STEP_TOKENS:,} tokens, round={_seen_tokens:,} tokens)")
                         else:
                             log.info(f"🔢 Round budget: {_spent:.3f} weight applied of "
-                                     f"{ROUND_WEIGHT_BUDGET:.2f}; next round est="
-                                     f"{_ROUND_TOKENS['est']:,.0f} tokens")
+                                     f"{BUDGET.limit:.2f}; next round est="
+                                     f"{BUDGET.estimate:,.0f} tokens")
                         if success or loss_rejected:
                             DATASET.current_shard["consumed"] = True
                             if DATASET.position.get("permutation"):
@@ -4121,48 +4077,7 @@ def process_compressed_payload(compressed_path: str, client_ip: str, client_key:
             try: os.unlink(temp_decompressed)
             except Exception: pass
 
-# Aggregator anchoring: the one participant that holds the whole model can take an
-# ordinary gradient step on the true terminal loss every N rounds, which is what
-# a MOSAIC slice can never do (it only ever sees a local surrogate). The step
-# itself is supplied by the deployment -- only it knows where the data and the
-# optimizer live -- so this holds a callable, not a training loop.
-_ANCHOR = {"step": None, "every": 0, "rounds": 0, "lastLoss": None}
-
-
-def anchor_every() -> int:
-    """Anchor cadence for this round: ``CROWDGPT_ANCHOR_EVERY`` wins over the API."""
-    return _resolve_anchor_every(os.getenv("CROWDGPT_ANCHOR_EVERY"), default=_ANCHOR["every"])
-
-
-def set_anchor_step(step_fn=None, *, every: int = 0):
-    """Register the aggregator's full-model step, and how often to take it.
-
-    ``step_fn()`` must take one gradient step of the *whole* model on the true
-    terminal loss and return the loss it saw. It is called by
-    ``apply_round_aggregation`` after the round's deltas are merged and the norm
-    sanity check has passed, so the anchored weights are what the next round
-    starts from. Anchoring is off by default (``every=0``), which is exactly the
-    behaviour every deployment had before this existed.
-    """
-    _ANCHOR["step"] = step_fn
-    _ANCHOR["every"] = _resolve_anchor_every(every)
-    state = anchor_state_now()
-    if state["level"] == "misconfigured":
-        log.error("🚨 ANCHOR MISCONFIGURED — %s", state["warning"])
-    elif state["level"] == "ok":
-        log.info("⚓ Aggregator anchoring: one full-model step every %d round(s)", state["every"])
-    else:
-        log.info("Aggregator anchoring disabled (no cadence configured)")
-    return state
-
-
-def anchor_state_now() -> dict:
-    """Machine-readable anchor state, for the round status and the pool log."""
-    return _anchor_state(every=anchor_every(), has_step=_ANCHOR["step"] is not None,
-                         rounds=_ANCHOR["rounds"], last_loss=_ANCHOR["lastLoss"])
-
-
-
+ANCHOR = Anchor()
 
 # ============ AGGREGATION (WITH ANTI-HALVING SAFEGUARDS) ============
 
@@ -4204,7 +4119,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
         else:
             # Default adaptive round-EMA denominator + ROUND_WEIGHT_BUDGET cap (preserves
             # existing SERVER_LR scale while fractional-step momentum fixes noise/decay).
-            _denom = max(1.0, _ROUND_TOKENS["est"])
+            _denom = max(1.0, BUDGET.estimate)
             pool_w = [(t / _denom) if t > 0 else (1.0 / _denom) for t in raw_tokens]
     elif sum(raw_tokens) > 0:
         known = [t for t in raw_tokens if t > 0]
@@ -4228,7 +4143,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
     if CROWDGPT_AGG_MODE == "online" and ONLINE_STEP_TOKENS <= 0:
         # Legacy adaptive mode: cap the round's total weight against ROUND_WEIGHT_BUDGET.
         _want = float(sum(pool_w)) if pool_w else 0.0
-        _left = max(0.0, ROUND_WEIGHT_BUDGET - _ROUND_WEIGHT["applied"])
+        _left = max(0.0, BUDGET.limit - BUDGET.spent)
         if _want > _left and _want > 0:
             _shrink = _left / _want
             pool_w = [w * _shrink for w in pool_w]
@@ -4406,19 +4321,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
                 )
                 t_eng = time.monotonic() - _t_eng0
                 gc.collect(); _trim_heap()
-            every = anchor_every()
-            if _ANCHOR["step"] is not None and _should_anchor(MODEL.step + 1, every):
-                # Measured at 65 M: this is the only change that closes MOSAIC's gap
-                # to backprop (5.5854 vs 5.8121-5.8516 without, both at 488 rounds).
-                try:
-                    _ANCHOR["lastLoss"] = float(_ANCHOR["step"]())
-                    _ANCHOR["rounds"] += 1
-                    anchored = True
-                except Exception as exc:                      # a broken deployment hook
-                    log.error("❌ Anchor step failed at round %d: %s", MODEL.step + 1, exc)
-                    anchored = False
-            else:
-                anchored = False
+            anchored = ANCHOR.take(MODEL.step + 1)
             with stats_lock: MODEL.step += 1
             try:
                 lags = POOL_LAG.note(ready_pool_list, {v[0] for v in validated},
@@ -4427,7 +4330,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
                 log.warning(f"⚠️ pool lag not recorded: {e}")
             if CROWDGPT_AGG_MODE == "online":
                 # Credit round weight only once validation and the norm guard both pass.
-                _ROUND_WEIGHT["applied"] += applied_pw
+                BUDGET.spent += applied_pw
         # Release stale snapshot under shard_lock (<0.1 ms, strictly AFTER releasing weights_lock),
         # then persist state and run disk-streamed EMA outside BOTH locks (serialized by AGG_QUEUE.lock)
         # so HTTP /fl/task, pool activation, and /fl/submit/finalize never stall.
@@ -4445,10 +4348,10 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
                 MOMENTUM.evict()
         gc.collect(); _trim_heap()
     if anchored:
-        PUB.event("anchor_step", step=MODEL.step, loss=_ANCHOR["lastLoss"],
-                  every=every, rounds=_ANCHOR["rounds"])
+        PUB.event("anchor_step", step=MODEL.step, loss=ANCHOR.last_loss,
+                  every=anchored, rounds=ANCHOR.rounds)
         log.info("⚓ Anchor step %d: full-model step on the true loss every %d rounds "
-                 "(loss %.4f)", _ANCHOR["rounds"], every, _ANCHOR["lastLoss"])
+                 "(loss %.4f)", ANCHOR.rounds, anchored, ANCHOR.last_loss)
     PUB.event("aggregation", step=MODEL.step, pools=n_pools, applied=total_applied, rejected=rejected_count, clipped=clipped_count, tokens=total_tokens, norm=norm, lr=lr,
               poolWeights=[round(x, 4) for x in pool_w], stepScales=sorted(set(step_scales)),
               poolNRefs=pool_n_refs,
@@ -4460,7 +4363,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
     # The single number that decides whether learning is fast or slow: how much of ||W|| the
     # update actually moved. 0.3%/round over 3h is what v1.5 was doing; the LR is the knob.
     drel = ((norm - pre_norm) / pre_norm) if pre_norm > 0 else 0.0
-    _ROUND_TOKENS["seen"] += total_tokens
+    BUDGET.seen += total_tokens
     log.info(f"✅ SGD step {MODEL.step}: applied {total_applied}, rejected {rejected_count}, "
              f"tokens={total_tokens:,}, norm={norm:.2f}, moved={drel * 100:+.4f}% of ||W||, "
              f"lr={lr:.4f}, clipped={clipped_count}/{total_applied}, "
@@ -4709,7 +4612,7 @@ def get_round_status(request: Request):
         "cohortSize": MATCHMAKING["POOL_SIZE"], "maxCohortSize": MATCHMAKING["POOL_SIZE"],
         "matchmaking": mm, "controlPlane": dict(CONTROL_PLANE),
         "refusals": refusals, "denseDeltaPolicy": DENSE_DELTA_POLICY, "denseDeltas": dense_senders,
-        "objectiveGate": GATE.state(), "anchor": anchor_state_now()}
+        "objectiveGate": GATE.state(), "anchor": ANCHOR.state()}
 
 def _parse_client_batch_sizes(headers, model_version: str = "v1.6") -> Tuple[int, int]:
     """Return ``(bs, bs_declared)`` from client headers.
@@ -5000,11 +4903,7 @@ def _reset_weights_to_init():
     torch.manual_seed(43)          # same stream as initialize_model: must match it
     MODEL.engram_weights = (torch.randn(ENG_PARAMS) * 0.02).float()
     MODEL.step = 0
-    _ROUND_TOKENS.update(est=float(TARGET_TOKENS_PER_ROUND), seen=0)
-    _ROUND_WEIGHT["applied"] = 0.0
-    try:
-        if os.path.exists(_ROUND_TOKENS_FILE): os.unlink(_ROUND_TOKENS_FILE)
-    except OSError: pass
+    BUDGET.reset()
     loss_ratchet_state.update({"lastAcceptedLoss": None, "lastAcceptedStep": None, "history": []}); _save_loss_state()
     RUN_STATS.totals, RUN_STATS.lora = no_totals(), no_lora()
     WEIGHT_NORM.reset()
@@ -5310,7 +5209,7 @@ def wire_anchor_from_env() -> dict | None:
     """
     try:
         from crowdgpt_server import anchor_runtime
-        state = anchor_runtime.wire_from_env(set_anchor_step)
+        state = anchor_runtime.wire_from_env(ANCHOR.register)
     except Exception as exc:                              # noqa: BLE001 - env wiring
         log.error("❌ Anchor factory wiring failed: %s", exc)
         return None

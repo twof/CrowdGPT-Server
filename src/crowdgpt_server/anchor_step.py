@@ -37,7 +37,7 @@ the unit of volunteer wall-clock, and at 488 rounds the anchored configuration i
 spends the *aggregator's* compute and its own corpus, never volunteer bandwidth.
 
 This module is deliberately standard-library only. The step itself is supplied by
-the deployment (``set_anchor_step(fn)``), because only the deployment knows where
+the deployment (``Anchor.register(fn)``), because only the deployment knows where
 its data and optimizer live; the cadence, the env override and the "configured
 but no function" warning live here so they can be tested without torch.
 """

@@ -27,6 +27,7 @@ import numpy as np
 import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "CrowdGPT"))
 from crowdgpt_server import krum_stream, server  # noqa: E402
+from crowdgpt_server.aggregation.budget import RoundBudget  # noqa: E402
 from crowdgpt_server.model.state import ModelState  # noqa: E402
 from crowdgpt_server.uploads import finalize, owners  # noqa: E402
 
@@ -89,7 +90,7 @@ class UploadToAggregationTest(unittest.TestCase):
             "get_current_user", "AVERAGE", "CHECKPOINTS", "round_state", "db", "pools", "task_tickets",
             "client_hardware", "ready_pools", "ORCH", "CLIENT_CODEC", "CLIENT_SPARSE_FRAC",
             "DENSE_DELTA_POLICY", "CROWDGPT_AGG_MODE", "MOMENTUM",
-            "_ROUND_TOKENS", "_ROUND_WEIGHT", "ROUND_WEIGHT_BUDGET", "ONLINE_STEP_TOKENS",
+            "BUDGET", "ONLINE_STEP_TOKENS",
             "DELTA_TEMP_DIR", "active_clients")}
         self._cfg = dict(server.MODEL_CONFIG)
         self._cc = dict(server.CROSS_CHECK)
@@ -106,9 +107,7 @@ class UploadToAggregationTest(unittest.TestCase):
         # The adaptive round-EMA denominator below; the fixed 50M-token step unit is covered by
         # test_online_diloco_momentum.
         server.ONLINE_STEP_TOKENS = 0
-        server._ROUND_TOKENS = {"est": 4_000_000.0, "seen": 0}
-        server._ROUND_WEIGHT = {"applied": 0.0}
-        server.ROUND_WEIGHT_BUDGET = 1.0
+        server.BUDGET = RoundBudget(Path(self.tmp) / "round_tokens.json", target=4_000_000)
         server.DELTA_TEMP_DIR = deltas
         server.MODEL_CONFIG["dim"] = ENG_DIM
         server.ENG_NUM_BUCKETS = ENG_BUCKETS
