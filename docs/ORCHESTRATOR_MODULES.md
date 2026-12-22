@@ -180,7 +180,7 @@ than adding a second one.
 
 `orchestrator/compression.py` implements the opt-in `NGD1`/`NGD2` delta codec.
 A dense client with `CROWDGPT_DELTA_CODEC=ngd1` writes `4-byte metadata length +
-metadata + NGD2 frames`; the `process_decompressed_payload` branch for
+metadata + NGD2 frames`; the `uploads/delta.py` branch for
 `deltaCodec == "ngd1"` decodes each frame into the dense bf16 stream, checks
 finiteness and the total parameter count, and leaves the engram tail reader
 unchanged. The default `bf16` path is untouched.

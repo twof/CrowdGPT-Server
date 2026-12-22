@@ -11,6 +11,8 @@ import os
 import re
 import secrets
 import threading
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -21,6 +23,7 @@ log = logging.getLogger(__name__)
 PBKDF2_ITERATIONS = 600000
 LEGACY_PBKDF2_ITERATIONS = 100000
 PASSWORD_MIN_LEN = 8
+DAILY_KEEP_DAYS = 35
 
 _SESSION_KEY = re.compile(r"[0-9a-f]{64}")
 
@@ -113,6 +116,21 @@ class UserStore:
         if not user_uuid: return False
         with self.lock:
             return bool((self.db["users"].get(user_uuid) or {}).get("power"))
+
+    def credit(self, user_uuid: str, tokens: int, steps: int) -> None:
+        """Add one stored delta to the account's totals and to its counters of this UTC day. Takes the lock."""
+        with self.lock:
+            user = self.db["users"].get(user_uuid)
+            if not user: return
+            stats = user["stats"]
+            stats["totalTokens"] = stats.get("totalTokens", 0) + tokens
+            stats["totalSteps"] = stats.get("totalSteps", 0) + steps
+            daily = stats.setdefault("daily", {})
+            row = daily.setdefault(datetime.fromtimestamp(time.time(), tz=timezone.utc).strftime("%Y-%m-%d"), {"tokens": 0, "steps": 0, "submissions": 0})
+            row["tokens"] = row.get("tokens", 0) + int(tokens); row["steps"] = row.get("steps", 0) + int(steps)
+            row["submissions"] = row.get("submissions", 0) + 1
+            for day in sorted(daily)[:max(0, len(daily) - DAILY_KEEP_DAYS)]: del daily[day]
+            self.save()
 
     def session_owner(self, token: str):
         return self.db["tokens"].get(session_key(token)) if token else None

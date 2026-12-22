@@ -1,6 +1,6 @@
 """Integration test: client-written delta -> real upload handler -> aggregation.
 
-This drives `process_decompressed_payload` (the code path a real submission takes) with a
+This drives `SubmissionProcessor` (the code path a real submission takes) with a
 payload built in the *client's* wire format (gzip: json header + bf16 base + engram tail),
 then feeds the resulting delta file into the aggregation step.  It covers the parts a
 unit test of either side alone cannot: that `optimizerSteps`/`accum` survive the upload
@@ -20,11 +20,13 @@ import tempfile
 import threading
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
 import numpy as np
 import torch
+from fastapi import HTTPException
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "CrowdGPT"))
 from aggregation_step import aggregate
 from crowdgpt_server import krum_stream, server  # noqa: E402
@@ -90,8 +92,8 @@ class UploadToAggregationTest(unittest.TestCase):
         deltas.mkdir()
         self._saved = {k: getattr(server, k) for k in (
             "MODEL_SIZE", "ENG_NUM_BUCKETS", "MODEL",
-            "get_current_user", "AVERAGE", "CHECKPOINTS", "round_state", "db", "pools", "TICKETS",
-            "client_hardware", "ready_pools", "ORCH", "DELTA_READER", "CROWDGPT_AGG_MODE", "MOMENTUM",
+            "AVERAGE", "CHECKPOINTS", "round_state", "db", "pools", "TICKETS",
+            "client_hardware", "ready_pools", "ORCH", "PROCESSOR", "CROWDGPT_AGG_MODE", "MOMENTUM",
             "BUDGET", "ONLINE_STEP_TOKENS",
             "DELTA_TEMP_DIR", "active_clients", "LEDGER")}
         self._cfg = dict(server.MODEL_CONFIG)
@@ -100,9 +102,6 @@ class UploadToAggregationTest(unittest.TestCase):
         self._hard = dict(server.HARDEN)
 
         server.MODEL_SIZE = MODEL_SIZE
-        # These cases exercise the *dense* path, so the deployment accepts dense here. The
-        # refusal itself is covered below.
-        self._read_deltas(base="off", dense_policy="deprecated")
         server.CROWDGPT_AGG_MODE = "online"
         server.MOMENTUM = mock.Mock(wte_end=0, beta=lambda: 0.0)
         # The adaptive round-EMA denominator below; the fixed 50M-token step unit is covered by
@@ -114,11 +113,10 @@ class UploadToAggregationTest(unittest.TestCase):
         server.ENG_NUM_BUCKETS = ENG_BUCKETS
         server.MODEL = ModelState(weights=torch.zeros(MODEL_SIZE, dtype=torch.float32),
                                   engram_weights=torch.zeros(ENG_BUCKETS * ENG_DIM, dtype=torch.float32))
-        server.get_current_user = lambda req, users=None: None
         server.AVERAGE = mock.Mock(updates=0, step=0, pending=0.0, decay=lambda: 0.0, min_dt=lambda: 0.0)
         server.CHECKPOINTS = mock.Mock(saved_step=None, load_model=lambda: False)
         server.ORCH = None
-        self._finalizer = {k: getattr(server.FINALIZER, k) for k in ("submissions", "already_submitted", "duplicate_response")}
+        self._finalizer = {k: getattr(server.FINALIZER, k) for k in ("process", "submissions", "already_submitted", "duplicate_response")}
         server.FL_CONFIG["WEIGHT_DECAY"] = 0.0
         server.FL_CONFIG["SERVER_LR"] = 1.0
         server.FL_CONFIG["MIN_LR_MULT"] = 1.0
@@ -154,12 +152,19 @@ class UploadToAggregationTest(unittest.TestCase):
         server.FINALIZER.submissions = None
         server.FINALIZER.already_submitted, server.FINALIZER.duplicate_response = server.LEDGER.already_submitted, server.LEDGER.duplicate
         server.client_hardware = {CLIENT_KEY: {"autocast": "bf16", "optim": "adamw32"}}
+        server.PROCESSOR = replace(server.PROCESSOR, ledger=server.LEDGER, tickets=server.TICKETS, tasks=server.db["tasks"], pools=PoolState(by_id=server.pools),
+                                   round_state=server.round_state, model=server.MODEL, hardware=server.client_hardware, checkpoints=server.CHECKPOINTS,
+                                   deltas=deltas, work=Path(self.tmp))
+        server.FINALIZER.process = server.PROCESSOR.submit
+        # These cases exercise the *dense* path, so the deployment accepts dense here. The
+        # refusal itself is covered below.
+        self._read_deltas(base="off", dense_policy="deprecated")
 
     def _read_deltas(self, base, dense_policy):
         """The codecs this deployment asks for."""
         gate = CodecGate(DeltaCodecs(base=base, sparse_frac=0.02, dense_policy=dense_policy, engram="q4", engram_policy="prefer"))
-        server.DELTA_READER = DeltaReader(gate, model_size=MODEL_SIZE, engram_dim=ENG_DIM, engram_buckets=ENG_BUCKETS, limits=server.HARDEN,
-                                          publog=server.PUB, work=Path(self.tmp), mem_guard=lambda gb, what: True)
+        server.PROCESSOR.reader = DeltaReader(gate, model_size=MODEL_SIZE, engram_dim=ENG_DIM, engram_buckets=ENG_BUCKETS, limits=server.HARDEN,
+                                              publog=server.PUB, work=Path(self.tmp), mem_guard=lambda gb, what: True)
 
     def _ask_as(self, client_key):
         """The finalize requests that follow come from this client."""
@@ -180,7 +185,7 @@ class UploadToAggregationTest(unittest.TestCase):
         path = os.path.join(self.tmp, "payload.bin")
         with open(path, "wb") as f:
             f.write(client_payload(vec, eng=eng, **kw))
-        resp = server.process_compressed_payload(path, "127.0.0.1", CLIENT_KEY, _Req(), None)
+        resp = server.PROCESSOR.unpack(path, "127.0.0.1", CLIENT_KEY, _Req(), None)
         return resp
 
     def test_submission_records_optimizer_steps(self):
@@ -205,8 +210,6 @@ class UploadToAggregationTest(unittest.TestCase):
     def test_consumed_ticket_retry_replays_already_submitted(self):
         """A retry whose first response was lost (proxy 524) must not 403 ticket_consumed."""
         vec = [0.05 * (i + 1) for i in range(MODEL_SIZE)]
-        saved_anchor = server._EMB_SHARED_AT
-        server._EMB_SHARED_AT = "2999-01-01T00:00:00Z"  # dense test payloads predate the projection gate
         saved = server.TICKETS.rejection
         try:
             self._submit(vec)
@@ -215,7 +218,6 @@ class UploadToAggregationTest(unittest.TestCase):
             resp = self._submit(vec)
         finally:
             server.TICKETS.rejection = saved
-            server._EMB_SHARED_AT = saved_anchor
         self.assertTrue(resp.get("duplicate"), resp)
         self.assertEqual(resp.get("reason"), "already_submitted")
         os.remove(dpath)
@@ -223,15 +225,10 @@ class UploadToAggregationTest(unittest.TestCase):
     def test_finalize_retry_for_completed_upload_replays(self):
         """Finalize retried after the upload row is gone replays from the pool by taskId."""
         vec = [0.05 * (i + 1) for i in range(MODEL_SIZE)]
-        saved_anchor = server._EMB_SHARED_AT
-        server._EMB_SHARED_AT = "2999-01-01T00:00:00Z"  # dense test payloads predate the projection gate
         self._ask_as(CLIENT_KEY)  # _Req carries no auth/IP key material
-        try:
-            self._submit(vec)
-            dpath = server.pools["p1"]["deltas"][CLIENT_KEY]
-            resp = server.FINALIZER.finalize(_Req(), {"uploadId": "0" * 32, "taskId": "task-1"}, "0" * 32)
-        finally:
-            server._EMB_SHARED_AT = saved_anchor
+        self._submit(vec)
+        dpath = server.pools["p1"]["deltas"][CLIENT_KEY]
+        resp = server.FINALIZER.finalize(_Req(), {"uploadId": "0" * 32, "taskId": "task-1"}, "0" * 32)
         self.assertTrue(resp.get("duplicate"), resp)
         self.assertEqual(resp.get("reason"), "already_submitted")
         os.remove(dpath)
@@ -255,8 +252,7 @@ class UploadToAggregationTest(unittest.TestCase):
             "received": {0}, "chunk_sizes": {0: len(payload_gz)},
             "bytes_received": len(payload_gz)}
         server.FINALIZER.results.pop(upload_id, None)
-        saved = (server._EMB_SHARED_AT, server.UPLOADS.directory)
-        server._EMB_SHARED_AT = "2999-01-01T00:00:00Z"  # dense test payloads predate the projection gate
+        saved = server.UPLOADS.directory
         self._ask_as(CLIENT_KEY)  # _Req carries no auth/IP key material
         server.UPLOADS.directory = Path(self.tmp)
         try:
@@ -276,7 +272,7 @@ class UploadToAggregationTest(unittest.TestCase):
             self.assertEqual(again.status_code, 200)  # replayed, not respawned
             os.remove(server.pools["p1"]["deltas"][CLIENT_KEY])
         finally:
-            server._EMB_SHARED_AT, server.UPLOADS.directory = saved
+            server.UPLOADS.directory = saved
             server.UPLOADS.by_id.pop(upload_id, None)
             server.FINALIZER.results.pop(upload_id, None)
 
@@ -310,15 +306,12 @@ class UploadToAggregationTest(unittest.TestCase):
         upload_id = "b" * 32
         self._seed_upload(upload_id, client_payload(vec))
         server.FINALIZER.results.pop(upload_id, None)
-        saved = (server._EMB_SHARED_AT, server.UPLOADS.directory,
-                 server.upload_slots, server.HARDEN["UPLOAD_SLOT_WAIT_S"],
-                 server.HARDEN["UPLOAD_SLOT_WAIT_ASYNC_S"])
-        server._EMB_SHARED_AT = "2999-01-01T00:00:00Z"  # dense test payloads predate the projection gate
+        saved = server.UPLOADS.directory
         self._ask_as(CLIENT_KEY)
         server.UPLOADS.directory = Path(self.tmp)
         server.HARDEN["UPLOAD_SLOT_WAIT_S"] = 1  # a wrongly-used sync budget would 503 within a second
         server.HARDEN["UPLOAD_SLOT_WAIT_ASYNC_S"] = 30
-        server.upload_slots = threading.Semaphore(0)  # every slot busy
+        server.PROCESSOR.slots = threading.Semaphore(0)  # every slot busy
         dpath = None
         try:
             resp = server.FINALIZER.start(
@@ -330,7 +323,7 @@ class UploadToAggregationTest(unittest.TestCase):
                 self.assertEqual(polled.status_code, 202)
                 self.assertFalse(server.FINALIZER.results[upload_id].get("done"))
                 time.sleep(0.05)
-            server.upload_slots.release()
+            server.PROCESSOR.slots.release()
             deadline = time.time() + 15
             while True:
                 polled = server.FINALIZER.status(upload_id, _Req(), "task-1")
@@ -343,9 +336,7 @@ class UploadToAggregationTest(unittest.TestCase):
             self.assertIn(CLIENT_KEY, server.pools["p1"]["deltas"])
             dpath = server.pools["p1"]["deltas"][CLIENT_KEY]
         finally:
-            (server._EMB_SHARED_AT, server.UPLOADS.directory,
-             server.upload_slots, server.HARDEN["UPLOAD_SLOT_WAIT_S"],
-             server.HARDEN["UPLOAD_SLOT_WAIT_ASYNC_S"]) = saved
+            server.UPLOADS.directory = saved
             server.UPLOADS.by_id.pop(upload_id, None)
             server.FINALIZER.results.pop(upload_id, None)
             if dpath is not None and os.path.exists(dpath): os.remove(dpath)
@@ -364,8 +355,7 @@ class UploadToAggregationTest(unittest.TestCase):
         upload_id = "c" * 32
         self._seed_upload(upload_id, client_payload(vec))
         server.FINALIZER.results.pop(upload_id, None)
-        saved = (server._EMB_SHARED_AT, server.UPLOADS.directory)
-        server._EMB_SHARED_AT = "2999-01-01T00:00:00Z"
+        saved = server.UPLOADS.directory
         self._ask_as(CLIENT_KEY)
         server.UPLOADS.directory = Path(self.tmp)
         dpath = None
@@ -381,7 +371,7 @@ class UploadToAggregationTest(unittest.TestCase):
                 _Req(), {"uploadId": upload_id, "taskId": "task-1", "async": True}, upload_id)
             self.assertEqual(again.status_code, 404)
         finally:
-            server._EMB_SHARED_AT, server.UPLOADS.directory = saved
+            server.UPLOADS.directory = saved
             server.UPLOADS.by_id.pop(upload_id, None)
             server.FINALIZER.results.pop(upload_id, None)
             if dpath is not None and os.path.exists(dpath): os.remove(dpath)
@@ -393,13 +383,12 @@ class UploadToAggregationTest(unittest.TestCase):
         upload_id = "d" * 32
         self._seed_upload(upload_id, client_payload(vec))
         server.FINALIZER.results.pop(upload_id, None)
-        saved = (server._EMB_SHARED_AT, server.UPLOADS.directory)
-        server._EMB_SHARED_AT = "2999-01-01T00:00:00Z"
+        saved = server.UPLOADS.directory
         server.UPLOADS.directory = Path(self.tmp)
         dpath = None
         try:
             self._ask_as("ck-attacker")
-            with self.assertRaises(server.HTTPException) as cm:
+            with self.assertRaises(HTTPException) as cm:
                 server.FINALIZER.start(
                     _Req(), {"uploadId": upload_id, "taskId": "task-1", "async": True}, upload_id)
             self.assertEqual(cm.exception.status_code, 403)
@@ -412,7 +401,7 @@ class UploadToAggregationTest(unittest.TestCase):
             self.assertEqual(self._poll_async_done(upload_id).status_code, 200)
             dpath = server.pools["p1"]["deltas"][CLIENT_KEY]
         finally:
-            server._EMB_SHARED_AT, server.UPLOADS.directory = saved
+            server.UPLOADS.directory = saved
             server.UPLOADS.by_id.pop(upload_id, None)
             server.FINALIZER.results.pop(upload_id, None)
             if dpath is not None and os.path.exists(dpath): os.remove(dpath)
@@ -428,7 +417,7 @@ class UploadToAggregationTest(unittest.TestCase):
             calls["n"] += 1
             if calls["n"] == 1:
                 server.UPLOADS.by_id[uid]["status"] = "open"  # finalize's finally does this
-                raise server.HTTPException(status_code=503, detail="Server busy")
+                raise HTTPException(status_code=503, detail="Server busy")
             return {"status": "success", "fake": True}
         self._ask_as(CLIENT_KEY)
         server.FINALIZER.finalize = fake_finalize
@@ -461,7 +450,7 @@ class UploadToAggregationTest(unittest.TestCase):
             while server.FINALIZER.slots.acquire(blocking=False):
                 acquired += 1
             self.assertGreater(acquired, 0)
-            with self.assertRaises(server.HTTPException) as cm:
+            with self.assertRaises(HTTPException) as cm:
                 server.FINALIZER.start(
                     _Req(), {"uploadId": upload_id, "taskId": "task-1", "async": True}, upload_id)
             self.assertEqual(cm.exception.status_code, 503)
@@ -477,8 +466,6 @@ class UploadToAggregationTest(unittest.TestCase):
         """Pool popped at completion must not turn a lost-response retry into a 403:
         the durable submitted record replays, for consumed and base_weights_changed."""
         vec = [0.05 * (i + 1) for i in range(MODEL_SIZE)]
-        saved_anchor = server._EMB_SHARED_AT
-        server._EMB_SHARED_AT = "2999-01-01T00:00:00Z"
         saved = server.TICKETS.rejection
         try:
             self._submit(vec)
@@ -492,37 +479,30 @@ class UploadToAggregationTest(unittest.TestCase):
             os.remove(dpath)
         finally:
             server.TICKETS.rejection = saved
-            server._EMB_SHARED_AT = saved_anchor
 
     def test_sync_submit_still_fails_fast_when_no_slot(self):
         """The default (sync) budget is unchanged: no free slot -> 503 after the short wait."""
         path = os.path.join(self.tmp, "payload.bin")
         with open(path, "wb") as f:
             f.write(client_payload([0.05] * MODEL_SIZE))
-        saved = (server.upload_slots, server.HARDEN["UPLOAD_SLOT_WAIT_S"])
-        server.upload_slots = threading.Semaphore(0)
+        server.PROCESSOR.slots = threading.Semaphore(0)
         server.HARDEN["UPLOAD_SLOT_WAIT_S"] = 1
-        try:
-            with self.assertRaises(server.HTTPException) as cm:
-                server._guarded_process(path, "127.0.0.1", CLIENT_KEY, _Req(), None)
-            self.assertEqual(cm.exception.status_code, 503)
-        finally:
-            server.upload_slots, server.HARDEN["UPLOAD_SLOT_WAIT_S"] = saved
+        with self.assertRaises(HTTPException) as cm:
+            server.PROCESSOR.submit(path, "127.0.0.1", CLIENT_KEY, _Req(), None)
+        self.assertEqual(cm.exception.status_code, 503)
 
     def test_oversized_header_length_is_refused_before_the_read(self):
         """A forged 4-byte length above the cap is refused, not read into memory."""
         path = self._raw_dec_path({"taskId": "task-1", "weightFormat": "bf16"},
                                    declared=server.MAX_SUBMIT_HEADER_BYTES + 1)
-        with self.assertRaises(server.HTTPException) as cm:
-            server.process_decompressed_payload(path, "127.0.0.1", CLIENT_KEY, _Req(), None)
+        with self.assertRaises(HTTPException) as cm:
+            server.PROCESSOR.process(path, "127.0.0.1", CLIENT_KEY, _Req(), None)
         self.assertEqual(cm.exception.status_code, 400)
         self.assertEqual(cm.exception.detail, "Header too large")
 
     def test_forged_header_length_does_not_replay_a_consumed_ticket(self):
         """Ticket-consumed replay keys on the header taskId; a forged length must not reach it."""
         vec = [0.05 * (i + 1) for i in range(MODEL_SIZE)]
-        saved_anchor = server._EMB_SHARED_AT
-        server._EMB_SHARED_AT = "2999-01-01T00:00:00Z"  # dense test payloads predate the projection gate
         saved = server.TICKETS.rejection
         dpath = None
         try:
@@ -530,16 +510,15 @@ class UploadToAggregationTest(unittest.TestCase):
             dpath = server.pools["p1"]["deltas"][CLIENT_KEY]
             server.TICKETS.rejection = lambda *a, **k: "ticket_consumed"
             honest = self._raw_dec_path({"taskId": "task-1"})
-            resp = server.process_decompressed_payload(honest, "127.0.0.1", CLIENT_KEY, _Req(), None)
+            resp = server.PROCESSOR.process(honest, "127.0.0.1", CLIENT_KEY, _Req(), None)
             self.assertEqual(resp.get("reason"), "already_submitted")
             forged = self._raw_dec_path({"taskId": "task-1"},
                                          declared=server.MAX_SUBMIT_HEADER_BYTES + 1)
-            with self.assertRaises(server.HTTPException) as cm:
-                server.process_decompressed_payload(forged, "127.0.0.1", CLIENT_KEY, _Req(), None)
+            with self.assertRaises(HTTPException) as cm:
+                server.PROCESSOR.process(forged, "127.0.0.1", CLIENT_KEY, _Req(), None)
             self.assertEqual(cm.exception.status_code, 403)
         finally:
             server.TICKETS.rejection = saved
-            server._EMB_SHARED_AT = saved_anchor
             if dpath is not None and os.path.exists(dpath): os.remove(dpath)
 
     def test_legacy_client_without_optimizer_steps(self):
@@ -559,7 +538,7 @@ class UploadToAggregationTest(unittest.TestCase):
         new = struct.pack("<I", len(nb)) + nb + raw[4 + hdr_len:]
         with open(path, "wb") as f:
             f.write(gzip.compress(new))
-        server.process_compressed_payload(path, "127.0.0.1", CLIENT_KEY, _Req(), None)
+        server.PROCESSOR.unpack(path, "127.0.0.1", CLIENT_KEY, _Req(), None)
         dpath = server.pools["p1"]["deltas"][CLIENT_KEY]
         md = server.read_metadata(dpath)
         self.assertNotIn("optimizerSteps", md)     # never invented
@@ -598,7 +577,7 @@ class UploadToAggregationTest(unittest.TestCase):
         path = os.path.join(self.tmp, "payload_raw.bin")
         with open(path, "wb") as f:
             f.write(gzip.compress(raw) if compress else raw)
-        return server.process_compressed_payload(path, "127.0.0.1", CLIENT_KEY, _Req(), None)
+        return server.PROCESSOR.unpack(path, "127.0.0.1", CLIENT_KEY, _Req(), None)
 
     def test_sparse_upload_is_stored_sparse(self):
         """The SPK1 block is kept, not expanded: that is the whole disk win.
@@ -684,7 +663,7 @@ class UploadToAggregationTest(unittest.TestCase):
         path = os.path.join(self.tmp, "payload_eng.bin")
         with open(path, "wb") as f:
             f.write(gzip.compress(raw))
-        server.process_compressed_payload(path, "127.0.0.1", CLIENT_KEY, _Req(), None)
+        server.PROCESSOR.unpack(path, "127.0.0.1", CLIENT_KEY, _Req(), None)
         dpath = server.pools["p1"]["deltas"][CLIENT_KEY]
         df = open_delta(dpath, MODEL_SIZE)
         eidx, evals = krum_stream.read_engram_tail(df, ENG_DIM)
@@ -695,7 +674,7 @@ class UploadToAggregationTest(unittest.TestCase):
     def test_a_dense_delta_is_refused_when_the_deployment_requires_sparse(self):
         """The point of the gate: 2.5 GB of disk per submission does not fit 100 clients."""
         self._read_deltas(base="sparse", dense_policy="reject")
-        with self.assertRaises(server.HTTPException) as cm:
+        with self.assertRaises(HTTPException) as cm:
             self._submit([0.5] * MODEL_SIZE)
         self.assertEqual(cm.exception.status_code, 426)
         self.assertEqual(cm.exception.detail["reason"], "sparse_delta_required")
@@ -707,7 +686,7 @@ class UploadToAggregationTest(unittest.TestCase):
         vals = torch.tensor([1.0]).to(torch.bfloat16)
         block = (b"SPK1" + struct.pack("<II", 1, MODEL_SIZE) + idx.tobytes()
                  + vals.view(torch.int16).numpy().astype(np.uint16).tobytes())
-        with self.assertRaises(server.HTTPException) as cm:
+        with self.assertRaises(HTTPException) as cm:
             self._submit_raw({"deltaCodec": "sparse", "baseCodec": "sparse",
                               "baseBytes": len(block), "baseCount": 1}, block)
         self.assertEqual(cm.exception.status_code, 400)
@@ -715,7 +694,7 @@ class UploadToAggregationTest(unittest.TestCase):
 
     def test_unsupported_codec_is_rejected_not_banned(self):
         """ngd1 is not decoded server-side; it must be a plain 400, not a norm-check ban."""
-        with self.assertRaises(server.HTTPException) as cm:
+        with self.assertRaises(HTTPException) as cm:
             self._submit_raw({"deltaCodec": "ngd1"}, b"NGD2" + b"\0" * 32, compress=False)
         self.assertEqual(cm.exception.status_code, 400)
         self.assertIn("Unsupported delta codec", str(cm.exception.detail))

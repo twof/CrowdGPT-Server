@@ -28,8 +28,10 @@ from unittest.mock import Mock
 
 import numpy as np
 import torch
+from fastapi import HTTPException
 
 from crowdgpt_server import server
+from crowdgpt_server.krum_stream import open_delta
 
 PROD_MODEL_SIZE = 657_787_392
 PROD_ENG_PARAMS = 350_000_640
@@ -82,7 +84,6 @@ def _patch_server():
     server.MODEL.weights = torch.zeros(BENCH_MODEL_SIZE, dtype=torch.float32)
     server.MODEL.engram_weights = torch.zeros(BENCH_BUCKETS * BENCH_DIM, dtype=torch.float32)
     server.MODEL.step = 0
-    server.get_current_user = lambda req: None
     server.CHECKPOINTS = Mock(saved_step=None)
     server.AVERAGE = Mock()
     server.MOMENTUM = Mock(wte_end=0, beta=lambda: 0.0)
@@ -95,11 +96,14 @@ def _patch_server():
     server.HARDEN["LOSS_CHECK_MODE"] = "off"
     # Part 1 compares the two *encodings* on the same numbers, so it must be able to submit
     # both; part 1b puts the gate back and proves a dense delta is refused.
-    server.CLIENT_CODEC = "off"
+    processor = server.PROCESSOR
+    processor.checkpoints = server.CHECKPOINTS
+    processor.projected_since = "2999-01-01T00:00:00Z"      # these payloads carry no deltaSchema
+    processor.reader.model_size, processor.reader.engram_dim, processor.reader.engram_buckets = BENCH_MODEL_SIZE, BENCH_DIM, BENCH_BUCKETS
+    _ask_for("off")
     server.HARDEN["REQUIRE_TASK_TICKET"] = False
     server.HARDEN["MIN_TRAIN_TIME_S"] = 0
     server.HARDEN["MIN_SUBMIT_INTERVAL_S"] = 0
-    server.BUDGET.estimate = 1.0          # one pool of N tokens -> pool_w == N
     server.round_state["current_round"] = 3
     server.round_state["is_aggregating"] = False
     server.db["tasks"]["task-1"] = {
@@ -109,7 +113,13 @@ def _patch_server():
     }
 
 
+def _ask_for(base):
+    """The base codec the deployment asks for; "sparse" refuses dense deltas."""
+    server.CODEC_GATE.codecs = replace(server.CODEC_GATE.codecs, base=base, dense_policy="reject")
+
+
 def _reset_pool():
+    server.BUDGET.estimate, server.BUDGET.spent = 1.0, 0.0      # a new round, where one pool of N tokens -> pool_w == N
     server.pools.clear()
     del server.ready_pools[:]
     server.pools["p1"] = {"pool_id": "p1", "clients": [CLIENT_KEY, "ck-other"],
@@ -122,14 +132,14 @@ def _submit(blob):
         f.write(blob)
         p = f.name
     try:
-        return server.process_compressed_payload(p, "127.0.0.1", CLIENT_KEY, _Req(), None)
+        return server.PROCESSOR.unpack(p, "127.0.0.1", CLIENT_KEY, _Req(), None)
     finally:
         os.unlink(p)
 
 
 def _aggregate(dpath, tokens=1):
     # Built on the small model above; memory is measured separately.
-    replace(server.AGGREGATION, model_size=server.MODEL_SIZE, engram_buckets=server.ENG_NUM_BUCKETS, momentum=server.MOMENTUM,
+    replace(server.AGGREGATION, step_tokens=0, model_size=server.MODEL_SIZE, engram_buckets=server.ENG_NUM_BUCKETS, momentum=server.MOMENTUM,
             checkpoints=server.CHECKPOINTS, average=server.AVERAGE, mem_guard=lambda *a, **k: True).run([{
         "pool_id": "p1", "chunk_idx": 0, "deltas": [(dpath, 1.0)],
         "target_steps": None, "tokens": tokens, "optimizerSteps": None}])
@@ -156,7 +166,7 @@ def part1_real_path():
     t_sparse = time.perf_counter() - t0
     spath = server.pools["p1"]["deltas"][CLIENT_KEY]
     sparse_stored = os.path.getsize(spath)
-    df = server.open_delta(spath, n)
+    df = open_delta(spath, n)
     md = server.read_metadata(spath)
     _aggregate(spath, tokens=1)
     w_sparse = server.MODEL.weights.clone()
@@ -183,15 +193,15 @@ def part1_real_path():
     err = float((w_sparse - ref).abs().max())
 
     # ---- the refusal that makes the disk number hold at 100 clients
-    server.CLIENT_CODEC = "sparse"
+    _ask_for("sparse")
     gate = None
     try:
         _reset_pool()
         _submit(_payload(dv.view(torch.int16).numpy().astype(np.uint16).tobytes(),
                          {"deltaCodec": "off", "baseCodec": "dense"}))
-    except server.HTTPException as e:
+    except HTTPException as e:
         gate = e.status_code
-    server.CLIENT_CODEC = "off"
+    _ask_for("off")
 
     print(f"  params                     {n:,}")
     print(f"  coordinates sent           {k:,}  ({k / n:.2%})")
