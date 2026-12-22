@@ -32,6 +32,7 @@ from crowdgpt_server.aggregation.budget import RoundBudget  # noqa: E402
 from crowdgpt_server.deltas.files import pool_delta_stats, stored_norm  # noqa: E402
 from crowdgpt_server.krum_stream import open_delta  # noqa: E402
 from crowdgpt_server.model.state import ModelState  # noqa: E402
+from crowdgpt_server.tasks.tickets import TaskTickets  # noqa: E402
 from crowdgpt_server.uploads import finalize, owners  # noqa: E402
 
 MODEL_SIZE = 8
@@ -90,7 +91,7 @@ class UploadToAggregationTest(unittest.TestCase):
         deltas.mkdir()
         self._saved = {k: getattr(server, k) for k in (
             "MODEL_SIZE", "ENG_NUM_BUCKETS", "MODEL",
-            "get_current_user", "AVERAGE", "CHECKPOINTS", "round_state", "db", "pools", "task_tickets",
+            "get_current_user", "AVERAGE", "CHECKPOINTS", "round_state", "db", "pools", "TICKETS",
             "client_hardware", "ready_pools", "ORCH", "CLIENT_CODEC", "CLIENT_SPARSE_FRAC",
             "DENSE_DELTA_POLICY", "CROWDGPT_AGG_MODE", "MOMENTUM",
             "BUDGET", "ONLINE_STEP_TOKENS",
@@ -149,7 +150,8 @@ class UploadToAggregationTest(unittest.TestCase):
         # (every 60s) evicts them as silent when it fires mid-test, and the submission is then
         # refused as not_pool_member behind a 200 "success".
         server.active_clients = {CLIENT_KEY: time.time(), "ck-other": time.time()}
-        server.task_tickets = {}
+        server.TICKETS = TaskTickets(None, model=server.MODEL, round_state=server.round_state, pools=server.POOLS, lock=server.shard_lock,
+                                     limits=server.HARDEN, cross_check=server.CROSS_CHECK, matchmaking=server.MATCHMAKING, max_stale_steps=64)
         server.client_hardware = {CLIENT_KEY: {"autocast": "bf16", "optim": "adamw32"}}
 
     def _ask_as(self, client_key):
@@ -198,14 +200,14 @@ class UploadToAggregationTest(unittest.TestCase):
         vec = [0.05 * (i + 1) for i in range(MODEL_SIZE)]
         saved_anchor = server._EMB_SHARED_AT
         server._EMB_SHARED_AT = "2999-01-01T00:00:00Z"  # dense test payloads predate the projection gate
-        saved = server._ticket_rejection
+        saved = server.TICKETS.rejection
         try:
             self._submit(vec)
             dpath = server.pools["p1"]["deltas"][CLIENT_KEY]
-            server._ticket_rejection = lambda *a, **k: "ticket_consumed"
+            server.TICKETS.rejection = lambda *a, **k: "ticket_consumed"
             resp = self._submit(vec)
         finally:
-            server._ticket_rejection = saved
+            server.TICKETS.rejection = saved
             server._EMB_SHARED_AT = saved_anchor
         self.assertTrue(resp.get("duplicate"), resp)
         self.assertEqual(resp.get("reason"), "already_submitted")
@@ -470,19 +472,19 @@ class UploadToAggregationTest(unittest.TestCase):
         vec = [0.05 * (i + 1) for i in range(MODEL_SIZE)]
         saved_anchor = server._EMB_SHARED_AT
         server._EMB_SHARED_AT = "2999-01-01T00:00:00Z"
-        saved = server._ticket_rejection
+        saved = server.TICKETS.rejection
         try:
             self._submit(vec)
             dpath = server.pools["p1"]["deltas"][CLIENT_KEY]
             server.pools.pop("p1", None)  # pool completed and was popped before the retry
             for reason in ("ticket_consumed", "base_weights_changed"):
-                server._ticket_rejection = lambda *a, _r=reason, **k: _r
+                server.TICKETS.rejection = lambda *a, _r=reason, **k: _r
                 resp = self._submit(vec)
                 self.assertTrue(resp.get("duplicate"), resp)
                 self.assertEqual(resp.get("reason"), "already_submitted")
             os.remove(dpath)
         finally:
-            server._ticket_rejection = saved
+            server.TICKETS.rejection = saved
             server._EMB_SHARED_AT = saved_anchor
 
     def test_sync_submit_still_fails_fast_when_no_slot(self):
@@ -514,12 +516,12 @@ class UploadToAggregationTest(unittest.TestCase):
         vec = [0.05 * (i + 1) for i in range(MODEL_SIZE)]
         saved_anchor = server._EMB_SHARED_AT
         server._EMB_SHARED_AT = "2999-01-01T00:00:00Z"  # dense test payloads predate the projection gate
-        saved = server._ticket_rejection
+        saved = server.TICKETS.rejection
         dpath = None
         try:
             self._submit(vec)
             dpath = server.pools["p1"]["deltas"][CLIENT_KEY]
-            server._ticket_rejection = lambda *a, **k: "ticket_consumed"
+            server.TICKETS.rejection = lambda *a, **k: "ticket_consumed"
             honest = self._raw_dec_path({"taskId": "task-1"})
             resp = server.process_decompressed_payload(honest, "127.0.0.1", CLIENT_KEY, _Req(), None)
             self.assertEqual(resp.get("reason"), "already_submitted")
@@ -529,7 +531,7 @@ class UploadToAggregationTest(unittest.TestCase):
                 server.process_decompressed_payload(forged, "127.0.0.1", CLIENT_KEY, _Req(), None)
             self.assertEqual(cm.exception.status_code, 403)
         finally:
-            server._ticket_rejection = saved
+            server.TICKETS.rejection = saved
             server._EMB_SHARED_AT = saved_anchor
             if dpath is not None and os.path.exists(dpath): os.remove(dpath)
 

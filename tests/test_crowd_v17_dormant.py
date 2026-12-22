@@ -540,7 +540,7 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
                     },
                     "pool_lock": threading.RLock(), "shard_lock": threading.RLock(),
                     "pools": {}, "client_pool_map": {}, "ready_pools": [],
-                    "active_clients": {}, "client_hardware": {}, "task_tickets": {},
+                    "active_clients": {}, "client_hardware": {}, "TICKETS": mock.Mock(by_client={}),
                     "db": {"tasks": {}}, "round_state": {},
                 }
                 _load(("_restore_orchestrator_state",), restore_ns)

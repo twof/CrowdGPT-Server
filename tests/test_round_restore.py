@@ -20,7 +20,9 @@ from crowdgpt_server.orchestrator import Orchestrator  # noqa: E402
 
 from crowdgpt_server.aggregation.weighting import stale_pool_scale
 from crowdgpt_server.model.state import ModelState
+from crowdgpt_server.pools.state import PoolState
 from crowdgpt_server.pools.store import PoolStore
+from crowdgpt_server.tasks.tickets import TaskTickets
 from pool_services import lifecycle, rescue_seats
 from server_source import SERVER_PY
 TREE = ast.parse(SERVER_PY.read_text(encoding="utf-8"))
@@ -43,7 +45,7 @@ class Server:
             "os": os, "time": time, "hashlib": hashlib, "Optional": Optional,
             "log": logging.getLogger("test_round_restore"), "ORCH": self.orch, "MODEL": ModelState(step=step),
             "pool_lock": threading.RLock(), "shard_lock": threading.RLock(),
-            "pools": {}, "client_pool_map": {}, "ready_pools": [], "task_tickets": {}, "active_clients": {},
+            "pools": {}, "client_pool_map": {}, "ready_pools": [], "active_clients": {},
             "db": {"tasks": {}}, "LEGACY_CLIENT_LR": 1e-4,
             "round_state": {"current_round": round_no, "round_start_time": time.time() - 600,
                             "round_duration_hours": 3.0, "participating_clients": {}},
@@ -58,6 +60,8 @@ class Server:
             "complete": self.completed.append,
         }
         self.ns["POOL_STORE"] = PoolStore(self.orch.scheduling, self.ns["round_state"])
+        self.ns["TICKETS"] = TaskTickets(self.orch, model=self.MODEL, round_state=self.round_state, pools=PoolState(), lock=self.shard_lock, limits={},
+                                         cross_check={}, matchmaking={}, max_stale_steps=64)
         self.ns["RESCUE"] = rescue_seats(self.ns)
         self.lifecycle = lifecycle(self.ns)
         found = {n.name for n in TREE.body if isinstance(n, ast.FunctionDef)}

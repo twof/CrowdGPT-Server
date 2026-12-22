@@ -114,7 +114,7 @@ def _reset_pool():
     del server.ready_pools[:]
     server.pools["p1"] = {"pool_id": "p1", "clients": [CLIENT_KEY, "ck-other"],
                           "status": "training", "deltas": {}, "chunk_idx": 0, "round": 3}
-    server.task_tickets.pop(CLIENT_KEY, None)
+    server.TICKETS.by_client.pop(CLIENT_KEY, None)
 
 
 def _submit(blob):
