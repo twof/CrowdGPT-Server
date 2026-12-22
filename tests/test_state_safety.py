@@ -1,5 +1,5 @@
 """State-safety regressions: importing server.py must not overwrite state, users.json
-writes are atomic, the cleanup thread survives races, and missing weights are reported.
+writes are atomic, and the cleanup thread survives races.
 
 Like test_reload_checkpoint.py, these tests do not import server.py (importing it
 used to overwrite users.json and global_state.json). They extract the real
@@ -8,22 +8,13 @@ functions with ``ast`` and run them in a namespace that stands in for the module
 Run:  python3 -m unittest discover -s tests -v
 """
 import ast
-import gc
-import json
 import logging
-import os
-import tempfile
 import threading
 import time
 import unittest
 from types import SimpleNamespace
-from datetime import datetime, timezone
-from pathlib import Path
-
-import numpy as np
 
 from crowdgpt_server.pools.waiting import WaitingClients
-from crowdgpt_server.model.state import ModelState
 from server_source import SERVER_PY
 TREE = ast.parse(SERVER_PY.read_text(encoding="utf-8"))
 
@@ -54,12 +45,6 @@ def _calls_atexit_register(node):
         and n.func.value.id == "atexit"
         for n in ast.walk(node)
     )
-
-
-class _FakeTorch:
-    @staticmethod
-    def from_numpy(arr):
-        return arr
 
 
 class ExitHookTest(unittest.TestCase):
@@ -132,76 +117,6 @@ class CleanupTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 ns["cleanup_loop"]()
         self.assertEqual(len(calls), 2)
-
-
-class LoadWeightsTest(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.path = Path(self.tmp.name) / "model_latest.bin"
-        self.ns = _load(("load_model_weights",), {
-            "np": np, "torch": _FakeTorch, "log": logging.getLogger("test"),
-            "LATEST_CHECKPOINT_FILE": self.path, "MODEL_SIZE": 4, "MODEL": ModelState(weights=None),
-        })
-
-    def tearDown(self):
-        self.tmp.cleanup()
-
-    def test_missing_file_returns_false(self):
-        self.assertFalse(self.ns["load_model_weights"]())
-
-    def test_short_file_returns_false(self):
-        np.zeros(3, dtype=np.float32).tofile(self.path)
-        self.assertFalse(self.ns["load_model_weights"]())
-        self.assertIsNone(self.ns["MODEL"].weights)
-
-    def test_good_file_returns_true(self):
-        np.arange(4, dtype=np.float32).tofile(self.path)
-        self.assertTrue(self.ns["load_model_weights"]())
-        self.assertEqual(list(self.ns["MODEL"].weights), [0, 1, 2, 3])
-
-
-class _Weights:
-    """Enough of a torch tensor for handle_checkpoints: slice, .cpu().float().numpy()."""
-
-    def __init__(self, values):
-        self.values = np.asarray(values, dtype=np.float32)
-
-    def __getitem__(self, key):
-        return _Weights(self.values[key])
-
-    def cpu(self):
-        return self
-
-    def float(self):
-        return self
-
-    def numpy(self):
-        return self.values
-
-
-class StepCheckpointTest(unittest.TestCase):
-    def test_step_files_are_renamed_into_place_and_linked(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            ckpt = Path(tmp)
-            fallback = []
-            ns = _load(("_link_latest", "handle_checkpoints"), {
-                "os": os, "json": json, "Path": Path, "gc": gc, "datetime": datetime, "timezone": timezone,
-                "_trim_heap": lambda: 0.0, "log": logging.getLogger("test"),
-                "CHECKPOINT_DIR": ckpt, "MODEL": ModelState(step=7, weights=_Weights([1, 2, 3, 4]), engram_weights=_Weights([5, 6, 7])), "MODEL_SIZE": 4, "ENG_PARAMS": 3,
-                "LATEST_CHECKPOINT_FILE": ckpt / "model_latest.bin",
-                "ENGRAM_CHECKPOINT_FILE": ckpt / "engram_latest.bin",
-                "save_model_weights": lambda: fallback.append("model"),
-                "save_engram_weights": lambda: fallback.append("engram"),
-                "FL_CONFIG": {"MAX_CHECKPOINTS": 5},
-            })
-            ns["handle_checkpoints"]()
-            self.assertEqual(sorted(p.name for p in ckpt.glob("*.tmp")), [])
-            engram = ckpt / "engram_step_7.bin"
-            self.assertTrue(engram.exists())
-            np.testing.assert_array_equal(np.fromfile(engram, dtype=np.float32), [5, 6, 7])
-            self.assertTrue(os.path.samefile(engram, ckpt / "engram_latest.bin"))
-            self.assertTrue(os.path.samefile(ckpt / "model_step_7.bin", ckpt / "model_latest.bin"))
-            self.assertEqual(fallback, [])
 
 
 if __name__ == "__main__":

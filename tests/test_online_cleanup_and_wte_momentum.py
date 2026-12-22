@@ -506,7 +506,7 @@ class DiskBackedWeightEmaTests(unittest.TestCase):
                 self.assertAlmostEqual(ns["_EMA"]["pending_dt"], 0.0, places=6)
 
         # Contract: apply_round_aggregation must NEVER hold shard_lock during weight math,
-        # engram updates, save_global_state, or _update_weight_ema; and _update_weight_ema
+        # engram updates, CHECKPOINTS.save_state, or _update_weight_ema; and _update_weight_ema
         # must run outside BOTH shard_lock and weights_lock.
         agg_fn = next(n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == "apply_round_aggregation")
         for node in ast.walk(agg_fn):
@@ -519,7 +519,7 @@ class DiskBackedWeightEmaTests(unittest.TestCase):
                 body_src = ast.unparse(node)
                 if "shard_lock" in lock_names:
                     for forbidden in (
-                        "_update_weight_ema", "save_global_state", "stream_add_base_delta",
+                        "_update_weight_ema", "CHECKPOINTS.save_state", "stream_add_base_delta",
                         "_scatter_base_delta_decoupled", "apply_engram_tails",
                         "grad_buf",
                     ):

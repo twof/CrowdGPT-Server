@@ -23,6 +23,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import Mock
 
 import numpy as np
 import torch
@@ -81,10 +82,7 @@ def _patch_server():
     server.MODEL.engram_weights = torch.zeros(BENCH_BUCKETS * BENCH_DIM, dtype=torch.float32)
     server.MODEL.step = 0
     server.get_current_user = lambda req: None
-    server.handle_checkpoints = lambda: None
-    server.save_global_state = lambda: None
-    server.load_model_weights = lambda: True
-    server.load_engram_weights = lambda: True
+    server.CHECKPOINTS = Mock(saved_step=None)
     server.ORCH = None
     server.FL_CONFIG["WEIGHT_DECAY"] = 0.0
     server.FL_CONFIG["SERVER_LR"] = 1.0
