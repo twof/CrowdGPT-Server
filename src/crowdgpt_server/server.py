@@ -125,7 +125,7 @@ import os, sys, io, json, zlib, gzip, time, struct, secrets, threading, requests
 import math, hashlib, uuid, shutil, tempfile, gc, atexit, re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional, Dict, List, Tuple
+from typing import Optional, Dict, List
 
 import logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(message)s', datefmt='%H:%M:%S')
@@ -141,9 +141,8 @@ try:
     torch.set_num_threads(max(1, int(_CAP_N)))
     torch.set_num_interop_threads(1)
 except Exception: pass
-from fastapi import FastAPI, Request, Response, HTTPException
+from fastapi import FastAPI, Request, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse, JSONResponse
 import anyio
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
@@ -177,7 +176,7 @@ from crowdgpt_server.public_log import PUB, PublicLog   # public event log + los
 from crowdgpt_server import bans
 from crowdgpt_server.bans import byzantine_flag_counts
 from crowdgpt_server.client_version import ClientVersionGate
-from crowdgpt_server.client_ip import TRUSTED_PROXY_NETS, get_client_ip, get_subnet
+from crowdgpt_server.client_ip import TRUSTED_PROXY_NETS, get_subnet
 from crowdgpt_server.admin import accounts as account_admin_router, geo as geo_admin_router, moderation as moderation_router, pools as pool_admin_router, rounds as round_admin_router
 from crowdgpt_server.admin import disk as disk_admin_router, model as model_admin_router
 from crowdgpt_server.admin.weights import WeightAdmin
@@ -189,7 +188,7 @@ from crowdgpt_server.aggregation.queue import AggregationQueue
 from crowdgpt_server.aggregation.step import AggregationStep
 from crowdgpt_server.aggregation.weighting import round_ref_steps
 from crowdgpt_server.auth import router as auth_router
-from crowdgpt_server.auth.dependencies import banned_reason, get_client_key, remember_signing_key, user_id_from_key
+from crowdgpt_server.auth.dependencies import banned_reason, get_client_key, user_id_from_key
 from crowdgpt_server.public_records import router as records_router
 from crowdgpt_server.crosschecks.flags import ByzantineFlags
 from crowdgpt_server.crosschecks.gate import CrossCheckGate
@@ -219,9 +218,8 @@ from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.model.streaming import WeightStreams
 from crowdgpt_server.model.stats import RunStats
 from crowdgpt_server.pools.activation import PoolActivator
-from crowdgpt_server.pools.compat import Compatibility, backend_forces_fp32, norm_opt
+from crowdgpt_server.pools.compat import Compatibility, norm_opt
 from crowdgpt_server.pools.completion import PoolCompletion
-from crowdgpt_server.pools.gpu import force_fp32_arch, gpu_arch_class, gpu_card_class, infer_compute_cap
 from crowdgpt_server.pools.lag import PoolLag
 from crowdgpt_server.pools.lifecycle import PoolLifecycle
 from crowdgpt_server.pools.matchmaker import Matchmaker
@@ -236,7 +234,10 @@ from crowdgpt_server.status.files import StatusFiles
 from crowdgpt_server.status.dependencies import ServerInfo
 from crowdgpt_server.storage.cleanup import Cleanup
 from crowdgpt_server.storage.usage import DiskUsage
-from crowdgpt_server.tasks.requirements import CodecGate, DeltaCodecs, check_model_version, parse_model_versions
+from crowdgpt_server.tasks import router as task_router
+from crowdgpt_server.tasks.dispatch import TaskDispatcher
+from crowdgpt_server.tasks.payload import TaskPayload
+from crowdgpt_server.tasks.requirements import CodecGate, DeltaCodecs
 from crowdgpt_server.tasks.tickets import TaskTickets
 from crowdgpt_server.uploads import objects as object_router
 from crowdgpt_server.uploads import router as upload_router
@@ -1731,23 +1732,6 @@ def _credit_daily(stats: dict, tokens: int, steps: int):
     if len(d) > DAILY_KEEP_DAYS:
         for k in sorted(d)[:len(d) - DAILY_KEEP_DAYS]: d.pop(k, None)
 
-def _parse_bool_header(v) -> Optional[bool]:
-    if v is None: return None
-    s = str(v).strip().lower()
-    if s in ("1", "true", "yes"): return True
-    if s in ("0", "false", "no"): return False
-    return None
-
-def _parse_tokens_per_sec(v) -> Optional[float]:
-    """X-Client-Tokens-Per-Sec: training throughput the client measured on its own recent
-    tasks.  None when absent, unparsable, non-finite or <= 0; clamped to MAX_TOKENS_PER_SEC.
-    Self-reported, so it is only ever used to LOWER a pool's step count (TaskSizer.throughput_step_cap)."""
-    if v is None: return None
-    try: rate = float(str(v).strip())
-    except (TypeError, ValueError): return None
-    if not math.isfinite(rate) or rate <= 0: return None
-    return min(rate, float(HARDEN["MAX_TOKENS_PER_SEC"]))
-
 # ============ CLIENT IDENTITY ============
 COUNTRY_LOOKUP = CountryLookup(BASE_DIR / "GeoLite2-Country.mmdb")
 COUNTRIES = CountryStore(DATA_DIR / "user_countries.json")
@@ -1889,87 +1873,6 @@ AGG_QUEUE = AggregationQueue(POOLS, scheduling=ORCH.scheduling if ORCH is not No
 COMPLETION = PoolCompletion(POOLS, cross_checks=CROSS_CHECKS, verdicts=VERDICTS, merger=MERGER, queue=AGG_QUEUE, store=POOL_STORE,
                             times=POOL_TIMES, publog=PUB, online=CROWDGPT_AGG_MODE == "online", model_size=MODEL_SIZE,
                             cross_check=CROSS_CHECK, power=POWER)
-
-def _build_task_payload(pool: dict, client_key: str) -> dict:
-    _task_meta = db["tasks"].get(pool["task_id"]) or {}
-    # Server-side pool creation time. Every member of the pool gets the same value, which is
-    # what the client's embedding-projection grace period keys on; a local clock would let two
-    # members of one pool straddle the switch.
-    _created_ms = int(_task_meta.get("createdAt") or int(pool.get("activated_at", time.time()) * 1000))
-    _base_step = pool.get("base_step")
-    if _base_step is None:
-        _base_step = _task_meta.get("baseStep")
-    hf = DOWNLOADS.metadata(_base_step)
-    if hf is not None and hf.get("step") is not None:
-        _reported_step = int(hf["step"])
-    elif _base_step is not None and SNAPSHOTS.holds(_base_step):
-        _reported_step = int(_base_step)
-    else:
-        _reported_step = int(MODEL.step)
-    # Record the actual weight step handed to pool members (may be older than pool['base_step']
-    # when served from HF) so online staleness damping sees the true gradient delay.
-    _prev_ws = pool.get("weight_step")
-    pool["weight_step"] = min(int(_prev_ws), _reported_step) if _prev_ws is not None else _reported_step
-    if pool["weight_step"] != _prev_ws: POOL_STORE.weight_step(pool)
-    _dn_kernel = pool.get("target_deltanet_kernel") or _task_meta.get("targetDeltaNetKernel")
-    _eff_ac = str(pool.get("target_autocast") or CROSS_CHECK["TARGET_AUTOCAST"] or "").strip().lower()
-    if _dn_kernel is None and globals().get("MODEL_VERSION") == "v1.7":
-        _dn_kernel = COMPAT.target_deltanet_kernel(pool, _eff_ac)
-    elif _dn_kernel == "fla" and _eff_ac == "fp32":
-        _dn_kernel = "torch"
-    metadata = {
-        "taskId": pool["task_id"], "globalStep": _reported_step,
-        "currentRound": round_state["current_round"],
-        "createdAt": _created_ms,
-        "modelVersion": globals().get("MODEL_VERSION", "v1.6"),
-        "modelSize": MODEL_SIZE, "engramParams": ENG_PARAMS, "modelConfig": MODEL_CONFIG,
-        "weightFormat": "bf16",
-        "datasetConfig": {"repoId": DATASET_CONFIG["repoId"], "chunkIdx": pool["chunk_idx"],
-            "totalChunks": DATASET.info["totalChunks"], "subChunkSize": DATASET_CONFIG["subChunkMB"] * 1024 * 1024,
-            "epoch": DATASET.position["epoch"], "tokensPerSample": DATASET_CONFIG["tokensPerSample"],
-            "tokenBytes": DATASET_CONFIG["tokenBytes"]},
-        "shardConfig": {"shardId": pool["pool_id"], "slot": pool["clients"].index(client_key),
-            "total": len(pool["clients"])},
-        "roundConfig": {"maxHours": round_state["round_duration_hours"],
-            "targetDurationHours": round_state["round_duration_hours"]},
-        "crossCheck": {"enabled": True, "cohortSize": len(pool["clients"]),
-            "cohortPosition": pool["clients"].index(client_key),
-            "targetSeed": pool["target_seed"],
-            "targetLocalSteps": pool.get("target_steps", CROSS_CHECK["TARGET_LOCAL_STEPS"]),
-            "targetBatchSize": CROSS_CHECK["TARGET_BATCH_SIZE"],
-            "targetAccumSteps": CROSS_CHECK["TARGET_ACCUM_STEPS"],
-            "targetAutocast": pool.get("target_autocast") or CROSS_CHECK["TARGET_AUTOCAST"],
-            "targetOptimizer": pool.get("target_optimizer") or CROSS_CHECK["TARGET_OPTIMIZER"],
-            "targetLr": pool.get("target_lr") if pool.get("target_lr") is not None else LEGACY_CLIENT_LR,
-            "targetWarmupSteps": int(pool.get("target_warmup_steps")) if pool.get("target_warmup_steps") is not None else 0,
-            **({"targetDeltaNetKernel": _dn_kernel} if _dn_kernel is not None else {}),
-            # Seconds left until the coordinator stops waiting for this pool (relative, so the
-            # client's clock does not matter).  A client that can't make it can hand the task
-            # back with POST /fl/task/release.
-            "deadlineInS": int(max(0.0, SIZER.pool_deadline(pool, time.time()) - time.time())),
-            # The transfer cut, decided by the coordinator: every client gets the same codec
-            # without a per-machine env var. The server accepts both encodings either way.
-            "targetDeltaCodec": CLIENT_CODEC,
-            "targetSparseFrac": CLIENT_SPARSE_FRAC,
-            "targetEngramCodec": CLIENT_ENGRAM_CODEC,
-            "harmonizeMode": "strict" if CROSS_CHECK["TARGET_BATCH_SIZE"] > 0 else "per_client_bs",
-            "instruction": ("Train on the assigned shard with EXACTLY: "
-                "seed=targetSeed, micro_steps=targetLocalSteps, "
-                "batch_size=min(your_max_bs, targetBatchSize), autocast=targetAutocast, "
-                "lr=targetLr. "
-                "Use accum_steps=targetAccumSteps; report the actual optimizerSteps and accum in "
-                "the submit body. "
-                "If targetOptimizer is set (adamw_fp32/adamw8bit), use that optimizer. "
-                "Report actualOptimizer in submit body. "
-                "If targetDeltaCodec is 'sparse', send the base delta as a top-k SPK1 block "
-                "(crowd_sparse) at targetSparseFrac of the coordinates, with error feedback; "
-                "omit the field to keep the local codec.")},
-    }
-    ticket = TICKETS.info(client_key, pool["task_id"])
-    if ticket: metadata["ticket"] = ticket
-    metadata["weights"] = hf or {"source": "coordinator", "reason": "hf_unavailable_or_step_mismatch"}
-    return metadata
-
 
 # ============ PUBLIC LOG HELPERS ============
 def _model_digest() -> str:
@@ -2168,7 +2071,6 @@ UPLOADER = WeightUploader(
     fp32_hours=HF_FP32_UPLOAD_HOURS, average_hours=WEIGHT_EMA_UPLOAD_HOURS,
     max_steps=HF_UPLOAD_MAX_STEPS, min_interval_s=HF_UPLOAD_MIN_INTERVAL_S, interval_hours=HF_UPLOAD_INTERVAL_HOURS,
     available_gb=_avail_mem_gb, free_disk=lambda: _free_disk_bytes(), drop_cache=_drop_page_cache, trim_heap=_trim_heap)
-_TASK_FLOW = {"streams": 0, "metadata_only": 0}
 
 
 # ============ STATUS ============
@@ -2210,6 +2112,15 @@ UPLOADS = UploadSessions(UPLOAD_DIR, ttl_s=UPLOAD_TTL_SECONDS, limits=HARDEN, fr
 
 DISK_USAGE = DiskUsage(BASE_DIR, checkpoints=CHECKPOINT_DIR, deltas=DELTA_TEMP_DIR, upload_dir=UPLOAD_DIR, work=WORK_TMP, uploads=UPLOADS, pools=POOLS,
                        limits=HARDEN, max_checkpoints=FL_CONFIG["MAX_CHECKPOINTS"])
+
+TASK_PAYLOAD = TaskPayload(
+    spec=MODEL_SPEC, codecs=CODEC_GATE.codecs, dataset=DATASET, dataset_config=DATASET_CONFIG, round_state=round_state, tasks=db["tasks"],
+    model=MODEL, cross_check=CROSS_CHECK, sizer=SIZER, compat=COMPAT, store=POOL_STORE, snapshots=SNAPSHOTS, downloads=DOWNLOADS, tickets=TICKETS)
+TASKS = TaskDispatcher(
+    live=LIVE_CLIENTS, pools=POOLS, users=USERS, dataset=DATASET, chunks=CHUNKS, sizer=SIZER, lifecycle=LIFECYCLE, matchmaker=MATCHMAKER,
+    times=POOL_TIMES, tickets=TICKETS, payload=TASK_PAYLOAD, limits=HARDEN, round_config=ROUND_CONFIG, matchmaking=MATCHMAKING,
+    free_disk=lambda: _free_disk_bytes(), persist_round=lambda: _persist_round_state(), shard_lock=shard_lock,
+    shortest_s=ROUND_END_MIN_TRAIN_S + ROUND_END_MARGIN_S, hub_only=BLOCK_COORDINATOR_WEIGHT_STREAMS and HF_ENABLED)
 
 # ============ BACKGROUND THREADS ============
 CLEANUP = Cleanup(
@@ -3158,6 +3069,12 @@ app.state.upload_intake = INTAKE
 app.state.upload_finalizer = FINALIZER
 app.state.upload_lane = UPLOAD_LANE
 app.include_router(upload_router.router)
+app.state.tasks = TASKS
+app.state.codec_gate = CODEC_GATE
+app.state.pool_lifecycle = LIFECYCLE
+app.state.pool_completion = COMPLETION
+app.state.weight_streams = STREAMS
+app.include_router(task_router.router)
 @app.middleware("http")
 async def _measure_control_plane(request: Request, call_next):
     """Count control-plane bytes; bulk object PUTs are deliberately excluded."""
@@ -3250,34 +3167,6 @@ app.add_middleware(
                     "X-Pool-Id", "X-Pool-Fill"],
 )
 
-@app.get("/fl/heartbeat")
-def heartbeat(request: Request, taskId: Optional[str] = None):
-    if banned_reason(request):
-        return Response(content='{"status":"blocked"}', media_type="application/json")
-    client_key = get_client_key(request)
-    active_clients[client_key] = time.time()
-    if client_key in client_hardware:
-        client_hardware[client_key]["last_seen"] = time.time()
-    if not taskId:
-        return Response(content='{"status":"ok"}', media_type="application/json")
-    task = "active" if LIFECYCLE.task_alive_for(taskId, client_key) else "gone"
-    return Response(content=json.dumps({"status": "ok", "task": task}), media_type="application/json")
-
-@app.post("/fl/task/release")
-def release_task(request: Request, taskId: str):
-    """The client gives its pool task back because it can't finish it in time.  The member
-    leaves the pool at once, so its seat can be offered while there is still time to use it,
-    instead of the pool waiting POOL_COMPLETE_S for a delta that won't come."""
-    if banned_reason(request):
-        return Response(content='{"status":"blocked"}', media_type="application/json")
-    client_key = get_client_key(request)
-    active_clients[client_key] = time.time()
-    status, to_complete = LIFECYCLE.release(taskId, client_key, time.time())
-    if to_complete is not None: COMPLETION.spawn(to_complete)
-    if status == "already_submitted":
-        raise HTTPException(status_code=409, detail="already_submitted")
-    return {"status": "ok", "released": status == "released"}
-
 @app.get("/fl/round_status")
 def get_round_status(request: Request):
     _reason = banned_reason(request)
@@ -3324,9 +3213,9 @@ def get_round_status(request: Request):
         "hfStaleSteps": HF_STALE_STEPS, "hfRevisionsCached": len(PUBLISHED.recent),
         "hfUploadSteps": HF_UPLOAD_MAX_STEPS, "staleDampHalfSteps": STALE_DAMP_HALF_STEPS,
         "onlineQueueDepth": len(AGG_QUEUE.waiting),
-        "taskFlow": {"streams": _TASK_FLOW["streams"], "metadataOnly": _TASK_FLOW["metadata_only"],
+        "taskFlow": {"streams": TASKS.flow["streams"], "metadataOnly": TASKS.flow["metadata_only"],
                      "bytesPerStream": (MODEL_SIZE + ENG_PARAMS) * 2,
-                     "taskGB": round(_TASK_FLOW["streams"] * (MODEL_SIZE + ENG_PARAMS) * 2 / 1e9, 1),
+                     "taskGB": round(TASKS.flow["streams"] * (MODEL_SIZE + ENG_PARAMS) * 2 / 1e9, 1),
                      "hfLag": max(0, int(MODEL.step) - int(PUBLISHED.step)) if PUBLISHED.revision else None,
                      "hfStaleSteps": HF_STALE_STEPS},
         "minClientVersion": CLIENT_VERSIONS.minimum or None,
@@ -3334,176 +3223,6 @@ def get_round_status(request: Request):
         "matchmaking": mm, "controlPlane": dict(CONTROL_PLANE),
         "refusals": refusals, "denseDeltaPolicy": DENSE_DELTA_POLICY, "denseDeltas": dense_senders,
         "objectiveGate": GATE.state(), "anchor": ANCHOR.state()}
-
-def _parse_client_batch_sizes(headers, model_version: str = "v1.6") -> Tuple[int, int]:
-    """Return ``(bs, bs_declared)`` from client headers.
-
-    On v1.7 (4096-token context), prefer ``X-Client-Batch-Size-V17`` /
-    ``X-Client-Batch-Size-Declared-V17`` when supplied so 2048-token v1.6 sizing
-    does not over-size borderline GPUs; v1.6 always reads the standard headers.
-    """
-    raw_bs = headers.get("X-Client-Batch-Size")
-    raw_decl = headers.get("X-Client-Batch-Size-Declared")
-    if model_version == "v1.7":
-        v17_bs = headers.get("X-Client-Batch-Size-V17")
-        v17_decl = headers.get("X-Client-Batch-Size-Declared-V17")
-        if v17_bs:
-            raw_bs = v17_bs
-        if v17_decl:
-            raw_decl = v17_decl
-    try:
-        bs = max(0, int(raw_bs or 0))
-    except (TypeError, ValueError):
-        bs = 0
-    try:
-        bs_decl = max(0, int(raw_decl or 0))
-    except (TypeError, ValueError):
-        bs_decl = 0
-    return bs, bs_decl
-
-@app.get("/fl/task")
-def get_task(request: Request, format: str = "bf16", skip_weights: bool = False):
-    if round_state.get("is_aggregating", False):
-        return Response(content=json.dumps({"status": "wait", "message": "Server aggregating"}).encode(),
-                        media_type="application/json", headers={"X-Status": "wait"})
-    _reason = banned_reason(request)
-    if _reason: raise HTTPException(status_code=403, detail=_reason)
-    _gate = CLIENT_VERSIONS.check(request)
-    if _gate is not None: return _gate
-    _codec_gate = CODEC_GATE.check(request)
-    if _codec_gate is not None: return _codec_gate
-    _model_gate = check_model_version(request, MODEL_VERSION)
-    if _model_gate is not None: return _model_gate
-    client_ip = get_client_ip(request)
-    client_key = get_client_key(request)
-    remember_signing_key(ORCH, client_key, request)
-    active_clients[client_key] = time.time()
-    POOL_TIMES.asked(client_key)
-    _cli_bs, _cli_bs_decl = _parse_client_batch_sizes(request.headers, globals().get("MODEL_VERSION", "v1.6"))
-    client_hardware[client_key] = {
-        "backend":  (request.headers.get("X-Client-Backend")    or "").upper(),
-        "bs":        _cli_bs,
-        # Declared at startup; an OOM downscale lowers "bs" but not this, so a
-        # volunteer that runs out of VRAM keeps one identity for its whole life.
-        "bs_declared": _cli_bs_decl,
-        "oom_downscales": int(request.headers.get("X-Client-Oom-Downscales") or 0),
-        "vram_gb":   float(request.headers.get("X-Client-Vram-Gb")   or 0.0),
-        # Measured training throughput; None from clients that do not send it (or send junk).
-        "tok_s":     _parse_tokens_per_sec(request.headers.get("X-Client-Tokens-Per-Sec")),
-        "tok_s_bf16": _parse_tokens_per_sec(request.headers.get("X-Client-Tokens-Per-Sec-Bf16")),
-        "tok_s_fp32": _parse_tokens_per_sec(request.headers.get("X-Client-Tokens-Per-Sec-Fp32")),
-        "gpu":       request.headers.get("X-Client-Gpu-Name")      or "",
-        "autocast": (request.headers.get("X-Client-Autocast")   or "any").lower(),
-        "optim":    (request.headers.get("X-Client-Optim")      or "any").lower(),
-        # NEW in v2.7: pool-wide optimizer is decided by weakest-link capability
-        "optim_can_fp32": _parse_bool_header(request.headers.get("X-Client-Optim-Can-Fp32")),
-        "optim_can_8bit": _parse_bool_header(request.headers.get("X-Client-Optim-Can-8bit")),
-        # NEW (v2.6): prefer client header; infer from GPU name when absent
-        "compute_cap": ((request.headers.get("X-Client-Compute-Cap") or "").lower().strip()
-                        or infer_compute_cap(
-                            request.headers.get("X-Client-Gpu-Name") or "",
-                            request.headers.get("X-Client-Backend") or "")),
-        "client_ip": client_ip,             # ← NEW: used by same-actor pool check
-        "engram": request.headers.get("X-Client-Engram", "1") != "0",
-        "engram_codec": (request.headers.get("X-Client-Engram-Codec") or "bf16").strip().lower(),
-        "compiled": _parse_bool_header(request.headers.get("X-Client-Compiled")),
-        "supports_target_lr": _parse_bool_header(request.headers.get("X-Client-Target-Lr")) is True,
-        "supports_target_warmup": _parse_bool_header(request.headers.get("X-Client-Target-Warmup")) is True,
-        "model_versions": sorted(parse_model_versions(request.headers.get("X-Client-Model-Versions"))),
-        "deltanet_kernel": ((request.headers.get("X-Client-DeltaNet-Kernel") or "").strip().lower()
-                            if (request.headers.get("X-Client-DeltaNet-Kernel") or "").strip().lower() in ("fla", "torch")
-                            else ""),
-        "last_seen": time.time(),
-    }
-    hw = client_hardware[client_key]
-    # ── Force fp32 for legacy/divergent archs and WebGPU ──
-    # DirectML always (its reported name is display-only and must not un-force fp32; see Compatibility.signature).
-    # WebGPU has no bf16 type in WGSL, so browser pools are always fp32 and AdamW fp32.
-    _backend = (hw.get("backend") or "").upper()
-    if _backend == "WEBGPU":
-        hw["optim"] = "adamw_fp32"
-        hw["optim_can_fp32"] = True
-        hw["optim_can_8bit"] = False
-    if backend_forces_fp32(_backend) or force_fp32_arch(hw.get("gpu") or ""):
-        native_ac = hw["autocast"]
-        hw["autocast"] = "fp32"
-        # Only when it actually changes something: a client that is already fp32 (MPS, CPU, a
-        # pre-degraded card) re-polls every few seconds, and logging "was=fp32" each time wrote
-        # 11 693 of the log's 27 207 forcing-fp32 lines, burying the refusals that matter.
-        if native_ac != "fp32":
-            log.info(f"⚙️ {client_key}: forcing fp32 (gpu='{hw['gpu'] or '?'}', arch={gpu_arch_class(hw['gpu'])}, was={native_ac})")
-    log.info(f"📡 /fl/task from {client_key} ({client_ip}) "
-             f"backend={hw['backend']} bs={hw['bs']} vram={hw['vram_gb']:.1f}GB "
-             f"autocast={hw['autocast']} optim={hw['optim']} "
-             f"arch={gpu_arch_class(hw['gpu'])} card={gpu_card_class(hw['gpu'])}")
-    if _free_disk_bytes() < HARDEN["MIN_FREE_DISK_TASK_BYTES"]:
-        return Response(content=json.dumps({"status": "wait", "message": "Server storage full"}).encode(),
-                        media_type="application/json", headers={"X-Status": "wait"})
-    in_cooldown = (time.time() - round_state["last_aggregation_time"]) < ROUND_CONFIG["AGGREGATION_COOLDOWN_SEC"]
-    if in_cooldown:
-        wait_time = int(ROUND_CONFIG["AGGREGATION_COOLDOWN_SEC"] - (time.time() - round_state["last_aggregation_time"]))
-        return Response(content=json.dumps({"status": "wait", "message": f"Aggregating, wait {wait_time}s"}).encode(),
-                        media_type="application/json", headers={"X-Status": "wait"})
-    # Never start a NEW task that cannot finish inside the round: the watchdog would
-    # force-complete the pool at the boundary and a one-delta pool is discarded.  However, a
-    # client already assigned to a live training pool MUST still be allowed to fetch its task
-    # and weights so its partner is not stranded alone.
-    _in_active_training = LIFECYCLE.reconcile(client_key, hw["deltanet_kernel"])
-    _left = SIZER.round_time_left_s()
-    if not _in_active_training and _left < ROUND_END_MIN_TRAIN_S + ROUND_END_MARGIN_S:
-        return Response(content=json.dumps({
-            "status": "wait",
-            "message": f"Round {round_state['current_round']} closes in {max(0, int(_left))}s, too "
-                       f"short for a task; waiting for the next round"}).encode(),
-            media_type="application/json", headers={"X-Status": "wait"})
-    if not _in_active_training and not DATASET.info.get("initialized") and not CHUNKS.ensure_initialized():
-        return Response(content=json.dumps({"status": "wait", "message": "Waiting for dataset chunks"}).encode(),
-                        media_type="application/json", headers={"X-Status": "wait"})
-    if USERS.is_power(user_id_from_key(client_key)):
-        with pool_lock:      # atomic: nobody can slip into the pool between creation and solo activation
-            pool = MATCHMAKER.start_solo(client_key, MATCHMAKER.match(client_key, power=True))
-    else:
-        pool = MATCHMAKER.match(client_key)
-    if pool["status"] == "forming":
-        return Response(
-            content=json.dumps({"status": "wait",
-                "message": f"Matching pool ({len(pool['clients'])}/{MATCHMAKING['POOL_SIZE']})",
-                "poolId": pool["pool_id"], "poolFill": len(pool["clients"]),
-                "poolSize": MATCHMAKING["POOL_SIZE"]}).encode(),
-            media_type="application/json",
-            headers={"X-Status": "wait", "X-Pool-Id": pool["pool_id"], "X-Pool-Fill": str(len(pool["clients"]))})
-    task_id = pool["task_id"]
-    POOL_TIMES.issued(client_key, pool)
-    TICKETS.issue(client_key, task_id)
-    metadata = _build_task_payload(pool, client_key)
-    with shard_lock:
-        entry = round_state["participating_clients"].get(client_key)
-        if entry is None:
-            round_state["participating_clients"][client_key] = {"joined": time.time(), "submitted": False,
-                "ultimatum_sent": False, "poolId": pool["pool_id"]}
-            _persist_round_state()
-        else:
-            entry["ultimatum_sent"] = False
-            entry["poolId"] = pool["pool_id"]
-    headers = {"X-Task-Id": task_id, "X-Round": str(round_state["current_round"]),
-        "X-Global-Step": str(metadata.get("globalStep", MODEL.step)), "X-Pool-Id": pool["pool_id"]}
-    if skip_weights:
-        _TASK_FLOW["metadata_only"] += 1
-        STREAMS.steps.pop(client_key, None)
-        return JSONResponse(metadata, headers=headers)
-    if BLOCK_COORDINATOR_WEIGHT_STREAMS and HF_ENABLED:
-        return Response(
-            content=json.dumps({
-                "status": "wait",
-                "message": "Direct coordinator weight streaming disabled; waiting for Hugging Face weights",
-            }).encode(),
-            media_type="application/json",
-            headers={"X-Status": "wait"},
-        )
-    _TASK_FLOW["streams"] += 1
-    return StreamingResponse(STREAMS.stream(metadata, format, client_key, target_step=pool.get("base_step")),
-        media_type="application/octet-stream", headers=headers)
-
 
 # ============ STARTUP ============
 @app.on_event("startup")

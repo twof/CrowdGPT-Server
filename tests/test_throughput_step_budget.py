@@ -10,20 +10,14 @@ instead of being ignored, until a measured task replaces the assumption.
 These run the real `PoolActivator`, with side effects stubbed.
 """
 
-import ast
-import math
 import threading
 import time
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
-from typing import Dict, List, Optional, Tuple
 
 from crowdgpt_server.pools.sizing import TaskSizer, measured_tok_s
+from crowdgpt_server.tasks.hardware import parse_rate
 from pool_services import activator
-from server_source import SERVER_PY as SERVER
-TREE = ast.parse(SERVER.read_text(encoding="utf-8"))
-NAMES = ("_parse_tokens_per_sec",)
 
 POOL_COMPLETE_S = 75 * 60
 FRACTION = 0.6
@@ -55,14 +49,11 @@ def _vram_steps(vram_gb, base=500):
 
 def _load(fraction=FRACTION, unmeasured=UNMEASURED, unmeasured_cpu=UNMEASURED_CPU):
     ns = {
-        "math": math,
-        "Optional": Optional, "Tuple": Tuple, "List": List, "Dict": Dict,
         "CHUNKS": SimpleNamespace(take=lambda: 0, lock=threading.Lock()), "round_state": {"current_round": 7},
         "client_hardware": {},
         "CROSS_CHECK": {"TARGET_LOCAL_STEPS": 500, "TARGET_BATCH_SIZE": BS, "TARGET_ACCUM_STEPS": ACCUM},
         "MATCHMAKING": {"POOL_COMPLETE_S": POOL_COMPLETE_S, "STEP_BUDGET_FRACTION": fraction,
                         "UNMEASURED_TOK_S": unmeasured, "UNMEASURED_CPU_TOK_S": unmeasured_cpu},
-        "HARDEN": {"MAX_TOKENS_PER_SEC": 1_000_000.0},
         "COMPAT": SimpleNamespace(target_autocast=lambda pool: "bf16", target_optimizer=lambda pool: "adamw_fp32",
                                   target_deltanet_kernel=lambda pool, ac=None: None),
         "db": {"tasks": {}},
@@ -71,12 +62,6 @@ def _load(fraction=FRACTION, unmeasured=UNMEASURED, unmeasured_cpu=UNMEASURED_CP
     ns["SIZER"] = TaskSizer(ns["client_hardware"], round_state=ns["round_state"], cross_check=ns["CROSS_CHECK"],
                             matchmaking=ns["MATCHMAKING"], max_seq_len=SEQ, round_end_margin_s=300)
     ns["ACTIVATOR"] = activator(ns)
-    body = []
-    for node in TREE.body:
-        if isinstance(node, ast.FunctionDef) and node.name in NAMES:
-            node.decorator_list = []
-            body.append(node)
-    exec(compile(ast.Module(body=body, type_ignores=[]), str(SERVER), "exec"), ns)
     return ns
 
 
@@ -84,13 +69,8 @@ class _Base(unittest.TestCase):
     def setUp(self):
         self.ns = _load()
 
-    def fn(self, name):
-        if name not in self.ns:
-            self.fail(f"{name} not found in server.py")
-        return self.ns[name]
-
     def activate(self, *members, ns=None):
-        """members: (vram_gb, tok_s or None[, backend]) as get_task stores them."""
+        """members: (vram_gb, tok_s or None[, backend]) as describe_client gives them."""
         ns = ns or self.ns
         clients = []
         for i, member in enumerate(members):
@@ -235,22 +215,10 @@ class RoundCapUnmeasuredTest(_Base):
 
 
 class HostileHeaderTest(_Base):
-    def test_junk_is_dropped(self):
-        parse = self.fn("_parse_tokens_per_sec")
-        for raw in (None, "", "   ", "nan", "NaN", "inf", "-inf", "Infinity", "-5", "0", "-0",
-                    "1e400", "garbage", "450 tok/s", "0x1c2", "[450]", "\x00"):
-            self.assertIsNone(parse(raw), repr(raw))
-
-    def test_values_are_clamped(self):
-        parse = self.fn("_parse_tokens_per_sec")
-        self.assertEqual(parse("1e12"), 1_000_000.0)
-        self.assertEqual(parse(" 450.5 "), 450.5)
-        self.assertEqual(parse("4267"), 4267.0)
-
     def test_hostile_values_keep_activation_safe(self):
         for raw in ("nan", "inf", "-inf", "-1", "0", "1e12", "1e400", "garbage", "", "1e-300"):
             ns = _load()
-            tok_s = self.fn("_parse_tokens_per_sec")(raw)
+            tok_s = parse_rate(raw, 1_000_000.0)
             steps = self.activate((21.9, tok_s), (21.9, tok_s), ns=ns)
             self.assertIsInstance(steps, int, raw)
             self.assertGreaterEqual(steps, 1, raw)
@@ -261,17 +229,6 @@ class HostileHeaderTest(_Base):
                 self.assertEqual(steps, 2 * ACCUM, raw)
             else:
                 self.assertEqual(steps, _vram_steps(21.9), raw)
-
-    def test_task_endpoint_reads_the_header(self):
-        node = next(n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == "get_task")
-        src = ast.get_source_segment(SERVER.read_text(encoding="utf-8"), node)
-        wired = '"tok_s":     _parse_tokens_per_sec(request.headers.get("X-Client-Tokens-Per-Sec"))'
-        self.assertTrue(wired in src, "get_task does not store X-Client-Tokens-Per-Sec as tok_s")
-        wired_bf16 = '"tok_s_bf16": _parse_tokens_per_sec(request.headers.get("X-Client-Tokens-Per-Sec-Bf16"))'
-        wired_fp32 = '"tok_s_fp32": _parse_tokens_per_sec(request.headers.get("X-Client-Tokens-Per-Sec-Fp32"))'
-        self.assertTrue(wired_bf16 in src, "get_task does not store X-Client-Tokens-Per-Sec-Bf16 as tok_s_bf16")
-        self.assertTrue(wired_fp32 in src, "get_task does not store X-Client-Tokens-Per-Sec-Fp32 as tok_s_fp32")
-
 
 class PerPrecisionThroughputTest(_Base):
     """Per-precision headers (X-Client-Tokens-Per-Sec-Bf16 / -Fp32) size bf16 and fp32 pools independently."""

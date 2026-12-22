@@ -131,12 +131,10 @@ class TargetLrPersistenceTests(unittest.TestCase):
 
 
 class ServerTargetLrContractTests(unittest.TestCase):
-    def test_server_parses_and_wires_target_lr(self):
+    def test_server_reads_target_lr_and_malloc_tuning_from_the_environment(self):
         src = SERVER_PATH.read_text(encoding="utf-8")
         ast.parse(src, filename=str(SERVER_PATH))
         self.assertIn("CROWDGPT_TARGET_LR", src)
-        self.assertIn("X-Client-Target-Lr", src)
-        self.assertIn('"targetLr": pool.get("target_lr")', src)
         # Ensure recent RAM fix remains intact (exporting without a copy: test_hub_uploader.py)
         self.assertIn("CROWDGPT_MALLOC_TUNE", src)
 

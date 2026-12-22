@@ -7,10 +7,10 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from crowdgpt_server import bans
 from crowdgpt_server.admin import disk as disk_route
 from crowdgpt_server.geo.dependencies import LiveClients
 from crowdgpt_server.pools.state import PoolState
-from crowdgpt_server.storage import cleanup as cleanup_module
 from crowdgpt_server.storage.cleanup import Cleanup
 from crowdgpt_server.storage.usage import DiskUsage, dir_size
 from pool_services import aggregation_queue, completion
@@ -101,11 +101,12 @@ def test_old_entries_are_forgotten(rig):
 
 
 def test_bans_expire_and_one_failure_does_not_stop_the_rest(rig, monkeypatch):
-    expire = mock.Mock(); monkeypatch.setattr(cleanup_module, "expire_bans", expire)
+    monkeypatch.setitem(bans.banned_client_keys, "ip:over", rig.now - 1); monkeypatch.setitem(bans.banned_client_keys, "ip:still", rig.now + HOUR)
     rig.snapshots.sweep.side_effect = OSError
     rig.cleanup.usage = mock.Mock(report=mock.Mock(side_effect=OSError)); rig.free = 0
     rig.cleanup.tick()
-    expire.assert_called_once(); rig.uploads.expire.assert_called_once(); rig.lifecycle.tick.assert_called_once()
+    assert "ip:over" not in bans.banned_client_keys and "ip:still" in bans.banned_client_keys
+    rig.uploads.expire.assert_called_once(); rig.lifecycle.tick.assert_called_once()
 
 
 def test_a_full_disk_is_reported_every_ten_minutes(rig, caplog):

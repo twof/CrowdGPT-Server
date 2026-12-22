@@ -23,11 +23,11 @@ from crowdgpt_server.model.state import ModelState
 from crowdgpt_server.pools.state import PoolState
 from crowdgpt_server.pools.store import PoolStore
 from crowdgpt_server.tasks.tickets import TaskTickets
-from pool_services import lifecycle, rescue_seats
+from pool_services import lifecycle, rescue_seats, task_payload
 from server_source import SERVER_PY
 TREE = ast.parse(SERVER_PY.read_text(encoding="utf-8"))
 FUNCS = ("_persist_round_state", "_persist_submission",
-         "_restore_orchestrator_state", "_build_task_payload")
+         "_restore_orchestrator_state")
 A, B, C = "user:a:dev:1", "user:b:dev:1", "user:c:dev:1"
 
 
@@ -54,7 +54,7 @@ class Server:
             "MATCHMAKING": {"POOL_SIZE": 2, "POOL_COMPLETE_S": 4500, "FORMING_TIMEOUT_S": 60,
                             "BF16_SOLO_DISSOLVE_S": 600, "FP32_SOLO_DISSOLVE_S": 600,
                             "RESCUE_ENABLED": True, "RESCUE_MIN_LEFT_S": 900},
-            "CROWDGPT_MAX_STALE_STEPS": 64, "ROUND_END_MARGIN_S": 300, "SIZER": SimpleNamespace(round_time_left_s=lambda: 7200.0),
+            "CROWDGPT_MAX_STALE_STEPS": 64, "ROUND_END_MARGIN_S": 300, "SIZER": SimpleNamespace(round_time_left_s=lambda: 7200.0, pool_deadline=lambda pool, now: now),
             "PUB": type("Pub", (), {"event": lambda *a, **k: None})(),
             "FL_CONFIG": {"IP_TIMEOUT_S": 900},
             "complete": self.completed.append,
@@ -195,18 +195,9 @@ def test_client_in_two_pools_is_mapped_to_the_one_it_is_training_in(tmp_path):
     assert restart(old, step=100).client_pool_map == {A: "p2", B: "p1", C: "p2"}
 
 
-def _payload_ns(server: Server, hf_step: int) -> None:
-    """What _build_task_payload reads besides the pool, with Hugging Face serving `hf_step`."""
-    server.ns.update({
-        "SNAPSHOTS": SimpleNamespace(holds=lambda step: False), "MODEL_SIZE": 16, "ENG_PARAMS": 0, "MODEL_CONFIG": {},
-        "DOWNLOADS": SimpleNamespace(metadata=lambda target_step=None: {"step": hf_step, "asked": target_step}),
-    })
-
-
 def _hand_out(server: Server, pool: dict, client: str, hf_step: int) -> None:
-    _payload_ns(server, hf_step)
-    try: server._build_task_payload(pool, client)
-    except (KeyError, NameError): pass      # the rest of the payload does not matter here
+    """Give the task to a client while Hugging Face serves the weights of `hf_step`."""
+    task_payload(server.ns, hf={"step": hf_step}).build(pool, client)
 
 
 def test_delta_trained_before_the_restart_is_still_damped_by_its_age(tmp_path):

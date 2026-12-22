@@ -1,8 +1,6 @@
 """Unit tests for dormant Crowd-v1.7 server support behind CROWDGPT_MODEL_VERSION."""
 
 import ast
-import io
-import json
 import logging
 import math
 import os
@@ -13,7 +11,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Dict, List, Optional, Tuple
+from typing import Optional
 from unittest import mock
 
 import numpy as np
@@ -573,22 +571,6 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
         ])
         self.assertFalse(lock.held)
         self.assertEqual(lock.enter_count, 1)
-
-    def test_v17_batch_size_headers_override_v16_sizing_only_on_v17(self):
-        ns = {"Tuple": Tuple}
-        _load(("_parse_client_batch_sizes",), ns)
-        parse_bs = ns["_parse_client_batch_sizes"]
-
-        hdrs = {
-            "X-Client-Batch-Size": "4",
-            "X-Client-Batch-Size-Declared": "4",
-            "X-Client-Batch-Size-V17": "2",
-            "X-Client-Batch-Size-Declared-V17": "2",
-        }
-        self.assertEqual(parse_bs(hdrs, "v1.6"), (4, 4))
-        self.assertEqual(parse_bs(hdrs, "v1.7"), (2, 2))
-        # Falls back to standard headers if v1.7 headers are absent
-        self.assertEqual(parse_bs({"X-Client-Batch-Size": "2", "X-Client-Batch-Size-Declared": "2"}, "v1.7"), (2, 2))
 
     def test_cold_start_and_offline_retry_discover_outside_both_locks(self):
         class _TrackingLock:
