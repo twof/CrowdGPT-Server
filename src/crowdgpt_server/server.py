@@ -121,9 +121,8 @@ if _DG_CKPT.exists():
 _dg_log("=" * 72)
 # ==================================================================
 
-import os, time, secrets, threading
+import os, time, threading
 import math, shutil, tempfile, re
-from datetime import datetime, timezone
 from typing import Dict, List
 
 import logging
@@ -249,6 +248,9 @@ from crowdgpt_server.publishing.uploader import WeightUploader
 from crowdgpt_server.auth.service import AuthLimits, ResetMail
 from crowdgpt_server.auth.store import UserStore
 from crowdgpt_server.password_recovery import ResetMailer
+from crowdgpt_server.orchestrator.adversarial import plausible_loss
+from crowdgpt_server.orchestrator.nodes import NodeRegistry
+from crowdgpt_server.orchestrator.opening import open_orchestrator
 from crowdgpt_server.paths import StatePaths
 
 # Single server-side architecture switch. Defaults to 'v1.6' so Crowd-v1.7 stays
@@ -267,26 +269,6 @@ if STATE_DIR.resolve() != BASE_DIR.resolve():
     PUB = PublicLog(STATE_DIR)
 tempfile.tempdir = str(WORK_TMP)   # NamedTemporaryFile(...) now lands here: swept at startup and by the cleanup loop
 
-# Durable orchestrator core (P1.1).  The package is optional so a deployment
-# that only copied server.py still boots; persistence is then a no-op.
-try:
-    from crowdgpt_server.orchestrator import Orchestrator
-    from crowdgpt_server.orchestrator.objects import LocalObjectStore
-    from crowdgpt_server.orchestrator.nodes import NodeRegistry, local_node_record, node_id_for
-    from crowdgpt_server.orchestrator.adversarial import plausible_loss
-except Exception as _orch_import_err:  # pragma: no cover - exercised by legacy deployments
-    Orchestrator = None
-    _ORCH_IMPORT_ERROR = _orch_import_err
-    def plausible_loss(x):   # fallback when the orchestrator package is absent (the real one is imported above otherwise)
-        try: v = float(x); return math.isfinite(v) and 0.0 <= v <= 100.0
-        except (TypeError, ValueError): return False
-else:
-    _ORCH_IMPORT_ERROR = None
-    LocalObjectStore = LocalObjectStore
-ORCH = None
-OBJECT_STORE = None
-NODE_ID = None
-
 # Password recovery mail. Fill these in on the deployed copy; leave them empty in git.
 # A value written above wins; an empty value falls back to the environment (Docker/.env).
 CROWDGPT_PUBLIC_URL = ""
@@ -302,47 +284,7 @@ CROWDGPT_SMTP_FROM = CROWDGPT_SMTP_FROM or os.getenv("CROWDGPT_SMTP_FROM", "")
 CROWDGPT_SMTP_USERNAME = CROWDGPT_SMTP_USERNAME or os.getenv("CROWDGPT_SMTP_USERNAME", "")
 CROWDGPT_SMTP_PASSWORD = CROWDGPT_SMTP_PASSWORD or os.getenv("CROWDGPT_SMTP_PASSWORD", "")
 
-def _open_orchestrator():
-    global ORCH, OBJECT_STORE
-    if Orchestrator is None:
-        log.warning(f"⚠️ orchestrator package unavailable ({_ORCH_IMPORT_ERROR}); state is memory-only")
-        return None
-    try:
-        ORCH = Orchestrator.open(PATHS.orchestrator_db,
-                                 publication_jsonl=DATA_DIR / "public_rounds.jsonl",
-                                 identity_path=BASE_DIR / "orchestrator_node_key.pem")
-        log.info(f"🗄️ Orchestrator state: {PATHS.orchestrator_db} (SQLite WAL, schema {ORCH.store.schema_version()})")
-        if Orchestrator is not None and "LocalObjectStore" in globals():
-            secret_path = BASE_DIR / "orchestrator_object_secret"
-            if secret_path.exists():
-                secret = secret_path.read_bytes()
-            else:
-                secret = secrets.token_bytes(32)
-                secret_path.write_bytes(secret)
-                try: os.chmod(secret_path, 0o600)
-                except OSError: pass
-            OBJECT_STORE = LocalObjectStore(
-                PATHS.objects, secret=secret,
-                url_base=os.getenv("CROWDGPT_OBJECT_URL_BASE", "/fl/object"))
-            log.info(f"📦 Object store: {PATHS.objects} (presigned PUT)")
-        try:
-            global NODE_ID
-            reg = NodeRegistry(ORCH.store)
-            rec = local_node_record(ORCH.identity,
-                endpoints=[CROWDGPT_PUBLIC_URL or "http://localhost:5006"],
-                roles=["leader", "witness", "validator"],
-                software_version="3.2", started_at=datetime.now(timezone.utc).isoformat())
-            reg.register(rec)
-            NODE_ID = rec["node_id"]
-            log.info(f"🪪 Node identity: {NODE_ID}")
-        except Exception as e:
-            log.warning(f"⚠️ node registration failed: {e}")
-        return ORCH
-    except Exception as e:
-        log.error(f"❌ Could not open orchestrator state {PATHS.orchestrator_db}: {e}")
-        ORCH = None
-        return None
-_open_orchestrator()
+ORCH, OBJECT_STORE, NODE_ID = open_orchestrator(PATHS, endpoint=CROWDGPT_PUBLIC_URL or "http://localhost:5006")
 
 MAX_CHUNK_BYTES = 80 * 1024 * 1024
 MAX_DIRECT_BODY_BYTES = 90 * 1024 * 1024
