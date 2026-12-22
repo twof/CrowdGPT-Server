@@ -195,7 +195,7 @@ def _payload_ns(server: Server, hf_step: int) -> None:
     """What _build_task_payload reads besides the pool, with Hugging Face serving `hf_step`."""
     server.ns.update({
         "SNAPSHOTS": SimpleNamespace(holds=lambda step: False), "MODEL_SIZE": 16, "ENG_PARAMS": 0, "MODEL_CONFIG": {},
-        "_build_hf_weights_metadata": lambda fmt, target_step=None: {"step": hf_step, "asked": target_step},
+        "DOWNLOADS": SimpleNamespace(metadata=lambda target_step=None: {"step": hf_step, "asked": target_step}),
     })
 
 

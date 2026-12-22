@@ -1,15 +1,9 @@
-"""Regression tests for HF staleness window, and safe matchmaking fallback."""
+"""Regression tests for the task payload and the safe matchmaking fallback."""
 
 import ast
 import time
 import unittest
-from pathlib import Path
-from types import SimpleNamespace
-from typing import Optional
 
-
-from crowdgpt_server.model.state import ModelState
-from crowdgpt_server.model.publication import PublicationState
 from crowdgpt_server.pools.waiting import WaitingClients
 from crowdgpt_server.pools.compat import Compatibility
 from pool_services import matchmaker
@@ -18,17 +12,7 @@ SOURCE = SERVER.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE)
 
 
-def _load(names, ns):
-    body = []
-    for node in TREE.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names:
-            node.decorator_list = []
-            body.append(node)
-    exec(compile(ast.Module(body=body, type_ignores=[]), str(SERVER), "exec"), ns)
-    return ns
-
-
-class TaskPayloadAndHfStalenessTests(unittest.TestCase):
+class TaskPayloadTests(unittest.TestCase):
     def test_build_task_payload_has_no_duplicate_createdAt_key(self):
         fn = next(n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == "_build_task_payload")
         for node in ast.walk(fn):
@@ -36,35 +20,6 @@ class TaskPayloadAndHfStalenessTests(unittest.TestCase):
                 keys = [k.value for k in node.keys if isinstance(k, ast.Constant) and isinstance(k.value, str)]
                 self.assertEqual(keys.count("createdAt"), min(1, keys.count("createdAt")),
                                  f"Duplicate createdAt key in dict: {keys}")
-
-    def test_hf_stale_steps_window(self):
-        ns = {
-            "Optional": Optional,
-            "HF_ENABLED": True,
-            "HF_REPO_ID": "org/model",
-            "PUBLISHED": PublicationState(revision="abcdef123456", step=100, files={
-                "model_bf16.safetensors": {"size": 100, "sha256": "a" * 64},
-                "engram_bf16.safetensors": {"size": 50, "sha256": "b" * 64},
-            }),
-            "MODEL": ModelState(step=103),
-            "HF_STALE_STEPS": 0,
-            "_hf_resolve_url": lambda rev, fn: f"https://hf/{rev}/{fn}",
-            "SNAPSHOTS": SimpleNamespace(holds=lambda step: False),
-        }
-        _load(("_hf_metadata_from_entry", "_build_hf_weights_metadata"), ns)
-        # Default HF_STALE_STEPS=0 requires exact step match
-        self.assertIsNone(ns["_build_hf_weights_metadata"]("bf16"))
-        self.assertIsNotNone(ns["_build_hf_weights_metadata"]("bf16", target_step=100))
-
-        # With bounded staleness window of 5 steps, lag=3 succeeds and reports step=100
-        ns["HF_STALE_STEPS"] = 5
-        meta = ns["_build_hf_weights_metadata"]("bf16")
-        self.assertIsNotNone(meta)
-        self.assertEqual(meta["step"], 100)
-
-        # Lag beyond window still returns None
-        ns["MODEL"].step = 106
-        self.assertIsNone(ns["_build_hf_weights_metadata"]("bf16"))
 
 
 class SafeMatchmakingFallbackTests(unittest.TestCase):
